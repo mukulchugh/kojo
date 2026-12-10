@@ -1,2 +1,54 @@
-# software-factory
-Distributable software factory blueprint: generic core, station cards, setup checklist, and examples
+# Software Factory
+
+A distributable blueprint for an AI-assisted software factory with strict human merge gates, SHA-bound verification, and multi-vendor review separation.
+
+This repository is structured in two layers:
+- **Generic core (repo root):** reusable station prompts, conventions, Linear label taxonomy, Upstash QStash queue plan, and an end-to-end setup checklist.
+- **Concrete examples (`examples/`):** organization-specific wiring. See [`examples/quivly/`](examples/quivly/README.md) for a complete reference configuration.
+
+---
+
+## Quickstart
+
+1. **Fork or clone** this repository for your team's factory configuration.
+2. **Copy `examples/quivly/`** to `examples/<your-org>/` and fill in your target app repo, Linear team key, Owner, and connectors.
+3. **Follow [`SETUP.md`](SETUP.md)** step by step to create your Linear labels, GitHub branch protections, Upstash QStash account, bots, and connectors.
+4. **Paste [`shared-template.md`](shared-template.md)** at the top of every station bot's system prompt, followed by its card from [`stations/`](stations/).
+5. **Run the first 20 cards manually** (each station moves its own `station:*` label) before enabling automated Conveyor routing and Foreman retros.
+
+---
+
+## Belt order
+
+```
+Desk -> Spec -> Maker -> Critic (+ Sentinel on flags) -> Witness -> Merge packet to Owner -> Recorder
+```
+
+- **Sentinel** joins only when the card carries `flag:security` or `flag:migration`.
+- **Critic**, **Sentinel**, and **Witness** run in parallel on the **same SHA** once Maker posts it.
+- A new SHA (rebase or fix) reruns every gate. Verdicts never carry over.
+
+---
+
+## Core principles
+
+- **No auto-merge anywhere.** The factory stops at a ready-to-merge PR targeting `staging`.
+- **Human Owner alone** merges to `staging`, promotes `staging` to `main`, tags releases, and runs staging/prod migrations.
+- **LIVE is never PASS.** Only Witness evidence per criterion on a named SHA counts.
+- **Vendor separation.** The reviewer (Critic), security reviewer (Sentinel), and auditor (Recorder) never share a model family with the writer (Maker).
+- **The Linear card is the only state.** Every station starts fresh from the card, not chat history.
+
+---
+
+## Repository layout
+
+| Path | Purpose |
+|---|---|
+| [`SETUP.md`](SETUP.md) | End-to-end checklist to create bots, connectors, Linear labels, and QStash |
+| [`shared-template.md`](shared-template.md) | Prompt header prepended to every station |
+| [`conventions.md`](conventions.md) | Hard rules, handoff contract, SHA-bound verdicts, and gates |
+| [`linear-labels.md`](linear-labels.md) | Linear label taxonomy (`factory` group) and state rules |
+| [`upstash-plan.md`](upstash-plan.md) | Upstash QStash topics, webhooks, and delivery rules |
+| [`stations/`](stations/) | 10 station and subagent cards (`desk`, `spec`, `maker`, `critic`, `sentinel`, `witness`, `recorder`, `foreman`, `inquiry`, `watch`) |
+| [`CONTRIBUTING.md`](CONTRIBUTING.md) | How changes to this factory configuration are proposed, reviewed, and merged |
+| [`examples/quivly/`](examples/quivly/README.md) | Quivly-specific wiring (`quivly/quivly-app`, Linear team `DESK`, decisions log) |

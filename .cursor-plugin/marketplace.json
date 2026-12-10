@@ -1,0 +1,17 @@
+{
+  "name": "kojo",
+  "owner": {
+    "name": "Mukul Chugh"
+  },
+  "metadata": {
+    "description": "Kojo: skills, rules, agents and commands that turn asks into reviewed PRs on staging.",
+    "version": "1.0.0"
+  },
+  "plugins": [
+    {
+      "name": "kojo-skills",
+      "source": "plugins/kojo-skills",
+      "description": "The complete Kojo setup in one install: 18 station skills, always-on Kojo rules, 8 agents, 4 commands, a guard hook and a one-run repo setup."
+    }
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "name": "kojo-skills",
+  "version": "1.0.0",
+  "description": "Kojo, the software factory that turns asks into reviewed PRs: 18 station skills, always-on rules, agents, commands and a guard hook. Includes kojo-setup for a one-run repo setup.",
+  "author": {
+    "name": "Mukul Chugh"
+  },
+  "homepage": "https://github.com/mukulchugh/kojo",
+  "repository": "https://github.com/mukulchugh/kojo",
+  "keywords": ["kojo", "software-factory", "linear", "pull-requests", "code-review", "staging", "agents"],
+  "hooks": "./cursor-hooks/hooks.json"
+}

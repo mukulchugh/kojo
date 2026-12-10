@@ -1,0 +1,15 @@
+---
+description: Migration safety. Applies when editing migration or SQL files. Agents write and test migrations on a preview or branch database only. The owner runs them on staging and prod.
+globs:
+  - "**/migrations/**"
+  - "**/*.sql"
+alwaysApply: false
+---
+
+# Migrations
+
+- Write the migration and its rollback. Test apply, rollback and re-apply on the PR's preview or branch database only.
+- Never run a migration on staging or production. Never ask for those credentials.
+- The card must carry `flag:migration`. If it does not, stop and tell Spec.
+- Shared numbering or schema files: one card at a time.
+- Put the ordered commands, the expected result and the rollback in the merge packet. The owner runs them.

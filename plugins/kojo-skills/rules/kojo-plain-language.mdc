@@ -1,0 +1,20 @@
+---
+description: Kojo writing rule. Always on. Every card post and agent message says what happened, why, the proof link, what is next and what the owner must do. Short, plain, no em dashes.
+alwaysApply: true
+---
+
+# Kojo writing rule
+
+Write so the owner understands it cold.
+
+Every Linear post and every agent-to-agent message covers five things, in plain sentences:
+1. What happened.
+2. Why.
+3. The proof link.
+4. What is next.
+5. What is needed from the owner, or "nothing".
+
+- No bare labels, codes or ids. "station:critic, SHA 3f2a9c1" alone is wrong. Ids go inside a sentence that explains them.
+- Replies to the owner: one or two lines. Never drop a key fact.
+- No em dashes.
+- Say what is unverified.

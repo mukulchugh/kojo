@@ -1,6 +1,6 @@
-# Software Factory
+# Kojo
 
-A distributable blueprint for an AI-assisted software factory with strict human merge gates, SHA-bound verification, and multi-vendor review separation.
+A distributable blueprint for Kojo, an AI-assisted software factory with strict human merge gates, SHA-bound verification, and multi-vendor review separation.
 
 This repository is structured in two layers:
 - **Generic core (repo root):** reusable station prompts, conventions, Linear label taxonomy, Upstash QStash queue plan, and an end-to-end setup checklist.

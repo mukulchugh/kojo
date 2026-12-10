@@ -1,12 +1,12 @@
 # Setup checklist
 
-Follow these steps in order to stand up a new software factory for your team.
+Follow these steps in order to stand up a new Kojo instance for your team.
 
 ---
 
 ## Step 1: Prepare your config repo
 
-- [ ] Clone or fork `software-factory` into a private repository.
+- [ ] Clone or fork `kojo` into a private repository.
 - [ ] Copy `examples/quivly/` to `examples/<your-org>/` and update:
   - Target application repository (`<org>/<app-repo>`)
   - Target base branch (`staging`) and production branch (`main`)

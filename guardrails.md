@@ -134,6 +134,7 @@
 - **Fresh context per phase.** Each phase (spec, each slice build, review, proof) starts fresh from the card and frozen spec, never from old chat.
 - **#15 Decision table in every frozen spec:** Decision, Choice, Rationale, one row per area decided.
 - **Scribe keeps decisions true.** When the PR merges, Scribe's docs PR copies lasting rows into the repo docs.
+- **Scribe logs decisions in every docs PR.** Each docs PR records the decisions the merged change made (what, why, alternatives rejected, source PR or card): a new ADR in the repo's decision folder for hard-to-reverse ones, current truth in the folder guide or docs for the rest, and a Decisions logged table plus Guide changes section in the PR body. Never invent a reason; a new or superseding ADR stays `Proposed` until the Owner confirms. Detail: [stations/scribe.md](stations/scribe.md), [examples/quivly/docs-map.md](examples/quivly/docs-map.md).
 - **Copied from:** Ona Day 4 (1,000 lines) and Day 3 (decision table); Pocock (vertical slices, fresh context per phase).
 
 ## G10. Visible outcomes and pacing
@@ -196,7 +197,7 @@
 | G5 | stations/foreman.md, recorder.md; kojo-lessons skill |
 | G7 | stations/desk.md, sentinel.md; kojo-intake-triage, kojo-merge-packet skills |
 | G8 | stations/spec.md, maker.md, witness.md, critic.md; spec templates; kojo-spec-freeze, kojo-build, kojo-witness-proof, kojo-review skills |
-| G9 | stations/spec.md, maker.md, scribe.md; spec templates; kojo-spec-freeze, kojo-build skills |
+| G9 | stations/spec.md, maker.md, scribe.md; spec templates; kojo-spec-freeze, kojo-build, kojo-docs-pr skills |
 | G10 | shared-template.md (all stations); stations/desk.md; kojo-hard-rules rule; kojo-intake-triage, kojo-merge-packet skills |
 | G11 | stations/critic.md, scribe.md, maker.md; kojo-review, kojo-ui-quality, kojo-writing skills |
 | G12 | stations/recorder.md, foreman.md, watch.md, desk.md; kojo-lessons skill |

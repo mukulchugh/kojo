@@ -45,3 +45,5 @@ This directory holds the Quivly-specific values layered on top of the generic co
 - **Wiring:** Complete in this repo.
 - **Conveyor and Upstash QStash:** Pending creation of the factory-only Upstash account. Until Conveyor is live, each station moves its own `station:*` label on `DESK` (with Owner approval for Linear writes).
 - **Decisions log:** See [`decisions.md`](decisions.md).
+
+- [docs-map.md](docs-map.md): where `quivly/quivly-app` keeps each kind of doc and its ADR format; Scribe logs decisions there (DEC-020)

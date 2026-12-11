@@ -29,3 +29,19 @@ Branches `kojo/<KEY>-<id>-<slug>` from the latest origin/staging; PRs to staging
 - **Decision rows to docs (#15, G9):** when a PR merges, copy lasting Decision, Choice, Rationale rows from its spec into the repo docs.
 - **Design token rules (#16, G11):** keep the `DESIGN.md` token file and its rules current.
 - **Agent-authored label (#18, G11):** every docs PR carries the `agent-authored` label and a "Written by Kojo (Scribe)" footer.
+
+## Decision logging
+Every docs PR also records the decisions the merged change made. Map of where things live: [../examples/quivly/docs-map.md](../examples/quivly/docs-map.md) (read the repo's `docs/README.md` first; the repo wins on any difference).
+- **Sources only:** the frozen spec's Decision, Choice, Rationale rows, the card, the merged PR and its review thread, the Owner's replies. Never invent a decision or a reason. Unknown reason: write "reason not recorded" and ask Desk.
+- **What counts:** an architecture, product or behavior choice, a tradeoff, a rejected alternative, a platform limit. Pure refactors and bug fixes with no choice: say so ("Decisions logged: none, checked spec and PR").
+- **Where, in `quivly/quivly-app`:**
+  1. Hard to reverse, or a future reader would get it wrong: a new ADR `docs/decisions/NNNN-<slug>.md` (Status, Date, Context, Decision, Consequences, Enforced by) plus its row in the `docs/decisions/README.md` table. Status is `Proposed`; Scribe never writes `Accepted`. Never rewrite an accepted ADR: add one that says "Supersedes NNNN", set the old Status to "Superseded by NNNN", update every guide line that cites the old one.
+  2. Feature or folder behavior and tradeoffs: current truth, no dates or status, in that folder's `AGENTS.md` or the matching `.claude/docs/<topic>.md` or `apps/quivly-app/docs/<feature>.md`, linking the ADR when there is one. One home per fact: link, never copy.
+  3. A platform limit: one appended line in `docs/decisions/platform-limits.md`.
+  4. A new doc gets a "read when" line in `docs/README.md`.
+  5. Never `CHANGELOG.md` (frozen at 1.40.x; release notes are the GitHub Release).
+- **PR body, in this order:** the five plain-language lines, then the repo template sections: **Decisions logged** (table: Decision, Choice, Why, Alternatives rejected, Where logged, Source PR or card), **Guide changes** (every `AGENTS.md`, `docs/decisions/` and `.claude/docs` edit; mark any new or changed rule or new or superseding ADR "needs the Owner's confirmation"; if none: "None: checked <paths>"), **Tested** (`bun test apps/quivly-app/gate-baseline/agent-guides.test.ts` run or not run, and why). Label `agent-authored` and the "Written by Kojo (Scribe)" footer.
+- **Card note:** the docs PR link, the list of decisions logged, and any ADR waiting on the Owner's confirmation.
+- **Kojo's own decisions** (DEC numbers) never go in `quivly-app`; they stay in the Kojo decision log.
+- **Never:** edit an accepted ADR's decision, mark an ADR Accepted, write a rule change as a fact, exceed the guide size budgets.
+

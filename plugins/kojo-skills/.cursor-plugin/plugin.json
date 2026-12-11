@@ -1,7 +1,7 @@
 {
   "name": "kojo-skills",
-  "version": "1.3.0",
-  "description": "Kojo, the software factory that turns asks into reviewed PRs: 18 station skills, always-on rules, agents, commands and a guard hook. Includes kojo-setup for a one-run repo setup.",
+  "version": "1.4.0",
+  "description": "Kojo, the software factory that turns asks into reviewed PRs: 19 station skills, always-on rules, agents, commands and a guard hook. Includes kojo-setup for a one-run repo setup.",
   "author": {
     "name": "Mukul Chugh"
   },

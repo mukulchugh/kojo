@@ -6,7 +6,7 @@ Everything an agent needs to work the Kojo way, in one install. Kojo turns an as
 
 | Part | Count | What it does |
 |---|---|---|
-| Skills | 18 | One per job on the belt, listed below |
+| Skills | 19 | One per job on the belt, listed below |
 | Rules | 4 | Always-on Kojo rules, plain-language rule, engineering principles, migration safety (on SQL files) |
 | Agents | 8 | Subagents for Spec, Maker, Critic (two axes), Witness, Sentinel, Inquiry, plus an optional adversary |
 | Commands | 4 | `/kojo-init`, `/kojo-ask`, `/kojo-intake`, `/kojo-packet` |
@@ -36,6 +36,7 @@ Belt: Desk, Spec, Maker, Critic (plus Sentinel on flags), Witness, merge packet,
 | `kojo-fanout` | All stations | Running parallel subagents with one trustworthy report |
 | `kojo-lessons` | Foreman, Recorder | The same mistake twice: fix it with types, lints and tests, not prose |
 | `kojo-writing` | Scribe, Desk, Maker | PR bodies, docs, posts and plain-language rewrites |
+| `kojo-docs-pr` | Scribe | A PR merged and the docs PR must log its decisions (ADR, guide, Decisions logged table) |
 
 ## Install
 
@@ -52,7 +53,7 @@ Then, in a fresh repo, run `/kojo-init` once.
 kojo-skills/
   .cursor-plugin/plugin.json    Cursor manifest
   .claude-plugin/plugin.json    Claude Code manifest
-  skills/<slug>/SKILL.md        18 skills (kojo-setup also has scripts/, kojo-spec-freeze has templates/, kojo-principles has references/)
+  skills/<slug>/SKILL.md        19 skills (kojo-setup also has scripts/, kojo-spec-freeze has templates/, kojo-principles has references/)
   rules/*.mdc                   always-on rules (Cursor)
   agents/*.md                   subagents
   commands/*.md                 slash commands

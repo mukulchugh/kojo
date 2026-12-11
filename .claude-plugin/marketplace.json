@@ -10,7 +10,7 @@
     {
       "name": "kojo-skills",
       "source": "./plugins/kojo-skills",
-      "description": "The complete Kojo setup in one install: 18 station skills, 8 agents, 4 commands, a guard hook and a one-run repo setup."
+      "description": "The complete Kojo setup in one install: 19 station skills, 8 agents, 4 commands, a guard hook and a one-run repo setup."
     }
   ]
 }

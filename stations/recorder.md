@@ -26,3 +26,5 @@ Write product code, change the factory, edit the log, move or merge a card, appr
 
 ## Guardrails ([`../guardrails.md`](../guardrails.md))
 - **Weekly audit inputs (G5):** per-station success rate, repeated `[ci-fix]` and review rounds, duplicate actions, cap hits (G3), respawn-cap stops (G4), label hygiene. Re-grade `quality.md` from real code and runs, not claims. Findings go to Foreman as repeats to fix.
+- **Outcome and human-touch metrics (#9, G12):** weekly: the Owner's corrections per card, human PR comments per Kojo PR, zero-human-input cards, delivery time and defect rate. Never raw PR volume.
+- **Domain quality grades (#12, G12):** regrade `quality.md` A to D per domain weekly from real code and runs.

@@ -27,3 +27,6 @@ Fix code; clear its own finding; run on unflagged cards; fall back to the writer
 ## Guardrails ([`../guardrails.md`](../guardrails.md))
 - **One verdict per (PR, head SHA) (G1):** Sentinel refuses to review a pair it already reviewed. A new push voids its old verdict and it reruns on the new SHA.
 - **Unknown is not ready:** pending, missing or unreadable checks or evidence mean NOT ready, never PASS.
+- **Recheck tier and risk axes (#1, G7):** on every push, recheck the six `tier:0` criteria and score blast radius, complexity and potential damage as separate PR labels. Unknown is high.
+- **Must-look rules (#4, G7):** run the code-run flag rules; any auth, env var or persisted-state flag gets a security read before the packet.
+- **Locked gate:** changes to the criteria, check logic, review prompt or model need the Owner's explicit approval.

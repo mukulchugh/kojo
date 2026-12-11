@@ -17,9 +17,13 @@ Goal: one document Maker builds from, Critic reviews against and Witness proves,
 2. **Pick test seams.** Prefer one existing, high seam. Fewer is better. Name them in the spec. Maker tests only at these seams.
 3. **Write the spec** from `templates/spec.md` in this folder. Pick the route variant: bug (repro and expected), small, large (add contracts and slices), product (add success metric and rollout).
 4. **Number every criterion** `C1`, `C2`, ... Each one is testable and states a pass condition. Witness reports PASS, FAIL or BLOCKED per id.
+   - **One proving command per criterion (guardrails G8):** each `Cn` names exactly one command whose output proves it.
+   - **Decision table (guardrails G9):** fill Decision, Choice, Rationale for every area decided.
+   - **Slice cap (guardrails G9):** each slice under about 1,000 changed lines; split bigger work with `kojo-card-split` before freezing.
 5. **Set allowed paths.** Maker may not touch anything else without an amendment. This is the one place file paths belong.
 6. **Add risk flags** where they apply (`flag:security`, `flag:migration`, `flag:perf`). Add only. Say why.
 7. **Freeze.** Compute `sha256` of everything below the hash line, write the hash and the time (Asia/Calcutta unless the repo says otherwise), then hand off.
+   - **Validation contract hash (guardrails G8):** also write the SHA-256 of the validation contract (criteria, pass conditions, proving commands, scenarios) on the card. Witness checks it before testing.
 8. **Gate.** `tier:2`, `route:large` and `route:product` wait for the owner's plan approval before `station:maker`. Auth, permissions and money specs always go to the owner.
 
 ## Amend, never edit

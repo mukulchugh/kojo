@@ -23,3 +23,7 @@ Roll back, deploy, or change prod; reuse signals from another release as evidenc
 
 ## Model and tools
 `grok-4.7`. Plain script fed by the Upstash QStash queue. Event-triggered routine per release window needs `<OWNER>`'s yes.
+
+## Guardrails ([`../guardrails.md`](../guardrails.md))
+- **Feedback dedup and repro-match (#11, G12):** dedup each signal against open cards, append new repros to the existing card, rerun the repro on staging and record whether it matched. Repro-match accuracy is scored in `golden/`.
+- **Visible outcome (#5, G10):** every run ends with a Watch report or a `needs-owner` note.

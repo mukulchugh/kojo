@@ -14,9 +14,11 @@ Goal: turn a raw ask into a card the next station can start cold, without changi
 
 1. **Keep the exact words.** Post the owner's words and their source verbatim. For scanner cards, set `origin:proactive` and attach the evidence link. Never reword the ask.
 2. **Check it is real.** Read the card, linked threads and code. For a bug, try to reproduce it or find the evidence. Look for duplicates and prior decisions first.
+   - **Dedup (guardrails G12):** if an open card matches, append the new repro there instead of filing a twin.
 3. **Set the labels** (Desk sets them from rules, not mood):
    - Route: `route:bug`, `route:small`, `route:large`, `route:product`.
    - Tier: `tier:0` low risk, `tier:1` normal, `tier:2` high risk.
+     - `tier:0` only from the automated six-point check (under 1,000 lines; no protobuf, migration, infra or CI, auth, audit or monitoring change). Unknown is never `tier:0` (guardrails G7).
    - Flags: `flag:security`, `flag:migration`, `flag:perf`. Add only. Nobody removes a flag.
 4. **Pick the outcome.**
    - Ready: add `station:spec`, keep the card in Todo (or Triage if the team has it on).
@@ -32,6 +34,8 @@ Describe behavior and contracts, not file paths or line numbers, because those g
 ## Post format (every post)
 
 What happened, why, the evidence link, what is next, what is needed from the owner. Ids and labels only inside sentences that explain them.
+
+**Triage table on every new card (guardrails G10):** Type, Route, Severity, Confidence (reproduced? root cause traced to a line?), Effort, Impact, Next step.
 
 ## Restate first
 

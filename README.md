@@ -49,7 +49,7 @@ Desk -> Spec -> Maker -> Critic (+ Sentinel on flags) -> Witness -> Merge packet
 | [`conventions.md`](conventions.md) | Hard rules, handoff contract, SHA-bound verdicts, and gates |
 | [`linear-labels.md`](linear-labels.md) | Linear label taxonomy (`factory` group) and state rules |
 | [`upstash-plan.md`](upstash-plan.md) | Upstash QStash topics, webhooks, and delivery rules |
-| [`guardrails.md`](guardrails.md) | 6 guardrails: SHA-pinned readiness, PR shepherd exit codes, fix caps, queue guards, eval-gated audit, primitives first |
+| [`guardrails.md`](guardrails.md) | 12 guardrails: SHA-pinned readiness, PR shepherd exit codes, fix caps, queue guards, eval-gated audit, primitives first, objective risk gate and must-look files, proof contract, small slices, visible outcomes and WIP cap, enforced checks, outcome learning |
 | [`stations/`](stations/) | 11 station cards (`desk`, `spec`, `maker`, `critic`, `sentinel`, `witness`, `recorder`, `foreman`, `inquiry`, `watch`, `scribe`) |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | How changes to this factory configuration are proposed, reviewed, and merged |
 | [`examples/quivly/`](examples/quivly/README.md) | Quivly-specific wiring (`quivly/quivly-app`, Linear team `DESK`, decisions log) |

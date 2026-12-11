@@ -16,6 +16,7 @@ Goal: the owner can merge or not in under a minute, knowing exactly what is bein
 - All three gates are on the same SHA: Critic proceed, Sentinel clear when flagged, Witness all PASS.
 - One readiness rule decides ([guardrails G1](../../../../guardrails.md)): that SHA is the PR's current head, required checks finished green, no open threads, no conflict, no stop flag. Pending or unknown means not ready. Do not write the packet.
 - The PR base is `staging`. If it is not, stop and raise it.
+- **WIP cap (guardrails G10):** if 5 Kojo PRs already wait on the owner, queue this packet and pause new Maker dispatch.
 
 ## Packet (plain sentences, one screen)
 
@@ -23,6 +24,8 @@ Goal: the owner can merge or not in under a minute, knowing exactly what is bein
 2. **Proof:** PR link, tip SHA, Witness verdict link, preview link.
 3. **Criteria:** C1 to Cn, all PASS, with the link for each.
 4. **Risk:** tier, flags, blast radius, what could go wrong, how to roll back.
+   - Tier comes from the automated six-point check only; unknown is never `tier:0` (guardrails G7). Show the three risk axes: blast radius, complexity, potential damage.
+   - **Files you must look at** (guardrails G7): each file the code-run rules flagged (env var, dependency, persisted state, auth, undocumented API change) with the reason, or "none flagged" plus the rules that ran.
 5. **Migrations:** each one, in order, with the exact command, the expected result, and the rollback. The owner alone runs them. Say "none" if none.
 6. **What was not tested.**
 7. **Needed from the owner:** merge to staging, run migrations (if any), later promote to main, move the card to Done.

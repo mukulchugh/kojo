@@ -34,10 +34,15 @@ Goal: the smallest change that satisfies every criterion, on its own PR branch, 
 - Run typecheck and single test files often. Run the full suite once at the end.
 - Refactor after green, not inside the loop.
 - Stay inside allowed paths. Need more? Ask Spec for an amendment.
+- **Slice cap (guardrails G9):** if the slice grows past about 1,000 changed lines, stop and ask Spec for a split. Start each slice with fresh context from the card.
 
 ## PR body
 
 Use the 40-line format in `kojo-writing`: Why, What changed, Scope, Tradeoffs, Blast Radius, Verification, plus card and tip SHA. Open the PR ready for review, not as a draft, with base `staging`.
+
+- **Proving output (guardrails G8):** paste the real output of each criterion's proving command. No output means not done.
+- **Before/After table (guardrails G8):** Criterion, Before (failing test or error captured while reproducing), After (passing result on the head SHA), Proof (run link, screenshot or demo for UI).
+- **Agent-authored (guardrails G11):** add the `agent-authored` label and a "Written by Kojo (Maker)" footer.
 
 ## 3. Open the PR
 

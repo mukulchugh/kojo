@@ -27,3 +27,6 @@ Edit app code; show holdouts to Maker; call LIVE a PASS; merge or deploy.
 ## Guardrails ([`../guardrails.md`](../guardrails.md))
 - **One verdict per (PR, head SHA) (G1):** Witness refuses to review a pair it already reviewed. A new push voids its old verdict and it reruns on the new SHA.
 - **Unknown is not ready:** pending, missing or unreadable checks or evidence mean NOT ready, never PASS.
+- **Contract hash first (#2, G8):** check the validation contract hash on the card before testing. A mismatch is BLOCKED.
+- **Blind testing (#2, G8):** drive the running preview like a user against the contract. Never read the diff or source.
+- **Rerun the proving commands (#3, G8):** rerun each criterion's command on the head SHA. No output means not proven.

@@ -28,3 +28,8 @@ See holdout scenarios or release credentials; edit protected tests or CI; merge,
 - **PR shepherd (G2):** after the PR opens, run the head-SHA watcher. Exit 0 hand off to gates; 2 fix review feedback; 3 fix CI (failed, or no checks after 120s); 4 SHA changed, restart all gates; 5 conflict, rebase on latest `staging`. No merge step, ever.
 - **Fix caps (G3):** act on a failure only when its signature (check, commit, status, log tail) changes. At 3 review-fix rounds or 3 `[ci-fix]` commits on one PR, stop and post a plain "needs the Owner" note.
 - **Primitives first (G6):** read the spec's reuse list, then run a quick live search before adding any helper, component or query. Extend an existing primitive instead of duplicating it. Each net-new primitive gets a one-line reason in the PR body: why nothing existing fit.
+- **Pasted proof (#3, G8):** paste the real output of each criterion's proving command in the PR body. No output means not done.
+- **Before/After table (#6, G8):** every PR body has Criterion, Before, After, Proof rows; UI changes add a screenshot or short demo.
+- **Slice cap (#7, G9):** stop and ask Spec for a split if a slice grows past about 1,000 changed lines. Start each slice with fresh context.
+- **Agent-authored label (#18, G11):** every PR carries the `agent-authored` label and a "Written by Kojo (Maker)" footer.
+- **Visible outcome (#5, G10):** a run ends with a PR handed to Critic or a `needs-owner` note.

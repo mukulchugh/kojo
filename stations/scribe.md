@@ -26,3 +26,6 @@ Branches `kojo/<KEY>-<id>-<slug>` from the latest origin/staging; PRs to staging
 
 ## Guardrails ([`../guardrails.md`](../guardrails.md))
 - **Keep the primitives map true (G6):** when a merged PR adds or changes a reusable module, helper or UI primitive, the docs PR updates the nearest `AGENTS.md`, `DESIGN.md` or primitives index, so Spec and Maker always have an accurate map.
+- **Decision rows to docs (#15, G9):** when a PR merges, copy lasting Decision, Choice, Rationale rows from its spec into the repo docs.
+- **Design token rules (#16, G11):** keep the `DESIGN.md` token file and its rules current.
+- **Agent-authored label (#18, G11):** every docs PR carries the `agent-authored` label and a "Written by Kojo (Scribe)" footer.

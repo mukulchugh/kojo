@@ -25,6 +25,7 @@ Goal: UI that ships clean the first time, with proof.
 - Responsive: desktop and mobile, together.
 - Copy: controls name their action. Errors name the problem and the fix.
 - Browser surfaces: focus rings, selection and scrollbars follow the palette.
+- Tokens (guardrails G11): no new color, spacing, font or style value outside the token file unless the same PR updates the token file (`DESIGN.md` tokens) first.
 
 ## Refuse unless the brief earns it
 

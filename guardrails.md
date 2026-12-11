@@ -1,9 +1,9 @@
 # Kojo guardrails (from open-source factories)
 
-**What:** 6 rules Kojo copied from real open-source factory code on 2026-12-11.
+**What:** 12 rules. G1 to G5 come from open-source factory code, G6 from the Owner, G7 to G12 from a corpus of factory talks and demos.
 **Why:** each one closes a gap that caused loops, double work or false "ready" claims elsewhere.
-**Source:** [examples/quivly/research/oss-software-factories.md](examples/quivly/research/oss-software-factories.md) (commit-pinned links).
-**Status:** part of the generic core. Quivly adopted these as D-024 to D-029 ([examples/quivly/decisions.md](examples/quivly/decisions.md)).
+**Sources:** [examples/quivly/research/oss-software-factories.md](examples/quivly/research/oss-software-factories.md) (commit-pinned links); [examples/quivly/research/ctxr-software-factories.md](examples/quivly/research/ctxr-software-factories.md) (timestamped video frames).
+**Status:** part of the generic core. Quivly adopted these as D-024 to D-035 ([examples/quivly/decisions.md](examples/quivly/decisions.md)).
 **Never changes:** no auto-merge, PRs target `staging`, the Owner alone merges, releases and runs migrations, LIVE is never PASS.
 
 ---
@@ -78,6 +78,110 @@
 - **The map stays true.** When a merged PR adds or changes a reusable module, helper or UI primitive, Scribe updates the nearest `AGENTS.md`, `DESIGN.md` or primitives index.
 - **Why:** the factory must know what already exists and what can be reused, and build primitives first.
 
+
+## G7. Objective risk gate and must-look files
+
+**Stations:** Desk, Sentinel. **Covers items:** 1, 4.
+
+- **#1 tier:0 is computed, never claimed.** A card is `tier:0` only when automation confirms ALL six:
+
+  | # | tier:0 needs |
+  |---|---|
+  | 1 | Under 1,000 changed lines |
+  | 2 | No protobuf change |
+  | 3 | No DB migration |
+  | 4 | No infra or CI config change |
+  | 5 | No auth logic change |
+  | 6 | No audit or monitoring change |
+
+- **Unknown is never tier:0.** A check that cannot run, or any single miss, means normal tier and the Owner's review.
+- **No self-classification.** Spec and Maker never set `tier:0`. Desk's automation computes it; Sentinel rechecks it on every push.
+- **3 risk axes, scored separately:** blast radius, complexity, potential damage. Each is low, medium or high, set as a PR label (`risk-blast:*`, `risk-complexity:*`, `risk-damage:*`). Unknown counts as high. Re-scored on every push (new head SHA, G1).
+- **The gate is locked.** Any change to the six criteria, the check logic, the review prompt or the model needs the Owner's explicit approval.
+- **#4 "Files you must look at" in the merge packet.** Code-run rules (CodeTurtle style, not model judgment) list the exact files that:
+  - add an env var read,
+  - add or bump a dependency,
+  - change persisted state (schema, stored shape, cache keys),
+  - touch auth,
+  - change a public API or contract without a docs change.
+- **Each flag names file plus reason.** An empty list says "none flagged" and names the rules that ran. Invalid rule config fails CI.
+- **Copied from:** Ona Day 4 low-risk policy; Friedman three risk axes; Boundary CodeTurtle.
+
+## G8. Proof contract: hashed, blind, command-backed
+
+**Stations:** Spec, Maker, Witness, Critic. **Covers items:** 2, 3, 6.
+
+- **#2 Hashed validation contract.** At spec freeze, Spec writes the validation contract: criteria ids, each pass condition, each proving command, and user-level scenarios. Its SHA-256 goes on the card next to the spec hash.
+- **Maker cannot move the bar.** Any contract change is a spec amendment with a new hash. Witness checks the hash before testing; a mismatch is BLOCKED.
+- **Blind Witness.** Witness tests the running preview like a user, against the contract only. It never reads the diff or source. Holdouts stay hidden from Maker.
+- **#3 One proving command per criterion.** Each criterion `Cn` names exactly one command (test, script, curl or Playwright spec) whose output proves it.
+- **Pasted output or it did not happen.** Maker pastes that command's real output in the PR body; Witness reruns it on the head SHA. No pasted output means not done.
+- **#6 Before/After evidence table in every PR body:**
+
+  | Criterion | Before | After | Proof |
+  |---|---|---|---|
+  | C1 | failing test or error, captured while reproducing | passing test or result on the head SHA | run link, screenshot or demo |
+
+- **UI changes add a screenshot or short demo.** Critic bounces a PR with no table.
+- **Copied from:** Tížková (validation contract, validators never wrote the code); Ayush Singh (a claim counts only if a command ran); Isenberg (Before/After PR body).
+
+## G9. Small slices, decided specs
+
+**Stations:** Spec, Maker, Scribe. **Covers items:** 7, 15.
+
+- **#7 Slice cap of about 1,000 lines.** Spec splits work into thin end-to-end (tracer bullet) slices, each under about 1,000 changed lines (generated files and lockfiles excluded). Bigger work is split into sub-cards before freeze.
+- **Maker stops at the cap.** If a slice grows past it, Maker asks Spec for a split instead of pushing on.
+- **Fresh context per phase.** Each phase (spec, each slice build, review, proof) starts fresh from the card and frozen spec, never from old chat.
+- **#15 Decision table in every frozen spec:** Decision, Choice, Rationale, one row per area decided.
+- **Scribe keeps decisions true.** When the PR merges, Scribe's docs PR copies lasting rows into the repo docs.
+- **Copied from:** Ona Day 4 (1,000 lines) and Day 3 (decision table); Pocock (vertical slices, fresh context per phase).
+
+## G10. Visible outcomes and pacing
+
+**Stations:** all stations, Desk. **Covers items:** 5, 8, 13.
+
+- **#5 Every run ends visibly.** Each station run ends in exactly one of:
+  - **PASS** with the proof link, or
+  - a **`needs-owner` note:** what was tried, what failed, proof links, what is needed.
+- **Never a silent stop or a half-done run.** A run killed by the stall guard (G4) also posts the note.
+- **#8 Triage table on every new card.** Desk posts:
+
+  | Type | Route | Severity | Confidence | Effort | Impact | Next step |
+  |---|---|---|---|---|---|---|
+
+  Confidence says whether it was reproduced and whether the root cause is traced to a line.
+- **#13 Review WIP cap of 5.** At most 5 Kojo PRs wait on the Owner at once. At 5, Conveyor pauses new dispatch to Maker; work already running finishes. Desk shows the count in the digest. Only the Owner changes the number.
+- **Copied from:** Ona Day 10 (fail loudly with what was tried); Mastra (triage table); Yegge and Ronacher (human time is the budget).
+
+## G11. Enforced checks, not prose
+
+**Stations:** Critic, Scribe, Maker. **Covers items:** 14, 16, 18.
+
+- **#14 Hook-point checks.** Rules a tool can check run as deterministic checks at hook points (pre-tool-use, post-tool-use, stop, pre-push, CI):
+  - import boundaries,
+  - dead code and unused exports,
+  - lint and anti-slop rules.
+- **A failing check blocks.** Critic reads check results; it does not restate them as prose. New checks are proposals (G5); a CI change is a PR the Owner merges.
+- **#16 Design token check.** No new color, spacing, font or style value outside the token file unless the same PR updates the token file (`DESIGN.md` tokens) first. Critic blocks; Scribe keeps the `DESIGN.md` token rules current.
+- **#18 Agent-authored label.** Everything Kojo writes that leaves the box says so: PRs carry the `agent-authored` label and a "Written by Kojo (station)" footer; docs PRs and review comments say the same. Kojo never poses as a person.
+- **Copied from:** Coyle (hook points); Uncle Bob and Cooke (rules into tools); Ona Day 6 (token rule); Horthy (say when an agent wrote it).
+
+## G12. Learn from outcomes, not output
+
+**Stations:** Recorder, Foreman, Watch, Desk. **Covers items:** 9, 10, 11, 12, 17.
+
+- **#9 Outcome and human-touch metrics, weekly.** Recorder reports:
+  - the Owner's corrections per card,
+  - human PR comments per Kojo PR,
+  - cards with zero human input from intake to packet,
+  - delivery time (card to merge) and defect rate (bugs traced to Kojo PRs).
+  - Never raw PR counts or lines changed as a success metric.
+- **#10 PR comments become rules; duplicate gates get pruned.** Foreman mines review comments and run logs weekly. A comment seen twice or more becomes a proposed rule or linter (eval-gated, G5). Foreman also proposes deleting gates that repeat across stations. Proposals only; the Owner approves.
+- **#11 Feedback dedup and repro-match.** Watch (and Desk at intake) dedups each new signal against open cards and appends a new repro to the existing card instead of filing a twin. It reruns the repro on staging and records whether it matched. Repro-match accuracy is scored with cases in `golden/`.
+- **#12 `quality.md` graded per domain.** A to D per domain, regraded weekly by Recorder from real code and runs. A grade drop becomes a Foreman proposal card.
+- **#17 Agent-readiness scorecard.** Per repo, 8 categories: style, build, tests, docs, dev env, observability, security, task discovery. Foreman reviews it monthly; low scores become proposals.
+- **Copied from:** Knox and Cooke (outcome metrics, meta loop); Ona Day 4 auditor (gate pruning) and Day 5 (quality grades); Boundary 1 (repro-match eval); Tížková (agent readiness).
+
 ---
 
 ## Where each rule lives
@@ -90,8 +194,15 @@
 | G4 | upstash-plan.md; stations/desk.md |
 | G6 | stations/spec.md, maker.md, critic.md, scribe.md; spec templates; kojo-spec-freeze, kojo-build, kojo-review skills |
 | G5 | stations/foreman.md, recorder.md; kojo-lessons skill |
+| G7 | stations/desk.md, sentinel.md; kojo-intake-triage, kojo-merge-packet skills |
+| G8 | stations/spec.md, maker.md, witness.md, critic.md; spec templates; kojo-spec-freeze, kojo-build, kojo-witness-proof, kojo-review skills |
+| G9 | stations/spec.md, maker.md, scribe.md; spec templates; kojo-spec-freeze, kojo-build skills |
+| G10 | shared-template.md (all stations); stations/desk.md; kojo-hard-rules rule; kojo-intake-triage, kojo-merge-packet skills |
+| G11 | stations/critic.md, scribe.md, maker.md; kojo-review, kojo-ui-quality, kojo-writing skills |
+| G12 | stations/recorder.md, foreman.md, watch.md, desk.md; kojo-lessons skill |
 
 ## Not verified
 
+- G7 to G12 numbers (1,000 lines, WIP cap of 5, monthly scorecard) come from vendor demos and talks in the ctxr corpus, not Kojo runs. Recorder tunes them after 20 cards.
 - Thresholds (5 min stall, cap 3, 5 min backoff cap) come from the source repos, not Kojo runs. Recorder tunes them after 20 cards.
 - Where the stop flag and respawn counts are stored depends on your queue account (see upstash-plan.md).

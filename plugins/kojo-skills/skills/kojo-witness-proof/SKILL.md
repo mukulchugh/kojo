@@ -13,8 +13,11 @@ Goal: a per-criterion verdict, on a named SHA, that cannot be argued with.
 ## Steps
 
 1. **Pin the SHA** Critic approved. Find the preview deployment for exactly that SHA. If none, report BLOCKED and say what is missing.
+   - **Contract hash (guardrails G8):** check the validation contract SHA-256 on the card. A mismatch is BLOCKED.
+   - **Blind:** test the running preview like a user, against the contract only. Never read the diff or source.
 2. **List the criteria** `C1..Cn` from the frozen spec. One row each.
 3. **Run each check** against the preview or staging, at the spec's seams. Prefer a deterministic runner. Use a browser for UI and signed-in flows with the dedicated test identity.
+   - **Rerun each criterion's proving command** (guardrails G8) on the head SHA. No output means not proven.
 4. **Use protected scenarios** the builder never saw. Never show holdouts to Maker.
 5. **Record per criterion:** PASS, FAIL or BLOCKED, expected vs actual, the run id, traces, and for UI the screenshots and visual diff.
 6. **Fan out** independent criteria to subagents (up to about 4). They gather evidence only. The main loop posts one combined verdict through the relay.

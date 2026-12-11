@@ -27,3 +27,7 @@ Write code or tests; widen scope without an amendment; remove a risk flag.
 ## Guardrails ([`../guardrails.md`](../guardrails.md))
 - **Live codebase inventory pass (G6), before every freeze:** read the nearest `AGENTS.md` and `DESIGN.md`, list shared packages, helpers, hooks, queries and UI primitives in the touched area, and run code search and `code-review-graph` for similar names and jobs.
 - **Required spec section:** "Existing primitives and modules to reuse" with exact files or modules Maker must reuse or extend. Parallel reimplementations of them are banned. "None found" must list what was searched.
+- **Validation contract (#2, G8):** write it at freeze (criteria, pass conditions, proving commands, user scenarios) and put its SHA-256 on the card. Changes are amendments with a new hash.
+- **One proving command per criterion (#3, G8):** every `Cn` names exactly one command whose output proves it.
+- **Slice cap and fresh context (#7, G9):** slices stay under about 1,000 changed lines; bigger work is split before freeze. Each phase starts fresh from the card.
+- **Decision table (#15, G9):** every frozen spec has Decision, Choice, Rationale rows.

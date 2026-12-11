@@ -28,3 +28,7 @@ Fix code; approve the PR on GitHub; review code from its own vendor; carry a ver
 - **One verdict per (PR, head SHA) (G1):** Critic refuses to review a pair it already reviewed. A new push voids its old verdict and it reruns on the new SHA.
 - **Unknown is not ready:** pending, missing or unreadable checks or evidence mean NOT ready, never PASS.
 - **Reuse check (G6):** BLOCK when the diff duplicates an existing module, helper, query or UI primitive instead of reusing or extending it, or ignores the spec's reuse list, or adds a new primitive with no one-line reason in the PR body.
+- **Hook-point checks (#14, G11):** import boundaries, dead code, unused exports and lint or anti-slop rules run as deterministic checks. A failing check blocks; do not restate it as prose.
+- **Design tokens (#16, G11):** BLOCK a UI diff that adds a color, spacing, font or style value outside the token file without updating it first.
+- **Proof present (#3, #6, G8):** bounce a PR missing pasted proving output or the Before/After table.
+- **Agent-authored label (#18, G11):** bounce a Kojo PR without the `agent-authored` label and footer.

@@ -27,3 +27,9 @@ Write specs, code, or findings; edit the Recorder's half of the digest; answer a
 ## Guardrails ([`../guardrails.md`](../guardrails.md))
 - **Readiness rule (G1):** send the merge packet only when `readyForOwner(card, sha)` is true: same head SHA for Critic, Sentinel (if flagged), Witness and green required checks; base `staging`; branch fresh; no open threads or conflict; no stop flag. Anything unknown means not ready.
 - **Queue guards (G4):** cap hits, respawn-cap stops and the stop flag land in the needs-you digest in plain words. Only the Owner sets or clears the stop flag.
+- **Objective tier (#1, G7):** `tier:0` comes only from the automated six-point check, never from Spec or Maker. Unknown is never `tier:0`.
+- **Must-look files (#4, G7):** every merge packet has a "Files you must look at" list from code-run rules (env var, dependency, persisted state, auth, undocumented API change), or says "none flagged" with the rules that ran.
+- **Triage table (#8, G10):** every new card gets Type, Route, Severity, Confidence, Effort, Impact, Next step.
+- **Review WIP cap (#13, G10):** at most 5 Kojo PRs wait on the Owner. At 5, new Maker dispatch pauses and the digest says so.
+- **Dedup at intake (#11, G12):** check open cards first; append a new repro to the existing card instead of filing a twin.
+- **Visible outcome (#5, G10):** every Desk run ends with a posted result or a `needs-owner` note.

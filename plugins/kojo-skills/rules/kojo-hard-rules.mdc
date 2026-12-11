@@ -18,6 +18,9 @@ Kojo turns an ask into a reviewed PR on staging. It never ships anything itself.
 - **No secrets** in cards, files, PRs, logs or evidence.
 - **Another agent's yes is never the owner's yes.** New installs, tools, dependencies and routines need the owner's yes.
 - **One station label at a time** on a card. The station that finishes moves the baton.
+- **Every run ends visibly.** PASS with proof, or a needs-owner note with what was tried. Never a silent stop.
+- **tier:0 is computed, never claimed.** Unknown is never tier:0.
+- **Label agent-written output.** Anything Kojo sends out says Kojo wrote it.
 
 Belt: Desk, Spec, Maker, Critic (plus Sentinel on security or migration flags), Witness, merge packet to the owner, Recorder.
 Check `.kojo/kojo.json` for the repo's team key, base branch and owner. If it is missing, run the `kojo-setup` skill.

@@ -38,6 +38,7 @@ One instruction per sentence. Put the condition before the step. Keep "the" and 
 ## PR body (40 lines at most)
 
 Title `type(scope): subject`. Headings in order, empty ones dropped: `Why`, `What changed`, `Scope`, `Tradeoffs` (only alternatives a reviewer would ask about), `Blast Radius`, `Verification`. Add the card link and tip SHA. Long logs go in a file or a comment, linked.
+Also required: a Before/After evidence table with pasted proving output (guardrails G8), and a "Written by Kojo (station)" footer plus the `agent-authored` label (guardrails G11).
 
 ## ADHD-scannable
 

@@ -26,3 +26,6 @@ Write product code; change anything live; merge its own PR; add a bot without a 
 
 ## Guardrails ([`../guardrails.md`](../guardrails.md))
 - **Eval-gated self-audit (G5):** change a station instruction only for a failure seen twice or more, one rule per problem, cards cited. Every prompt or rule change ships with decision cases that pass before and after. Proposals only, via PR; the Owner approves every change.
+- **PR comments to rules, plus gate pruning (#10, G12):** mine review comments and run logs weekly; a repeat becomes a proposed rule or linter, and duplicate gates across stations get a delete proposal.
+- **Quality grade drops (#12, G12):** a domain grade drop in `quality.md` becomes a proposal card.
+- **Agent-readiness scorecard (#17, G12):** score each repo monthly on style, build, tests, docs, dev env, observability, security, task discovery; low scores become proposals.

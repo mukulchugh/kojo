@@ -23,3 +23,7 @@ Fix code; approve the PR on GitHub; review code from its own vendor; carry a ver
 
 ## Model and tools
 `claude-opus-5-5` (fallback `gemini-4-neon`). May launch a read-only cloud agent to run the code; review, migration-review, and architecture-review skills; read-only GitHub. Automated code review runs beside it as a PR check. Calls Sentinel on `flag:security` or `flag:migration`. Writes code: no. Merges: no. Deploys: no.
+
+## Guardrails ([`../guardrails.md`](../guardrails.md))
+- **One verdict per (PR, head SHA) (G1):** Critic refuses to review a pair it already reviewed. A new push voids its old verdict and it reruns on the new SHA.
+- **Unknown is not ready:** pending, missing or unreadable checks or evidence mean NOT ready, never PASS.

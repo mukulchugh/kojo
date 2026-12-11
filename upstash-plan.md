@@ -24,7 +24,7 @@ No tokens, keys, or URLs are stored in this repository.
 | `factory.station.critic` | Conveyor on `station:critic` | Critic | `card_id`, `tip_sha` |
 | `factory.station.sentinel` | Conveyor on `station:critic` + `flag:security` or `flag:migration` | Sentinel | `card_id`, `tip_sha` |
 | `factory.station.witness` | Conveyor on `station:witness` | Witness | `card_id`, `tip_sha`, `preview_url` |
-| `factory.packet.ready` | Conveyor when all gates pass on one SHA | Desk (merge packet to Owner) | `card_id`, `sha` |
+| `factory.packet.ready` | Conveyor when `readyForOwner(card, sha)` is true ([G1](guardrails.md)) | Desk (merge packet to Owner) | `card_id`, `sha` |
 | `factory.station.recorder` | Conveyor on `Done`, `Canceled`, or stall | Recorder (fresh run) | `card_id` only |
 | `factory.staging.moved` | GitHub push to `staging` | Conveyor (refresh open branches, rerun gates) | `new_staging_sha` |
 | `factory.dlq` | QStash dead letters | Desk needs-you digest | `message_id`, `topic` |
@@ -45,9 +45,14 @@ No tokens, keys, or URLs are stored in this repository.
 
 ## 4. Delivery rules
 
-- **Dedup key:** `<card_id>+<station>+<sha>`. A retry never starts a second run.
+- **Dedup key:** `<card_id>+<station>+<sha>`. A retry never starts a second run. CI and review nudges add the failure signature (check, commit, status, log tail) and fire only when it changes ([G3](guardrails.md)).
 - **Signature verification:** Verify every QStash call with both current and next signing keys.
-- **Retries:** 3 retries with exponential backoff, then route to `factory.dlq`.
+- **Retries:** 3 retries, exponential backoff from 10s, doubling, capped at 5 min, then route to `factory.dlq` ([G4](guardrails.md)).
 - **Flow control:** One in-flight message per card per station; Maker capped at 5 parallel lanes per card.
 - **Back-pressure:** Pause new `factory.station.maker` publishes while 3 `tier:1` or `tier:2` merge packets are waiting on the Owner.
+- **Queue guards ([G4](guardrails.md)):**
+  - **Stall kill:** a run with no agent activity for 5 min (suggested) is stopped and retried.
+  - **Re-read before dispatch:** Conveyor re-reads the Linear card state right before each dispatch and skips moved, canceled or held cards.
+  - **Respawn cap:** count per card and station, saved durably (not in memory). At 3, stop and tell Desk.
+  - **Stop flag:** one factory-wide flag checked before every dispatch. Set, new dispatch halts. Only the Owner sets or clears it.
 - **Schedules (require Owner approval):** daily digest and factory tick for timeouts and expiries.

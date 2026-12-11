@@ -23,3 +23,7 @@ Edit app code; show holdouts to Maker; call LIVE a PASS; merge or deploy.
 
 ## Model and tools
 `muse-wonder-1.0` as a UI-judgment trial (unverified); a deterministic runner judges first. Headless Playwright in GitHub Actions against the PR preview; a cloud agent with a browser for exploratory and signed-in checks; a dedicated test identity from the vault; QA skill. Writes code: no. Merges: no. Deploys: no.
+
+## Guardrails ([`../guardrails.md`](../guardrails.md))
+- **One verdict per (PR, head SHA) (G1):** Witness refuses to review a pair it already reviewed. A new push voids its old verdict and it reruns on the new SHA.
+- **Unknown is not ready:** pending, missing or unreadable checks or evidence mean NOT ready, never PASS.

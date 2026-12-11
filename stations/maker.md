@@ -23,3 +23,7 @@ See holdout scenarios or release credentials; edit protected tests or CI; merge,
 
 ## Model and tools
 `grok-4.7` on a cloud agent VM (fallback `claude-sonnet-5-5`, review then moves to `gemini-4-neon`). One VM per lane, at most 5 lanes per card; DB, API, backend, UI, and docs checklists as skills; branch-only GitHub access; branches from the latest `origin/staging`, PRs to `staging` only, rebases on `staging` before the packet; automation memories off; writes tests test-first from golden cards. Writes code: yes, PR branch only. Merges: no. Deploys: no.
+
+## Guardrails ([`../guardrails.md`](../guardrails.md))
+- **PR shepherd (G2):** after the PR opens, run the head-SHA watcher. Exit 0 hand off to gates; 2 fix review feedback; 3 fix CI (failed, or no checks after 120s); 4 SHA changed, restart all gates; 5 conflict, rebase on latest `staging`. No merge step, ever.
+- **Fix caps (G3):** act on a failure only when its signature (check, commit, status, log tail) changes. At 3 review-fix rounds or 3 `[ci-fix]` commits on one PR, stop and post a plain "needs the Owner" note.

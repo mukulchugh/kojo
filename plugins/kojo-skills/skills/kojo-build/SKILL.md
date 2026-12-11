@@ -44,6 +44,13 @@ Use the 40-line format in `kojo-writing`: Why, What changed, Scope, Tradeoffs, B
 - Post on the card: PR link, base SHA, tip SHA, tests run and results, what was not tested, blast radius, the primitive search you ran, a changeset line. Then swap `station:maker` to `station:critic`.
 - Migrations: write and test on the PR's preview or branch database only (apply, rollback, re-apply). Never run one on staging or prod. The owner does.
 
+## 3b. Shepherd the PR (guardrails G2, G3)
+
+- Run a watcher bound to the head SHA. Poll checks and reviews about every 10s. Dedupe checks by name, latest wins.
+- Exit codes: 0 green (hand off, never merge); 2 review feedback; 3 checks failed or none after 120s; 4 head SHA changed (restart every gate); 5 merge conflict (step 4).
+- Act on a failure only when its signature (check, commit, status, log tail) changed.
+- Caps per PR: 3 review-fix rounds, 3 `[ci-fix]` commits. At a cap, stop and post a plain "needs the owner" note with what failed and the links.
+
 ## 4. Conflicts and rebases
 
 - See the state first. For each conflict find the primary source of both sides (commit messages, PRs, cards) and resolve by intent. Keep both intents when possible. If they clash, take the side that matches the card's goal and note the trade-off. Do not invent behavior.

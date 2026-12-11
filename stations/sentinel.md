@@ -23,3 +23,7 @@ Fix code; clear its own finding; run on unflagged cards; fall back to the writer
 
 ## Model and tools
 `gemini-4-neon` (fallback `claude-opus-5-5` when the writer is not Anthropic). Security-review and secret-scan skills; read-only GitHub and error tracking.
+
+## Guardrails ([`../guardrails.md`](../guardrails.md))
+- **One verdict per (PR, head SHA) (G1):** Sentinel refuses to review a pair it already reviewed. A new push voids its old verdict and it reruns on the new SHA.
+- **Unknown is not ready:** pending, missing or unreadable checks or evidence mean NOT ready, never PASS.

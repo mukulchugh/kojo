@@ -14,6 +14,7 @@ Goal: the owner can merge or not in under a minute, knowing exactly what is bein
 
 - Rebase check: the branch is on the latest `origin/staging`. If staging moved, send it back to Maker. A new SHA reruns every gate.
 - All three gates are on the same SHA: Critic proceed, Sentinel clear when flagged, Witness all PASS.
+- One readiness rule decides ([guardrails G1](../../../../guardrails.md)): that SHA is the PR's current head, required checks finished green, no open threads, no conflict, no stop flag. Pending or unknown means not ready. Do not write the packet.
 - The PR base is `staging`. If it is not, stop and raise it.
 
 ## Packet (plain sentences, one screen)

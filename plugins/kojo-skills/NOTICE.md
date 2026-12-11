@@ -8,7 +8,7 @@ Copyright (c) 2026 Matt Pocock. https://github.com/mattpocock/skills
 License text: [licenses/MIT-mattpocock-skills.txt](licenses/MIT-mattpocock-skills.txt)
 
 Adapted into: kojo-grill, kojo-intake-triage, kojo-spec-freeze, kojo-card-split, kojo-build, kojo-review, kojo-diagnose, kojo-inquiry, kojo-architecture-sweep, kojo-handoff, kojo-setup. Ideas from `tdd` also appear in kojo-witness-proof.
-Changes: rewritten for Kojo (Linear KOJO cards, frozen specs, staging-only PRs, owner-only merges), merged where sources overlapped, and shortened.
+Changes: rewritten for Kojo (Linear Kojo cards, frozen specs, staging-only PRs, owner-only merges), merged where sources overlapped, and shortened.
 
 ## Impeccable by Paul Bakaus (Apache License 2.0)
 

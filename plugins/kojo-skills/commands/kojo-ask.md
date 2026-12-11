@@ -22,4 +22,5 @@ Pick the one best skill for the user's situation and say why in one line. Then l
 - Parallel subagents wanted: `kojo-fanout`
 - Engineering rules for building or reviewing: `kojo-principles`
 - Writing a PR body, doc or post: `kojo-writing`
+- PR merged, docs and decisions must be logged: `kojo-docs-pr`
 - Fresh repo: `kojo-setup`

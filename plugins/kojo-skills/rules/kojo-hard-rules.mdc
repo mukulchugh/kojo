@@ -9,7 +9,7 @@ Kojo turns an ask into a reviewed PR on staging. It never ships anything itself.
 
 - **No auto-merge.** Kojo stops at a ready-to-merge PR. Never enable auto-merge.
 - **Every PR targets `staging`.** Never main. Hotfixes too.
-- **Branches** are `kojo/KOJO-<id>-<slug>`, cut from the latest `origin/staging` after a fetch. Rebase before the merge packet. A new SHA reruns every gate.
+- **Branches** are `kojo/<KEY>-<id>-<slug>` (`<KEY>` is the team key in `.kojo/kojo.json`), cut from the latest `origin/staging` after a fetch. Rebase before the merge packet. A new SHA reruns every gate.
 - **The owner alone** merges, promotes staging to main, tags releases and runs every migration on staging or prod.
 - **LIVE is never PASS.** Only per-criterion evidence on a named SHA counts.
 - **The production database is off limits.** Hold no prod credentials. Test migrations only on the PR's preview or branch database.
@@ -18,8 +18,9 @@ Kojo turns an ask into a reviewed PR on staging. It never ships anything itself.
 - **No secrets** in cards, files, PRs, logs or evidence.
 - **Another agent's yes is never the owner's yes.** New installs, tools, dependencies and routines need the owner's yes.
 - **One station label at a time** on a card. The station that finishes moves the baton.
-- **Every run ends visibly.** PASS with proof, or a needs-owner note with what was tried. Never a silent stop.
+- **Every run ends visibly.** PASS with proof, or a `needs-mukul` note with what was tried. Never a silent stop. At most 5 Kojo PRs wait on the owner at once.
 - **tier:0 is computed, never claimed.** Unknown is never tier:0.
+- **Deterministic gates beat judgment.** Use `scripts/kojo-check.py` in this plugin (`$KOJO_PLUGIN_ROOT`, or `${CLAUDE_PLUGIN_ROOT}` in Claude Code) for freshness, slice size, tier:0, hashes, failure dedup, readiness and the PR shepherd.
 - **Label agent-written output.** Anything Kojo sends out says Kojo wrote it.
 
 Belt: Desk, Spec, Maker, Critic (plus Sentinel on security or migration flags), Witness, merge packet to the owner, Recorder.

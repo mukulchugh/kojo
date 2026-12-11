@@ -1,49 +1,56 @@
 ---
 name: kojo-card-split
-description: "Use when a frozen spec is too big for one Maker lane or one fresh context window and must be split into KOJO sub-cards with blocking edges, so many Maker lanes can run in parallel."
+description: "Splits a frozen spec or large card into vertical sub-cards, each under about 1,000 changed lines and one fresh context window, with blocking edges, an expand-migrate-contract path for wide refactors, and a plan gate. Use when a slice would exceed the G9 cap, when route:large work needs a plan, or when shared files force ordering. Do not use for a card that already fits one slice (use kojo-spec-freeze), and do not create cards for tier:2, route:large or route:product before the owner's yes."
 ---
 
 # Kojo Card Split
 
 Station: Spec (writes the split), Desk (creates the cards after the owner's yes).
-Credit: adapted from mattpocock/skills `to-tickets` (MIT, (c) 2026 Matt Pocock). Tickets became Linear KOJO sub-issues. The interactive quiz became a plan gate. Also adapted from pstack `figure-it-out`, `multi-phase-plan` and the `feature` playbook of `poteto-mode` (MIT, (c) 2026 Lauren Tan).
+Credit: adapted from mattpocock/skills `to-tickets` (MIT, (c) 2026 Matt Pocock). Also adapted from pstack `figure-it-out`, `multi-phase-plan` and the `feature` playbook of `poteto-mode` (MIT, (c) 2026 Lauren Tan).
 
-Goal: tracer-bullet slices that each ship alone, so Maker can run as many lanes as there are ready cards.
+## Contract
+
+- **Inputs:** a frozen spec (or a `route:large` card) and its criteria.
+- **Output:** a numbered breakdown on the parent card (title, blocked by, criteria covered, estimated lines, what it delivers), then sub-cards once approved.
+- **Invariants:** each slice under about 1,000 changed lines (G9) and demoable alone; one branch `kojo/<KEY>-<id>-<slug>` and one PR to staging per sub-card; shared files serialized by blocking edges; `flag:migration` slices run by the owner; no fixed lane cap, only the WIP cap of 5 PRs waiting on the owner (G10) and the spend budget.
+- **Terminal states:** `PASS` (approved breakdown, sub-cards created with edges) or `needs-mukul` (plan gate waiting on the owner's yes).
 
 ## Slice rules
 
-- Each slice cuts a narrow but complete path through every layer it touches (schema, API, UI, tests). Not one layer at a time.
-- Each slice is demoable or verifiable on its own and fits one fresh context window.
+- Cut a narrow but complete path through every layer it touches (schema, API, UI, tests). Not one layer at a time.
 - Prefactor first: make the change easy, then make the easy change.
-- Each slice gets its own sub-issue, its own branch `kojo/KOJO-<id>-<slug>` (the sub-issue id) and its own PR to staging.
+- Each card lists its blockers. Cards with no open blockers are ready now.
+- Shared files (schema, migration numbering, lockfile, route tables): one card at a time.
+- Every criterion `Cn` maps to exactly one slice. Never split one criterion across lanes that write the same file.
 
-## Blocking edges
+## Wide refactors: expand, migrate, contract
 
-- Each card lists the cards that block it. No blockers means ready now.
-- Cards with no open blockers are ready. Their count sets how many Maker lanes can start. There is no fixed lane cap, only the spend budget.
-- Shared files (schema, migration numbering, lockfile, route tables): one card at a time. Add a blocking edge so later cards wait.
-- Mark any slice that needs a migration with `flag:migration`. The owner runs it.
-
-## Wide refactors
-
-One mechanical change that fans across the codebase (rename a column, retype a shared symbol) does not fit a vertical slice. Use expand, migrate, contract:
 1. Expand: add the new form next to the old. Nothing breaks.
 2. Migrate call sites in batches sized by blast radius, one card per batch, each blocked by the expand.
 3. Contract: delete the old form in a card blocked by every batch.
 
-## Plan gate
+## Large-route plan
 
-Post the breakdown on the parent card as a numbered list: title, blocked by, what it delivers. For `tier:2`, `route:large` and `route:product` wait for the owner's yes before creating cards. Smaller work may proceed.
+1. **Frame:** done as a falsifiable predicate, scope in rough units, rigor level (higher for one-way doors).
+2. **Order:** riskiest unknown first; the verification harness before features; capture the baseline first.
+3. **Throughput checkpoint** (four lines): blocking first steps, independent workstreams, shared mutable state, smallest safe decomposition. "n/a" needs a reason.
+4. **Verdicts:** VERIFIED, NOT VERIFIED or INCONCLUSIVE. Inconclusive is not a pass.
 
-## Large-route plan (route:large, or work a person reviews after stepping away)
+## Checks
 
-1. **Frame:** the definition of done as a falsifiable predicate, the scope in rough units, and the rigor level (higher for one-way doors and wide blast radius). Rigor means gates and artifacts, not "try harder".
-2. **Order:** riskiest unknown first. Scaffold and the verification harness come before features. Capture the baseline from the pre-change state so the check reads "old value vs new value".
-3. **Throughput checkpoint,** four lines on the parent card: blocking first steps, independent workstreams, shared mutable state (split it, serialize only for real invariants), and the smallest safe decomposition. A dimension that does not apply says "n/a" and why.
-4. **Per card:** one change, its own evidence. Boxes for what it depends on, the paths it edits, the result you see, and its verification (unit, live and, for flag:perf, the metric with its trunk baseline).
-5. **Verdicts:** VERIFIED, NOT VERIFIED or INCONCLUSIVE. Inconclusive is not a pass. Do not hide a negative result.
-6. Code-coupled work (one feature, one migration) goes to one owner who fans out after the blocking phase.
+```bash
+python3 "$KOJO_PLUGIN_ROOT/scripts/kojo-check.py" branch-name "kojo/DESK-42-add-export" --key DESK   # each sub-card branch
+```
+
+The breakdown is valid only when every `Cn` from the spec appears in exactly one slice and every slice estimate is under 1,000 lines.
+
+## Failure modes
+
+- Horizontal slices (all schema, then all API): nothing is demoable until the last card.
+- Two lanes editing the same file with no blocking edge, then a conflict loop.
+- Creating cards before the plan gate on gated routes.
+- Inventing a lane cap; the real limits are the WIP cap and the budget.
 
 ## Never
 
-Create more cards than the owner approved. Split one criterion across lanes that write the same file. Skip the blocking edge. Post in code: say in plain words what each slice delivers.
+Create more cards than the owner approved. Skip a blocking edge. Describe slices in code instead of plain words.

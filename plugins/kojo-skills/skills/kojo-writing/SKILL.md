@@ -1,48 +1,60 @@
 ---
 name: kojo-writing
-description: "Use when writing or editing anything a person will read: PR descriptions, card posts, docs, READMEs, release notes, merge packets, or when a message needs restating in plain words. Applies plain-language, structure and anti-slop rules."
+description: "Applies Kojo's plain-language, anti-slop and structure rules to anything a person reads: PR bodies (40 lines, Before/After table, pasted proof, agent-authored footer), card posts, docs, READMEs and packets, and restates text plainly on request. Use when writing or editing human-facing text, or when asked to say something plainly. Do not use for decision logging in docs PRs (use kojo-docs-pr) or for the merge packet's content rules (kojo-merge-packet)."
 ---
 
 # Kojo Writing
 
 Station: Scribe (primary), Desk, Maker (PR bodies), Recorder.
-Credit: adapted from pstack `unslop`, `technical-writing`, `bro` and `in-your-own-words` by Lauren Tan (MIT, (c) 2026 Lauren Tan). Rewritten for Kojo. Technical writing standards in that source draw on Diataxis, the Google developer style guide, ASD-STE100 and Global English.
+Credit: adapted from pstack `unslop`, `technical-writing`, `bro` and `in-your-own-words` by Lauren Tan (MIT, (c) 2026 Lauren Tan). Its standards draw on Diataxis, the Google developer style guide, ASD-STE100 and Global English.
 
-Goal: a tired reader understands it on the first read.
+## Contract
+
+- **Inputs:** the facts to say and the reader.
+- **Output:** text that passes the checks below; a PR body in the format below.
+- **Invariants:** every post has the five parts (what happened, why, proof link, what is next, what the owner must do); no em dashes; no invented numbers; no secrets or private data; anything Kojo writes says so (G11); PR bodies carry pasted proving output and a Before/After table (G8).
+- **Terminal states:** `PASS` (checks pass) or `needs-mukul` when a fact needed for the text is unknown and only the owner has it.
 
 ## Always
 
-- The five parts: what happened, why, the proof link, what is next, what the owner must do.
-- Plain words, short sentences, one idea each. Use "use", not "utilize". Active voice, name the actor.
-- Real names: the actual file, flag, command, card. Not a synonym.
-- Say what is unverified. Be specific: not "schema changes can cause issues", but "a column rename fails the build".
-- Restate when asked ("say that plainly"): same facts, no jargon, like one person talking to another.
+- Plain words, short sentences, one idea each. Active voice; name the actor.
+- Real names: the actual file, flag, command, card.
+- Say what is unverified. Be specific ("a column rename fails the build", not "schema changes can cause issues").
+- ADHD-scannable: urgent item first, short bold titles, one next step per item, detail collapsed or linked.
 
 ## Cut these AI tells
 
-Trailing "-ing" phrases that add no fact. Vague attributions ("experts say"). Words like additionally, crucial, delve, enhance, foster, landscape, pivotal, showcase, testament, vibrant. "Serves as" for "is". "Not just X but Y". Forced groups of three. Em dashes (Kojo bans them). Chatbot openers and closers. Praise openers. Generic conclusions. Stacked hedges (one "may" at most). Metaphor nouns (substrate, surface, harness, north star, flywheel). Bold labels that repeat their line. Decorative emoji.
+Trailing "-ing" phrases with no fact. Vague attributions. Additionally, crucial, delve, enhance, foster, landscape, pivotal, showcase, testament, vibrant. "Serves as" for "is". "Not just X but Y". Forced groups of three. Em dashes. Chatbot openers and closers. Praise openers. Generic conclusions. Stacked hedges. Metaphor nouns (substrate, north star, flywheel). Bold labels that repeat their line. Decorative emoji.
 
-## Docs: pick one mode
+## Docs: one mode per page
 
-- **Tutorial:** learning by doing, every step shows a result.
-- **How-to:** steps to a goal, action only.
-- **Reference:** dry facts for lookup.
-- **Explanation:** why, with context and trade-offs.
-
-Do not mix modes in one page. Split and link. Docs must match what shipped: every count or tree claim is true at the commit that lands it, and says the command that regenerates it.
-
-## Instructions
-
-One instruction per sentence. Put the condition before the step. Keep "the" and "a". One word per thing. Numbered lists for sequences, bullets otherwise. Sentence case headings.
+Tutorial (learn by doing), how-to (steps to a goal), reference (facts for lookup), explanation (why and trade-offs). Split and link instead of mixing. Every count or tree claim is true at the commit that lands it.
 
 ## PR body (40 lines at most)
 
-Title `type(scope): subject`. Headings in order, empty ones dropped: `Why`, `What changed`, `Scope`, `Tradeoffs` (only alternatives a reviewer would ask about), `Blast Radius`, `Verification`. Add the card link and tip SHA. Long logs go in a file or a comment, linked.
-Also required: a Before/After evidence table with pasted proving output (guardrails G8), and a "Written by Kojo (station)" footer plus the `agent-authored` label (guardrails G11).
+Title `type(scope): subject`. Headings in order, empty ones dropped: Why, What changed, Scope, Tradeoffs, Blast Radius, Verification. Then:
 
-## ADHD-scannable
+```
+| Criterion | Before | After | Proof |
+|---|---|---|---|
+| C1 | <failing output captured while reproducing> | <passing output on the head SHA> | <run link or screenshot> |
+```
 
-Urgent item first. Short bold titles. One next step per item. Detail collapsed or linked.
+Paste each proving command's real output in a fenced block. Card link and head SHA. Footer `Written by Kojo (<Station>)` and the `agent-authored` label. Long logs go in a linked file or comment.
+
+## Checks
+
+```bash
+python3 "$KOJO_PLUGIN_ROOT/scripts/kojo-check.py" pr-body pr-body.md   # 0 ok, 14 lists what is missing
+grep -nP '\x{2014}' file.md && echo "remove em dashes"
+grep -niwE 'delve|pivotal|showcase|testament|vibrant|crucial|additionally|leverage' file.md
+```
+
+## Failure modes
+
+- A 120-line PR body that hides the one risk.
+- "Tests pass" with no pasted output.
+- Rewording a technical name into a friendlier synonym the reader cannot search for.
 
 ## Never
 

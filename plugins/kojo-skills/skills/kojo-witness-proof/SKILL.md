@@ -1,59 +1,55 @@
 ---
 name: kojo-witness-proof
-description: "Use when Critic has said proceed on a SHA (station:witness) and each spec criterion must be proven on the PR preview or staging with evidence. Reports PASS, FAIL or BLOCKED per criterion. LIVE is never PASS."
+description: "Proves each spec criterion blind on the preview of one head SHA: verifies the validation contract hash, runs the user scenarios, reruns each proving command, and reports PASS, FAIL or BLOCKED per criterion with evidence. LIVE is never PASS. Use when Critic said proceed (station:witness), or when Recorder audits that proof is real. Do not use to read or review the diff (use kojo-review), to debug a failure (kojo-diagnose), or on production data."
 ---
 
 # Kojo Witness Proof
 
-Station: Witness (primary), Recorder (audits that proof is real).
+Station: Witness (primary), Recorder (audits proof).
 Credit: Kojo original. Test-at-the-seam ideas draw on mattpocock/skills `tdd` (MIT, (c) 2026 Matt Pocock). Also adapted from pstack `benchmark-checklist`, `principle-explain-the-number`, `create-verification-skill` and the `visual-parity` playbook (MIT, (c) 2026 Lauren Tan).
 
-Goal: a per-criterion verdict, on a named SHA, that cannot be argued with.
+## Contract
+
+- **Inputs:** the SHA Critic approved; the frozen spec's contract block and the contract hash on the card; the preview deployment for exactly that SHA; protected holdout scenarios; the dedicated test identity.
+- **Output:** a verdict table, one row per `Cn`: verdict, expected vs actual, proving command output, run id, and for UI screenshots plus visual diff. Then two sentences: what is proven, what is not.
+- **Invariants:** blind: never read the diff or source (G8); contract hash must match; every verdict names the SHA it ran on; LIVE, other-SHA and earlier-run evidence never count as PASS; no production data, real customer accounts, tokens or cookies in evidence.
+- **Terminal states:** `PASS` (every criterion PASS on the head SHA, hand to Desk for `kojo-merge-packet`), FAIL (bounce to `station:maker` with ids), or `needs-mukul` for a BLOCKED row only the owner can unblock.
 
 ## Steps
 
-1. **Pin the SHA** Critic approved. Find the preview deployment for exactly that SHA. If none, report BLOCKED and say what is missing.
-   - **Contract hash (guardrails G8):** check the validation contract SHA-256 on the card. A mismatch is BLOCKED.
-   - **Blind:** test the running preview like a user, against the contract only. Never read the diff or source.
-2. **List the criteria** `C1..Cn` from the frozen spec. One row each.
-3. **Run each check** against the preview or staging, at the spec's seams. Prefer a deterministic runner. Use a browser for UI and signed-in flows with the dedicated test identity.
-   - **Rerun each criterion's proving command** (guardrails G8) on the head SHA. No output means not proven.
-4. **Use protected scenarios** the builder never saw. Never show holdouts to Maker.
-5. **Record per criterion:** PASS, FAIL or BLOCKED, expected vs actual, the run id, traces, and for UI the screenshots and visual diff.
-6. **Fan out** independent criteria to subagents (up to about 4). They gather evidence only. The main loop posts one combined verdict through the relay.
+1. **Pin the SHA** and confirm it is still the PR head. Find the preview built from exactly that SHA; none means BLOCKED.
+2. **Check the contract hash (G8).** Recompute it from the spec; a mismatch with the card is BLOCKED.
+3. **One row per criterion** from the contract.
+4. **Run each user scenario** on the preview like a user, then rerun each criterion's proving command on the head SHA. No output means not proven.
+5. **Run protected holdouts** the builder never saw. Never show them to Maker.
+6. **Fan out** independent criteria to up to 4 evidence-only subagents; the main loop posts one combined verdict.
 
-## Verdict (post on the card)
+## Numbers (flag:perf, or any measured claim)
 
-A table, one row per criterion, then two plain sentences: what is proven, what is not.
-- All PASS on the SHA: hand to Desk for the merge packet. The card stays In Progress.
-- Any FAIL: swap back to `station:maker` with the failing ids.
-- Any BLOCKED: say what is blocking and who can unblock it.
-
-## LIVE is never PASS
-
-Anything seen in production, on a different SHA, or from an earlier run is context, not proof. Label it LIVE and keep it out of the PASS column.
-
-## Numbers (flag:perf cards, and any measured claim)
-
-Write the claim in the words you would ship before you run. Read the measuring script: what it times, counts and ignores. Check machine load. Then answer each with evidence from a run:
-1. **Why not double?** Name the limiter from a profile of a run you do not report.
-2. **Was it tuned?** Every side runs as production runs it: release build, real flags, warm or cold caches as in production, same data and versions.
-3. **Did it break limits?** Do the arithmetic. Removing a piece that takes 10% of the run makes it at most about 11% faster.
-4. **Did it error?** Count failures. Rejections are fast, timeouts are slow.
-5. **Does it reproduce?** At least 5 runs per side, alternating A and B. Report median and range. A gap smaller than the spread is no measurable difference.
-6. **Does it matter?** Compare to the end-to-end path a user waits on.
-7. **Did the work happen?** Lazy code, unawaited promises and timeouts produce numbers for work that never ran.
-
-Report: verdict first (faster, slower, no measurable difference, inconclusive), then the number with unit, run count, range and limiter. Inconclusive when you cannot name the limiter or a side ran untuned.
+Write the claim first. Then answer from runs: why not double (name the limiter), was it tuned like production, does the arithmetic allow it, did anything error, does it reproduce (at least 5 alternating runs per side, median and range), does it matter end to end, did the work really happen. Report verdict, number with unit, run count, range, limiter. Inconclusive is not a pass.
 
 ## Visual parity
 
-The baseline is the spec. Capture screenshots of the current component across its states before any migration. No baseline, no parity claim. Compare by image diff, not by eye. Any nonzero diff is a fail. Never edit the baseline or the harness to make a diff pass. If the baseline looks wrong, raise it.
+The baseline is captured before the change, across states. Compare by image diff, not by eye. Any unexplained nonzero diff fails. Never edit the baseline or harness to pass.
 
-## No way to drive the app?
+No scripted way to drive the app: BLOCKED, and ask Foreman for a `verify-<app>` proposal (`kojo-lessons`).
 
-If the repo has no scripted way to launch the app and exercise a feature as a user does, report BLOCKED and ask Foreman for a `verify-<app>` proposal (see `kojo-lessons`). Do not improvise a one-off that nobody can rerun.
+## Checks
+
+```bash
+KC="python3 $KOJO_PLUGIN_ROOT/scripts/kojo-check.py"
+test "$(gh pr view <n> --json headRefOid --jq .headRefOid)" = "<sha>" || echo "BLOCKED: head moved"
+test "$($KC hash contract spec.md)" = "<contract hash on card>" || echo "BLOCKED: contract changed"
+<proving command for Cn>; echo "exit=$?"   # paste output into the row
+```
+
+## Failure modes
+
+- Reading the diff "to know what to test", which turns Witness into a second Critic.
+- Passing a criterion on production or yesterday's preview.
+- Testing a preview built from an older SHA.
+- A single green screenshot standing in for a command's output.
 
 ## Never
 
-Edit app code. Merge or deploy. Reuse a verdict on a new SHA. Run against production data. Use real customer accounts. Put secrets, tokens or session cookies in evidence.
+Edit app code. Merge or deploy. Reuse a verdict on a new SHA. Put secrets, tokens or session cookies in evidence.

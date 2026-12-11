@@ -113,8 +113,8 @@ def check_named(path, kind, expect_name, require_when=False):
     else:
         if len(desc) > 1024:
             err(path, "description is %d chars (max 1024)" % len(desc))
-        if require_when and not re.match(r"\s*Use (when|once|to|for)\b", desc):
-            err(path, "skill description must say WHEN to use it (start with 'Use when ...')")
+        if require_when and not re.search(r"\bUse (when|once|to|for)\b", desc):
+            err(path, "skill description must say WHEN to use it (a 'Use when ...' sentence; lint_skills.py checks the rest)")
     return fm, body
 
 

@@ -1,35 +1,50 @@
 ---
 name: kojo-architecture-sweep
-description: "Use when Foreman or a reviewer needs to find where the codebase is hard for agents to change or test, judge a module's shape, or decide where a test seam belongs. Produces proposal cards only, never code changes."
+description: "Finds where a codebase is hard for agents to change or test, using a fixed vocabulary (module, interface, depth, seam, adapter, deletion test) and churn data, and returns at most 5 ranked origin:proactive proposal cards, never code. Use for Foreman's scheduled sweep, a hot-spot audit, or when Critic or Spec must judge module shape or where a test seam belongs. Do not use to change code (use kojo-build), to explain how code works (kojo-inquiry), or to fix repeated agent mistakes (kojo-lessons)."
 ---
 
 # Kojo Architecture Sweep
 
 Station: Foreman (primary), Critic and Spec (use the vocabulary when judging module shape).
-Credit: adapted from mattpocock/skills `improve-codebase-architecture` and `codebase-design` (MIT, (c) 2026 Matt Pocock). Output changed from an interactive report to `origin:proactive` proposal cards.
+Credit: adapted from mattpocock/skills `improve-codebase-architecture` and `codebase-design` (MIT, (c) 2026 Matt Pocock). Output changed from an interactive report to proposal cards.
 
-Goal: make the codebase cheaper for agents to change and test, one evidence-backed proposal at a time.
+## Contract
+
+- **Inputs:** the repo at the latest `origin/staging`; an optional area the owner named; glossary and recorded decisions; the primitives map (`AGENTS.md`, `DESIGN.md`).
+- **Output:** 3 to 5 ranked proposals handed to Desk as `origin:proactive` cards: module, friction in plain words, proposed deeper shape, seam, test gain, blast radius, evidence links; one marked "recommended first".
+- **Invariants:** read-only; proposals reuse or deepen existing primitives before adding new ones (G6); recorded decisions are not re-litigated; subagents never write to Linear; at most 5 cards per run.
+- **Terminal states:** `PASS` (ranked proposals posted, or "no evidence-backed friction found" with what was checked) or a `needs-mukul` note when a proposal reverses a recorded decision.
 
 ## Vocabulary (use exactly)
 
-- **Module:** anything with an interface and an implementation, at any scale.
-- **Interface:** everything a caller must know: types, invariants, ordering, errors, config.
-- **Depth:** behavior a caller gets per unit of interface learned. Deep is good, shallow is a smell.
-- **Seam:** where behavior can change without editing in place. It is where tests live.
-- **Adapter:** a concrete thing that satisfies an interface at a seam. One adapter is a hypothetical seam, two make it real.
-- **Leverage:** what callers gain from depth. **Locality:** change and bugs concentrated in one place.
-- **Deletion test:** if deleting the module only moves its complexity to callers, it was earning its keep. If complexity vanishes, it was a pass-through.
-
-Avoid "component", "service", "API", "boundary".
+- **Module:** anything with an interface and an implementation. **Interface:** everything a caller must know (types, invariants, ordering, errors, config).
+- **Depth:** behavior per unit of interface. Shallow is a smell. **Seam:** where behavior can change without editing in place; tests live there.
+- **Adapter:** a concrete thing that fills a seam. One adapter is a hypothetical seam, two make it real.
+- **Deletion test:** if deleting a module only moves its complexity to callers, it earns its keep. If complexity vanishes, it was a pass-through.
 
 ## Sweep
 
-1. **Scope first.** Follow the hot spots: `git log` to find files that change most. Honor any area the owner named.
-2. **Read** the glossary and recorded decisions in that area. Do not re-litigate decisions already made.
-3. **Send a read-only subagent** to walk the code and note friction: concepts spread over many tiny modules, shallow interfaces, helpers extracted only for tests while the real bugs hide in the callers, leaky seams, untested areas.
+1. **Scope by churn** (below), honoring any area the owner named.
+2. **Read** the glossary and decisions for that area.
+3. **Send a read-only subagent** to note friction: concepts spread over tiny modules, shallow interfaces, test-only helpers while bugs hide in callers, leaky seams, untested areas, duplicated primitives.
 4. **Apply the deletion test** to each suspect.
-5. **Turn the best 3 to 5 into proposal cards** (`origin:proactive`, `route:small` or `route:large`): the module, the friction in plain words, the proposed deeper shape, the seam, the test gain, the blast radius, evidence links. Rank them. Name one recommended first.
+5. **Rank and propose** the best 3 to 5.
+
+## Checks
+
+```bash
+git log --since=90.days --name-only --format= origin/staging | grep -v '^$' | sort | uniq -c | sort -rn | head -20   # churn hot spots
+```
+
+Each proposal links at least one piece of evidence: a churn count, a bug card, a bounce, or a `file:line`.
+
+## Failure modes
+
+- Proposing a rewrite with no evidence.
+- Re-arguing a decision already recorded in the ADRs.
+- Opening cards directly instead of handing them to Desk.
+- Proposing a new abstraction where deepening an existing one would do.
 
 ## Never
 
-Change code in a sweep. Open more than 5 cards per run. Create cards without Desk. Touch areas owned by someone else except to propose. Propose a rewrite with no evidence. Let subagents write to Linear.
+Change code in a sweep. Open more than 5 cards. Touch areas owned by someone else except to propose. Let subagents write to Linear.

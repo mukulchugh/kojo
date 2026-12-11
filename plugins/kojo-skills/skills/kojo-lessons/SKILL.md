@@ -1,37 +1,45 @@
 ---
 name: kojo-lessons
-description: "Use when the same mistake, correction or instruction shows up twice, after a card is Done or bounced more than once, or when a Kojo skill, rule or prompt change must be proven before it ships. Turns repeats into types, lints, tests and scripts before prose."
+description: "Turns a repeated mistake, correction or review comment (seen twice or more) into a proposed type, lint, test or script, eval-gated with decision cases, and runs the weekly outcome audit (owner corrections per card, human PR comments, quality grades, agent readiness). Use when a mistake class repeats, a card bounced twice, or a Kojo skill, rule or prompt change must be proven before it ships. Do not use for a one-off bug (use kojo-diagnose), for codebase shape (kojo-architecture-sweep), or to apply any change to Kojo itself without the owner's yes."
 ---
 
 # Kojo Lessons
 
-Station: Foreman (primary), Recorder (finds the repeats).
-Credit: adapted from pstack `correct`, `reflect`, `encode-lessons-in-structure`, `no-prose`, `build-the-lever`, `automate-me` and `eval` by Lauren Tan (MIT, (c) 2026 Lauren Tan). Rewritten for Kojo: proposals only, the owner approves every change to Kojo itself.
+Station: Foreman (primary), Recorder (finds the repeats and runs the weekly audit).
+Credit: adapted from pstack `correct`, `reflect`, `encode-lessons-in-structure`, `no-prose`, `build-the-lever`, `automate-me` and `eval` by Lauren Tan (MIT, (c) 2026 Lauren Tan). Proposals only: the owner approves every change to Kojo.
 
-Goal: the next agent cannot make the same mistake.
+## Contract
+
+- **Inputs:** recent cards, bounces, reverts, review comments, run logs and the lessons registry.
+- **Output:** a lessons card per class: problem, cited cards (at least 2), proposed fix and its level, decision cases, who approves; plus the weekly outcome report.
+- **Invariants:** a class counts only after it happened twice (G5); fix at the highest level that works, prose last; every prompt or rule change ships with decision cases in `golden/` that pass before and after (G5); outcome metrics, never PR volume (G12); proposals only; never edit an installed plugin in place.
+- **Terminal states:** `PASS` (proposal posted with failing-then-passing proof) or a `needs-mukul` note (the change waits on the owner's yes, as every Kojo change does).
 
 ## Steps
 
-1. **Find the repeats.** Read recent cards, bounces, reverts, review findings and the lessons registry. Group mistakes into classes. A class counts once it has happened twice. Cite the cards.
-2. **Fix each class at the highest level that works.**
-   1. Architecture: one owner per piece of state, one supported way per task, delete the old way an agent would copy.
-   2. Types: make the bad state impossible to write.
-   3. A lint or CI check whose error names the file, type or function to use instead. If the bad pattern is already common, fail only on new uses.
-   4. A test that fails when the behavior breaks and passes when only internals change.
-   5. Prose last, only for judgment calls nothing can enforce. Make it prominent and add one example of the failure.
-3. **Prove it.** Every change to a station prompt or rule ships with a few decision cases (input, expected decision) that pass before and after the change ([guardrails G5](../../../../guardrails.md)). Show each new check failing on a real past mistake. Run the same command locally and in CI. Exceptions go on the offending line with a reason, an expiry date and the owner's approval.
-4. **Keep a rule table** (rule, what enforces it). A rule nothing enforces is a repeat: fix it one level higher. Drop a rule once its mistake cannot happen.
-   - **PR comments to rules (guardrails G12):** a review comment seen twice or more becomes a proposed rule or linter. Also propose deleting gates that repeat across stations.
-   - **Outcome metrics (guardrails G12):** judge Kojo by the owner's corrections per card, human PR comments per Kojo PR, zero-human-input cards, delivery time and defect rate, not PR volume.
-   - **Quality grades and readiness (guardrails G12):** regrade `quality.md` A to D per domain weekly; score each repo's agent readiness monthly (style, build, tests, docs, dev env, observability, security, task discovery). Drops become proposals.
-5. **Prune prose.** For always-on instruction files: delete claims that restate code or types, convert enforceable ones, keep only what checks cannot catch. To justify what is left, compare the change against an unmodified control on the same tasks, blinded, graded by a model from another vendor. A rule or skill that does not beat the control is deleted.
-6. **Propose, do not apply.** Post the findings as a lessons card for the registry: problem, evidence, proposed change, level, who approves. Changes to Kojo's own skills, rules, hooks and prompts need the owner's yes. Never edit an installed plugin in place: edit the source repo copy via a PR to staging.
+1. **Find repeats.** Group mistakes into classes. Cite the cards.
+2. **Pick the level:** architecture (one owner per state, one way per task) > types > a lint or CI check whose error names what to use instead (fail only new uses if the pattern is common) > a behavior test > prose with one failure example.
+3. **Prove it.** Show the new check failing on a real past mistake and passing on the fix. Same command locally and in CI.
+4. **Keep the rule table** (rule, what enforces it). A rule nothing enforces is a repeat.
+5. **Weekly audit (G12):** owner corrections per card, human PR comments per Kojo PR, zero-human-input cards, delivery time, defect rate; regrade `quality.md` A to D per domain; monthly agent-readiness score (style, build, tests, docs, dev env, observability, security, task discovery). Drops become proposals. A review comment seen twice becomes a proposed rule; gates that repeat across stations get a deletion proposal.
+6. **Prune prose.** Delete always-on text that restates code; keep a rule or skill only if it beats an unmodified control on the same tasks, graded blind by another vendor.
+7. **Propose, do not apply.** Kojo's own skills, rules, hooks and prompts change through a PR to the Kojo repo that the owner merges.
 
-## Also
+## Checks
 
-- Build the lever: for any non-trivial recurring job, propose a small rerunnable script or skill instead of hand work.
-- If a repo has no scripted way to drive the app the way a user does, open a proposal card for a `verify-<app>` skill so Witness can prove criteria.
+```bash
+python3 scripts/validate.py && python3 scripts/lint_skills.py   # Kojo repo: a skill change must keep 100% pass
+<new check> <fixture of the past mistake>; echo "exit=$?"        # must fail (nonzero)
+<new check> <fixed version>; echo "exit=$?"                      # must pass (0)
+```
+
+## Failure modes
+
+- Writing one more paragraph of prose for a mistake a lint could catch.
+- Acting on a single occurrence.
+- Weakening a check to make it pass.
+- Judging Kojo by PR count.
 
 ## Never
 
-Add prose where a check can do the job. Edit Kojo config, hooks or rules without the owner's yes. Weaken a check to make it pass. Create routines or install anything.
+Edit Kojo config, hooks, rules or skills without the owner's yes. Create routines or install anything.

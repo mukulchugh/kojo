@@ -1,6 +1,6 @@
-# Spec amendment: <title> (amends Spec v<n> of KOJO-<n>)
+# Spec amendment: <title> (amends Spec v<n> of <KEY>-<n>)
 
-**New hash:** sha256:<hash> | **Amended:** YYYY-MM-DD HH:MM <zone> | **Asked by:** <station or owner>
+**New spec hash:** sha256:<hash> | **New contract hash:** sha256:<hash, or "unchanged"> | **Amended:** YYYY-MM-DD HH:MM <zone> | **Asked by:** <station or owner>
 
 ## What changed and why
 Plain words.

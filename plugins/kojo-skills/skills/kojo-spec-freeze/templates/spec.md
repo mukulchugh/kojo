@@ -26,6 +26,11 @@ Today's behavior and metric. Characterization tests first.
 ## Non-goals
 - ...
 
+## Existing primitives and modules to reuse (G6)
+- `<path or module>`: what to reuse or extend, and for which criterion.
+- Banned: a parallel reimplementation of anything listed here.
+- Searched (always list, even when none found): `AGENTS.md`, `DESIGN.md`, shared packages, code search terms, `code-review-graph` queries.
+
 ## Allowed paths
 - `path/`
 

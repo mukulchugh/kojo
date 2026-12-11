@@ -1,9 +1,9 @@
 # Kojo guardrails (from open-source factories)
 
-**What:** 5 rules Kojo copied from real open-source factory code on 2026-12-11.
+**What:** 6 rules Kojo copied from real open-source factory code on 2026-12-11.
 **Why:** each one closes a gap that caused loops, double work or false "ready" claims elsewhere.
 **Source:** [examples/quivly/research/oss-software-factories.md](examples/quivly/research/oss-software-factories.md) (commit-pinned links).
-**Status:** part of the generic core. Quivly adopted these as D-024 to D-028 ([examples/quivly/decisions.md](examples/quivly/decisions.md)).
+**Status:** part of the generic core. Quivly adopted these as D-024 to D-029 ([examples/quivly/decisions.md](examples/quivly/decisions.md)).
 **Never changes:** no auto-merge, PRs target `staging`, the Owner alone merges, releases and runs migrations, LIVE is never PASS.
 
 ---
@@ -65,6 +65,19 @@
 - **Not copied:** agate's auto-applied skill edits (no review).
 - **Copied from:** Ona Memo automation auditor; Gas Town `gt-model-eval`.
 
+## G6. Primitives first, reuse first
+
+- **Know what exists before building.** Before designing or coding, Spec, Maker and Critic inspect the live codebase:
+  - `AGENTS.md` and `DESIGN.md` (nearest to the change, then repo root).
+  - Shared packages, helpers, hooks, queries and UI primitives.
+  - Code search and `code-review-graph` for anything with a similar name, shape or job.
+- **Reuse or extend, never fork.** Prefer reusing or extending an existing primitive or module over a new parallel one.
+- **The spec names what to reuse.** Every frozen spec has an "Existing primitives and modules to reuse" section with exact files or modules. Parallel reimplementations of those are banned.
+- **New needs a reason.** Every new helper, component, query or pattern gets a one-line reason in the PR body: why no existing primitive fit.
+- **Critic blocks duplicates.** A diff that duplicates an existing module, helper, query or UI primitive instead of reusing or extending it is a BLOCK.
+- **The map stays true.** When a merged PR adds or changes a reusable module, helper or UI primitive, Scribe updates the nearest `AGENTS.md`, `DESIGN.md` or primitives index.
+- **Why:** the factory must know what already exists and what can be reused, and build primitives first.
+
 ---
 
 ## Where each rule lives
@@ -75,6 +88,7 @@
 | G2 | stations/maker.md; kojo-build skill |
 | G3 | stations/maker.md; upstash-plan.md (dedup key) |
 | G4 | upstash-plan.md; stations/desk.md |
+| G6 | stations/spec.md, maker.md, critic.md, scribe.md; spec templates; kojo-spec-freeze, kojo-build, kojo-review skills |
 | G5 | stations/foreman.md, recorder.md; kojo-lessons skill |
 
 ## Not verified

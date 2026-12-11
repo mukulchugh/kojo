@@ -15,6 +15,7 @@ Goal: the smallest change that satisfies every criterion, on its own PR branch, 
 - `git fetch origin`, then branch from the latest `origin/staging`: `kojo/KOJO-<id>-<slug>` (lowercase slug, under 40 chars; lanes use the sub-issue id).
 - Post on the card, in a sentence: branch, base SHA, runner id, model and vendor. That post is the lease. One runner per branch. It expires after 2 hours unless renewed by a progress post.
 - Read the frozen spec, allowed paths and the glossary. Search for existing primitives before writing one.
+- **Primitives first (guardrails G6):** reuse or extend everything in the spec's "Existing primitives and modules to reuse" list. Before adding any helper, component, query or pattern, run a quick live search. No parallel reimplementations. Each net-new primitive gets a one-line reason in the PR body: why nothing existing fit.
 
 ## Before you write
 

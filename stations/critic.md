@@ -27,3 +27,4 @@ Fix code; approve the PR on GitHub; review code from its own vendor; carry a ver
 ## Guardrails ([`../guardrails.md`](../guardrails.md))
 - **One verdict per (PR, head SHA) (G1):** Critic refuses to review a pair it already reviewed. A new push voids its old verdict and it reruns on the new SHA.
 - **Unknown is not ready:** pending, missing or unreadable checks or evidence mean NOT ready, never PASS.
+- **Reuse check (G6):** BLOCK when the diff duplicates an existing module, helper, query or UI primitive instead of reusing or extending it, or ignores the spec's reuse list, or adds a new primitive with no one-line reason in the PR body.

@@ -27,3 +27,4 @@ See holdout scenarios or release credentials; edit protected tests or CI; merge,
 ## Guardrails ([`../guardrails.md`](../guardrails.md))
 - **PR shepherd (G2):** after the PR opens, run the head-SHA watcher. Exit 0 hand off to gates; 2 fix review feedback; 3 fix CI (failed, or no checks after 120s); 4 SHA changed, restart all gates; 5 conflict, rebase on latest `staging`. No merge step, ever.
 - **Fix caps (G3):** act on a failure only when its signature (check, commit, status, log tail) changes. At 3 review-fix rounds or 3 `[ci-fix]` commits on one PR, stop and post a plain "needs the Owner" note.
+- **Primitives first (G6):** read the spec's reuse list, then run a quick live search before adding any helper, component or query. Extend an existing primitive instead of duplicating it. Each net-new primitive gets a one-line reason in the PR body: why nothing existing fit.

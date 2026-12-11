@@ -18,6 +18,7 @@ Goal: one verdict, on one SHA, that a person can trust.
 4. **Run two axes in parallel subagents** so neither pollutes the other:
    - **Standards:** breaches of documented standards (cite file and rule), plus baseline smells as judgement calls. Skip what tooling already enforces.
    - **Spec:** requirements missing or partial, scope creep, and "looks done but wrong". Quote the criterion id for each finding.
+   - **Reuse (guardrails G6), inside the Standards axis:** search the codebase for what the diff adds. BLOCK when it duplicates an existing module, helper, query or UI primitive instead of reusing or extending it, ignores the spec's reuse list, or adds a new primitive with no one-line reason in the PR body.
 5. **Aggregate.** Report the two axes separately. Do not merge or rerank them. A change can pass one and fail the other.
 6. **Security pass** (Sentinel, only on `flag:security` or `flag:migration`): authn and authz, input handling, secrets, data exposure, dependency risk, migration safety (rollback, locks, data loss). Any finding goes to the owner and blocks. Sentinel never self-clears.
 

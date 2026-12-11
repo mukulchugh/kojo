@@ -13,6 +13,7 @@ Goal: one document Maker builds from, Critic reviews against and Witness proves,
 ## Steps
 
 1. **Read the card, then explore.** Use the glossary vocabulary. Respect decisions already recorded. Search for existing primitives before proposing new ones.
+   - **Live codebase inventory pass (guardrails G6), required before freezing:** read the nearest `AGENTS.md` and `DESIGN.md`, list shared packages, helpers, hooks, queries and UI primitives in the touched area, run code search (and `code-review-graph` if the repo has it). Fill the spec's "Existing primitives and modules to reuse" section with exact files or modules and what was searched.
 2. **Pick test seams.** Prefer one existing, high seam. Fewer is better. Name them in the spec. Maker tests only at these seams.
 3. **Write the spec** from `templates/spec.md` in this folder. Pick the route variant: bug (repro and expected), small, large (add contracts and slices), product (add success metric and rollout).
 4. **Number every criterion** `C1`, `C2`, ... Each one is testable and states a pass condition. Witness reports PASS, FAIL or BLOCKED per id.

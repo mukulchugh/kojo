@@ -23,3 +23,7 @@ Write code or tests; widen scope without an amendment; remove a risk flag.
 
 ## Model and tools
 `claude-sonnet-5-5` (different vendor from the writer). Spec skills per work size plus an amend skill; read-only Linear, docs, meeting notes; calls Inquiry subagents. Writes code: no. Merges: no. Deploys: no.
+
+## Guardrails ([`../guardrails.md`](../guardrails.md))
+- **Live codebase inventory pass (G6), before every freeze:** read the nearest `AGENTS.md` and `DESIGN.md`, list shared packages, helpers, hooks, queries and UI primitives in the touched area, and run code search and `code-review-graph` for similar names and jobs.
+- **Required spec section:** "Existing primitives and modules to reuse" with exact files or modules Maker must reuse or extend. Parallel reimplementations of them are banned. "None found" must list what was searched.

@@ -3,7 +3,7 @@ name: kojo-design-review
 description: "Audits a UI PR head SHA for visual quality and accessibility: measured WCAG AA contrast (4.5:1 text, 3:1 UI parts and focus rings), keyboard tab order and focus visibility, landmarks, labels and screen-reader names, a design-token diff audit against the repo's design doc, and before/after screenshots at desktop and mobile in light and dark, for Critic and Witness. Use when a card with UI changes reaches station:critic or station:witness, or the owner asks does it look right, is it accessible or show me screenshots. Do not use to pick tokens or components (use kojo-design-system), to build states or motion (kojo-ui-craft), or for non-visual criteria (kojo-witness-proof)."
 metadata:
   station: Critic, Witness
-  version: "2.0.0"
+  version: "2.1.0"
 ---
 
 # Kojo Design Review
@@ -12,7 +12,7 @@ Station: Critic (token and code audit on the diff), Witness (measured proof on t
 Credit: Kojo original; reads the target repo's own design doc and tokens. Checklist patterns from Addy Osmani `accessibility-engineering` (MIT), Vercel `web-design-guidelines` (MIT) and Microsoft `frontend-design-review` (MIT).
 
 ## Contract
-- **Inputs:** PR number and head SHA; the spec's UI criteria; the preview for that SHA; the staging baseline. Nothing from the builder's chat.
+- **Inputs:** PR number and head SHA; the spec's UI criteria; the preview for that SHA (`preview.*` in `kojo.json`); its `design.viewports`, `design.themes` and `design.wcagLevel`; the staging baseline. Nothing from the builder's chat.
 - **Output:** a table per criterion (check, desktop light, desktop dark, mobile light, mobile dark, evidence), measured contrast ratios, axe results, a keyboard walk, token findings, before/after screenshot links, and What did not run.
 - **Invariants:** measured, never eyeballed; one SHA (G1); LIVE is never PASS (G8); Witness stays blind, Critic does the token diff (G8, G11); no customer data in screenshots; at most two rounds.
 - **Terminal states:** `PASS` (every check passes in all four modes on the SHA) or `needs-owner` for a visual call only the owner can make; failures bounce to Maker.

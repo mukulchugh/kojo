@@ -1,6 +1,6 @@
 # Quivly design map (instance adapter for kojo-design-system)
 
-Source of truth: `quivly/quivly-app` `DESIGN.md`, `packages/ui/AGENTS.md`, `apps/quivly-app/components/AGENTS.md` and `apps/quivly-app/components/ui/AGENTS.md`, read on `staging` on 2026-12-12. When this page and `DESIGN.md` disagree, `DESIGN.md` wins and this page is stale: open a `kojo-lessons` note. Kojo's generic skill is `plugins/kojo-skills/skills/kojo-design-system`; this file is Quivly's filled-in design map, and `kojo-design.json` next to it is the `.kojo/design.json` to commit in quivly-app.
+Source of truth: `quivly/quivly-app` `DESIGN.md`, `packages/ui/AGENTS.md`, `apps/quivly-app/components/AGENTS.md` and `apps/quivly-app/components/ui/AGENTS.md`, read on `staging` on 2026-12-12. When this page and `DESIGN.md` disagree, `DESIGN.md` wins and this page is stale: open a `kojo-lessons` note. Kojo's generic skill is `plugins/kojo-skills/skills/kojo-design-system`; this file is Quivly's filled-in design map, and `kojo.json` (in `examples/quivly/` of the Kojo repo, and `repo-schema/examples/quivly.kojo.json` here) is the one Kojo file to commit at the quivly-app root.
 
 ## Contents
 1. Where tokens live

@@ -3,7 +3,7 @@ name: kojo-fanout
 description: "Runs independent work in up to 4 parallel subagents with standalone briefs, a safety brief, separate outputs, PASS, ISSUES or BLOCKED reports, a post-run scope check, and one aggregated post by the station's main loop. Use for coverage across slices, a race between approaches, a multi-vendor review panel, bulk reading that would flood the context window, or when the owner says do these in parallel. Do not use for coupled work (one migration, one feature on shared files: give it one owner), and never let a worker write to Linear or post anywhere."
 metadata:
   station: Sentinel, Inquiry, Foreman (any station's main loop)
-  version: "2.0.0"
+  version: "2.1.0"
 ---
 
 # Kojo Fanout

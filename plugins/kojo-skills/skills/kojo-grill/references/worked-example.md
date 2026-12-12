@@ -7,7 +7,7 @@
 **Round 1 (whole frontier at once):**
 
 Q1. Scope: should design skills target one product's design system or any repo Kojo adopts?
-Recommended: any repo. The skills discover each repo's own design doc, token file and component library at run time, and repo-only rules live in `.kojo/design.json`, because one hardcoded design system would mislead every other repo.
+Recommended: any repo. The skills discover each repo's own design doc, token file and component library at run time, and repo-only rules live in the repo's `kojo.json`, because one hardcoded design system would mislead every other repo.
 
 Q2. Overlap: fold the existing ui-quality skill into the new ones?
 Recommended: yes, fold it, because look-alike skills drop routing accuracy (arXiv 2605.16508) and its floor fits the craft and review skills.

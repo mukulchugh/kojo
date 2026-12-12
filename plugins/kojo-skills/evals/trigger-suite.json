@@ -2430,7 +2430,7 @@
   {
    "id": "setup-04",
    "suite": "kojo-setup",
-   "query": "write .kojo/kojo.json for this project",
+   "query": "write kojo.json for this project",
    "expect": "kojo-setup",
    "kind": "positive",
    "split": "train"

@@ -15,7 +15,7 @@ Per skill (plugins/*/skills/<name>/):
   supply chain no "required first step: run this script" lure, no curl|sh, no wget|sh
   alignment    required guardrail tags per skill; no stale terms
 Plugin-wide:
-  every file: 0 em dashes, 0 likely secrets, 0 company or person names (quivly, mukul), so the plugin
+  every file: 0 em dashes, 0 likely secrets, 0 company or person names (quivly, mukul, DESK- keys), so the plugin
   stays repo-, company- and user-agnostic; rules/KOJO-RULES.md <= 8192 bytes; skills.lock.json schema and
   hashes; harness/{claude,codex,grok}.yaml match the station menus in KOJO-RULES.md; the guard matches its
   SHA-256 pin; bash -n and shellcheck on .sh, compile on .py; optional byte-for-byte mirror check.
@@ -37,7 +37,7 @@ SECRETS = [
     r"xox[baprs]-[A-Za-z0-9-]{10,}", r"lin_api_[A-Za-z0-9]{20,}", r"sk-[A-Za-z0-9]{32,}",
     r"-----BEGIN [A-Z ]*PRIVATE KEY-----", r"(?i)(api[_-]?key|secret|token|password)\s*[:=]\s*['\"][A-Za-z0-9/+_-]{16,}['\"]",
 ]
-AGNOSTIC = re.compile(r"(?i)quivly|mukul")
+AGNOSTIC = re.compile(r"(?i)quivly|mukul|\bdesk-")
 STALE = [
     (r"(?i)\bsentry\b", "Sentry (removed 2026-12-10; use the repo's monitoring tool)"),
     (r"(?i)\b(5|five) (maker )?lanes\b|lane cap of", "old 5-lane cap (no lane cap; WIP cap of 5 PRs, G10)"),

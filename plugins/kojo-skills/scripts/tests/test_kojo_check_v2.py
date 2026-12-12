@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for the v2.0.0 kojo-check gates (D-037, D-038). Standard library only."""
+"""Tests for the v2 kojo-check gates (D-037, D-038) reading kojo.json (v2.1.0). Standard library only."""
 import json
 import os
 import shutil
@@ -10,6 +10,17 @@ import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 KC = os.path.join(HERE, "..", "kojo-check.py")
+STARTER = os.path.join(HERE, "..", "..", "schemas", "starter.kojo.json")
+
+
+def kojo_json(**design):
+    """A valid kojo.json for the test repo: the shipped starter with base staging."""
+    with open(STARTER) as f:
+        cfg = json.load(f)
+    cfg.pop("$schema", None)
+    cfg["repo"].update({"name": "acme/app", "defaultBaseBranch": "staging", "ownerHandle": "owner", "issueKeyPattern": "^APP-[0-9]+$"})
+    cfg["design"].update(design)
+    return cfg
 
 
 def run(args, cwd=None):
@@ -31,6 +42,7 @@ class Repo(unittest.TestCase):
         self.put("tests/a.test.ts", "it('one', () => {})\nit('two', () => {})\n")
         self.put("vitest.config.ts", "export default { coverage: { threshold: 80 } }\n")
         self.put("src/app.tsx", "export const A = () => null\n")
+        self.put("kojo.json", json.dumps(kojo_json(), indent=2))
         sh("git add -A && git commit -qm init && git push -q origin staging && git checkout -q -b kojo/APP-1-x", self.repo)
 
     def tearDown(self):
@@ -47,6 +59,11 @@ class Repo(unittest.TestCase):
 
     def reset(self):
         sh("git reset -q --hard origin/staging && git clean -qfd", self.repo)
+
+    def set_kojo(self, cfg, push=True):
+        self.put("kojo.json", json.dumps(cfg, indent=2))
+        if push:
+            sh("git add -A && git commit -qm kojo && git push -q origin kojo/APP-1-x:staging && git fetch -q origin", self.repo)
 
     def assertFix(self, outp):
         self.assertIn("FIX:", outp, "every failing gate prints a FIX line (#30)")
@@ -87,17 +104,67 @@ class Repo(unittest.TestCase):
         self.assertEqual(run(["ratchet"], self.repo)[0], 0)
 
     def test_ratchet_baseline_never_gets_worse(self):
-        base = os.path.join(self.repo, ".kojo", "ratchet-baseline.json")
-        self.assertEqual(run(["ratchet", "--write-baseline", base], self.repo)[0], 0)
-        counts = json.load(open(base))["counts"]
-        self.assertEqual(counts["skip"], 0)
-        with open(base, "w") as f:
-            json.dump({"counts": {"skip": 0, "ts-ignore": 0, "lint-disable": 0}}, f)
+        cfg = kojo_json()
+        code, outp = run(["ratchet"], self.repo)
+        self.assertEqual(code, 0, outp)
+        self.assertIn("ratchet.baseline in kojo.json is null", outp)
+        cfg["ratchet"]["baseline"] = {"capturedAt": "2026-12-12T16:00:00+05:30", "commitSha": "a" * 40, "metrics": {},
+                                      "counts": {"skippedTests": 0, "typeSuppressions": 0, "lintSuppressions": 0, "a11yViolations": 0, "guideBudgetViolations": 0}}
+        self.set_kojo(cfg)
+        self.assertEqual(run(["ratchet"], self.repo)[0], 0)
+        sh("git commit -q --allow-empty -m base && git push -q origin kojo/APP-1-x:staging", self.repo)
+        self.put("src/app.tsx", "// @ts-ignore\nexport const A = () => null\n")
+        sh("git add -A && git commit -qm sneak && git push -q origin kojo/APP-1-x:staging && git fetch -q origin", self.repo)
+        code, outp = run(["ratchet"], self.repo)
+        self.assertEqual(code, 21, "a count above kojo.json ratchet.baseline fails even when the diff is clean")
+        self.assertIn("baseline-typeSuppressions", outp)
+        self.assertFix(outp)
+
+    def test_gates_need_kojo_json(self):
+        os.remove(os.path.join(self.repo, "kojo.json"))
+        for args, code in ((["ratchet"], 21), (["scope", "--allowed", "src/**"], 15), (["tokens"], 19),
+                           (["cap", "--station", "watch", "--state", os.path.join(self.tmp, "c.state")], 16)):
+            got, outp = run(args, self.repo)
+            self.assertEqual(got, code, args)
+            self.assertIn("FIX:  run kojo-setup.sh --init", outp, args)
+        os.makedirs(os.path.join(self.repo, ".kojo"))
+        self.put(".kojo/design.json", "{}")
+        code, outp = run(["tokens"], self.repo)
+        self.assertEqual(code, 19)
+        self.assertIn("old split files found: .kojo/design.json", outp)
+        self.put("kojo.json", "{not json")
+        code, outp = run(["ratchet"], self.repo)
+        self.assertEqual(code, 21)
+        self.assertIn("CONFIG unreadable", outp)
+
+    def test_ratchet_respects_switches(self):
+        cfg = kojo_json()
+        cfg["ratchet"]["blockNewSkips"] = False
+        self.set_kojo(cfg)
+        self.put("tests/a.test.ts", "it('one', () => {})\nit('two', () => {})\nit.skip('three', () => {})\n")
+        self.commit()
+        code, outp = run(["ratchet"], self.repo)
+        self.assertEqual(code, 0, "blockNewSkips false turns off only the skip rule: " + outp)
         self.put("src/app.tsx", "// @ts-ignore\nexport const A = () => null\n")
         self.commit()
-        code, outp = run(["ratchet", "--baseline", base], self.repo)
-        self.assertEqual(code, 21)
-        self.assertIn("baseline-ts-ignore", outp)
+        self.assertEqual(run(["ratchet"], self.repo)[0], 21)
+
+    def test_cap_reads_kojo_json(self):
+        cfg = kojo_json()
+        cfg["signals"]["proactiveDailyCardCap"] = 1
+        self.set_kojo(cfg, push=False)
+        st = os.path.join(self.tmp, "cap.state")
+        base = ["cap", "--station", "watch", "--state", st, "--date", "2026-12-12"]
+        self.assertEqual(run(base + ["--record"], self.repo)[0], 0)
+        code, outp = run(base, self.repo)
+        self.assertEqual(code, 16)
+        self.assertIn("1 of 1", outp)
+
+    def test_branch_name_key_from_kojo_json(self):
+        self.assertEqual(run(["branch-name", "kojo/APP-3-fix"], self.repo)[0], 0)
+        code, outp = run(["branch-name", "kojo/OPS-3-fix"], self.repo)
+        self.assertEqual(code, 1)
+        self.assertIn("repo.issueKeyPattern", outp)
 
     # scope (#12, #29)
     def test_scope(self):
@@ -116,21 +183,32 @@ class Repo(unittest.TestCase):
         self.assertEqual(run(["scope", "--allowed", "src/**", "--allowed", "tests/**"], self.repo)[0], 0)
         code, outp = run(["scope"], self.repo)
         self.assertEqual(code, 15, "no allowed paths is unknown, never in scope")
+        self.reset()
+        self.put(".github/workflows/ci.yml", "on: push\n")
+        self.commit()
+        code, outp = run(["scope", "--allowed", "**"], self.repo)
+        self.assertEqual(code, 15, "protected paths in kojo.json are never in scope, even when allowed")
+        self.assertIn("protected file", outp)
+        self.assertFix(outp)
 
-    # tokens (D-038): generic core rules plus repo rules from .kojo/design.json
+    # tokens (D-038): generic core rules plus repo rules from kojo.json
     def test_tokens(self):
         self.put("DESIGN.md", "# Design\nSmall labels use text-[10px]. Brand fill bg-[#2f6b4f]. Card shadow shadow-[0_0_8px_rgba(0,0,0,0.03)].\n")
-        self.put(".kojo/design.json", json.dumps({"bannedImports": [
-            {"key": "framer-motion", "pattern": "from ['\"]framer-motion['\"]", "fix": "import { motion } from 'motion/react'"},
-            {"key": "legacy-ui-import", "pattern": "from ['\"]@/components/ui/", "fix": "import from the UI package"}]}))
-        sh("git add -A && git commit -qm design && git push -q origin kojo/APP-1-x:staging", self.repo)
-        sh("git fetch -q origin", self.repo)
-        ok = ('export const A = () => <div className="text-sm text-zinc-700 text-[10px] rounded-lg '
-              'focus-visible:ring-2 outline-none bg-[#2f6b4f] shadow-[0_0_8px_rgba(0,0,0,0.03)]" />\n')
+        cfg = kojo_json(allowedArbitraryValues=["min-h-[3.5rem]"], allowedColors=["#e9f1ec"],
+                        warnPatterns=[{"id": "non-zinc", "pattern": "bg-gray-[0-9]+", "paths": ["**/*.tsx"], "message": "zinc is the neutral"}])
+        cfg["docs"]["designGuide"] = "DESIGN.md"
+        src = ["**/*.{ts,tsx,js,jsx}"]
+        cfg["boundaries"]["forbiddenPatterns"] = [
+            {"id": "framer-motion", "pattern": "from ['\"]framer-motion['\"]", "paths": src, "message": "import { motion } from 'motion/react'"},
+            {"id": "legacy-ui-import", "pattern": "from ['\"]@/components/ui/", "paths": src, "message": "import from the UI package"}]
+        self.set_kojo(cfg)
+        ok = ('export const A = () => <div className="text-sm text-zinc-700 text-[10px] rounded-lg min-h-[3.5rem] bg-gray-100 '
+              'focus-visible:ring-2 outline-none bg-[#2f6b4f] shadow-[0_0_8px_rgba(0,0,0,0.03)]" style={{ color: "#E9F1EC" }} />\n')
         self.put("src/app.tsx", ok)
         self.commit()
         code, outp = run(["tokens"], self.repo)
         self.assertEqual(code, 0, outp)
+        self.assertIn("warn  src/app.tsx non-zinc", outp)
         bad = [
             ('<div className="bg-[#123456]" />', "arbitrary-value"),
             ('<div style={{ color: "#6366F1" }} />', "raw-color"),
@@ -150,7 +228,8 @@ class Repo(unittest.TestCase):
             self.assertFix(outp)
         self.reset()
         self.put("src/app.tsx", "import { motion } from 'framer-motion'\n")
-        os.remove(os.path.join(self.repo, ".kojo", "design.json"))
+        cfg["boundaries"]["forbiddenPatterns"] = []
+        self.put("kojo.json", json.dumps(cfg))
         self.commit()
         self.assertEqual(run(["tokens"], self.repo)[0], 0, "banned imports come only from the repo's config")
         self.reset()

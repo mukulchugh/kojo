@@ -4,99 +4,99 @@
   "skills": {
     "kojo-architecture-sweep": {
       "files": 3,
-      "sha256": "8ae83a949ad11dfc17e63da8b468743f0bc3372798a7e775779debff59d4f2f8",
-      "version": "2.0.0"
+      "sha256": "a1c1e58ea4403de10f49cdeb36cc13dd0cb9e1edc903174e6128a76645ddeab3",
+      "version": "2.1.0"
     },
     "kojo-build": {
       "files": 3,
-      "sha256": "a13bf4a7f1859a5706311aecc2a2580c8184fe27397dae8543f7c323ec94a54b",
-      "version": "2.0.0"
+      "sha256": "cbb0b7112541825a81dd6e7fcb517ae53a8b1fcd3f594f1115467d4cd8ee909f",
+      "version": "2.1.0"
     },
     "kojo-card-split": {
       "files": 3,
-      "sha256": "4a02da047c707d5d2c8356401d173996ec102d73e63bc13a5c51ca99e2de4b2d",
-      "version": "2.0.0"
+      "sha256": "21823bc2b572b06017a193dbddc87d0752bc7eabc18099ad9dad275a59078a3e",
+      "version": "2.1.0"
     },
     "kojo-design-review": {
       "files": 3,
-      "sha256": "b97f836b7ff3593097506ec37b43f547001c2a1616e53e94de24d4b78ef8ef09",
-      "version": "2.0.0"
+      "sha256": "c7c2b9a258104956771ca21c3fdce94cfed103e3ce3ac6550cf4a479227d4ae6",
+      "version": "2.1.0"
     },
     "kojo-design-system": {
       "files": 3,
-      "sha256": "1e684e4f64adf360ee7069486c55a401f7627176f1c2b0dfb87f0f4e31e794c2",
-      "version": "2.0.0"
+      "sha256": "0183ff9f14eb6729f2d1fb7fb1475ee1725b2fcd67b5f59406ecb0c3199a1a08",
+      "version": "2.1.0"
     },
     "kojo-diagnose": {
       "files": 3,
-      "sha256": "e10154b91616054e4d99c81b8fe6528f84fe15f029057f40ff5ee1487fc2b3ec",
-      "version": "2.0.0"
+      "sha256": "0cc35e9fd5b02d626efe6308696f8d88afcfb8ec8b275d1c4482fe6cfba127e0",
+      "version": "2.1.0"
     },
     "kojo-docs-pr": {
       "files": 3,
-      "sha256": "c82498642eac4a04349f14610352dab23cd821f57008e834fc2354287f383db6",
-      "version": "2.0.0"
+      "sha256": "2e598d04eaf8f56f9bbc4f574d859d7663e2af1e6b37624aec6f8686d6ee7669",
+      "version": "2.1.0"
     },
     "kojo-fanout": {
       "files": 3,
-      "sha256": "d86a5c55eb2a72c7f0b04fa90a0426c95146b9a8f4848d7d84550d416b2cf286",
-      "version": "2.0.0"
+      "sha256": "d6b7b97d11ce8b07f10ede70fa3b2f7968c34948f47cf1c5b1dccc8a207d582f",
+      "version": "2.1.0"
     },
     "kojo-grill": {
       "files": 3,
-      "sha256": "58e575865d47c46127f64439a3ac4c8b7b415f6dd1b36e9f9e219a1d2bdeac1b",
-      "version": "2.0.0"
+      "sha256": "4d53600bad4286471f53fd360723761ac2aa7ea734f88aaab3b75e62d1f55796",
+      "version": "2.1.0"
     },
     "kojo-handoff": {
       "files": 3,
-      "sha256": "863b32c28acf9fd2308d48abe276ea14b3b2e77b21a2a7d3c650c459ecfd7adc",
-      "version": "2.0.0"
+      "sha256": "014e7849fd6a2cfacd6be77f680d22dd2977fb761bd454dfa37d1ce6f588d84c",
+      "version": "2.1.0"
     },
     "kojo-inquiry": {
       "files": 3,
-      "sha256": "63c51a08cf27f50dbdf6a5d06a3435ec9150a0a8e4451ee98fcfd98a887a6191",
-      "version": "2.0.0"
+      "sha256": "ec9f2a51ef8a770d9bca58fda3eb75d0454c35fa3451a55f1532c63794994439",
+      "version": "2.1.0"
     },
     "kojo-intake-triage": {
       "files": 3,
-      "sha256": "03c77027ecaf87773e49184fffa96b4ab3d0d3ad403cdb18d65f7f9ace1c20ee",
-      "version": "2.0.0"
+      "sha256": "9c60abdf8c6ccecea859baa9a30ee323591ec657e500ff04508ab3b377447f21",
+      "version": "2.1.0"
     },
     "kojo-lessons": {
       "files": 3,
-      "sha256": "b20d3a9d05a73d56bcf109ec41d00bcb9bc08d440d952e727b361fad1a660717",
-      "version": "2.0.0"
+      "sha256": "a56471095f8af7764b36124087d96e22fefabb4f638b5b885617d96884d7b038",
+      "version": "2.1.0"
     },
     "kojo-merge-packet": {
       "files": 3,
-      "sha256": "d51ced4432b7d37f0427bae2dbf424dd28b20061fdd68ae829d41f7e7489a0ee",
-      "version": "2.0.0"
+      "sha256": "ae31b08e7ed66f1eed595928553327d7376e3e59f327e4fe5907c4056d6d1f08",
+      "version": "2.1.0"
     },
     "kojo-review": {
       "files": 3,
-      "sha256": "f52394ac5981a77f2b49223ec316dab65fec323b17a378c140020e948842849e",
-      "version": "2.0.0"
+      "sha256": "6d74b068f2fcc98a49dcf75b01fc891980e4a0498b7fee5ed6609b53247e5e8c",
+      "version": "2.1.0"
     },
     "kojo-setup": {
       "files": 4,
-      "sha256": "02e2903ed15eed42a49e2671724ad1197a37ffc3e3dc9f3b7e6dc2323af85d60",
-      "version": "2.0.0"
+      "sha256": "951b4a7288a291b1baf01d124159fe2604adba54dd6f0018f905b79d22dd7583",
+      "version": "2.1.0"
     },
     "kojo-spec-freeze": {
       "files": 5,
-      "sha256": "17b5a3cb0de25d0846e7df9361080517c1c6e96f75eccf816d44467c391b4876",
-      "version": "2.0.0"
+      "sha256": "8ca9e5758ce910a7fbc6bc18f5acf9a7cfd94540069acb954b652d796912d76f",
+      "version": "2.1.0"
     },
     "kojo-ui-craft": {
       "files": 3,
-      "sha256": "1134fcea36696d967303878060e1b992936261bbd70c0ee4c5f8eb82e416e662",
-      "version": "2.0.0"
+      "sha256": "2947ac6e3dabb307c3a095bd9c8940a18b3bfe1d042d58a378c0fc49c5e3bd31",
+      "version": "2.1.0"
     },
     "kojo-witness-proof": {
       "files": 3,
-      "sha256": "7d20805b9b053e00c649780cab4f14532deb38626d6202b060b913d21c87cd77",
-      "version": "2.0.0"
+      "sha256": "e6af51d0ec8b1df289b6761eab5e39fdde6f3e3322383074eaaf0cd96e415dba",
+      "version": "2.1.0"
     }
   },
-  "version": "2.0.0"
+  "version": "2.1.0"
 }

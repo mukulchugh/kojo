@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2016  # literal $ in the test commands is intended
 # Table test for kojo-guard.sh. Exit 0 when every case matches.
 set -u
 GUARD="$(cd "$(dirname "$0")/.." && pwd)/kojo-guard.sh"
@@ -7,20 +8,24 @@ result() {  # want got label
   if [ "$2" = "$1" ]; then pass=$((pass+1)); else fail=$((fail+1)); printf 'FAIL want %s got %s %s\n' "$1" "$2" "$3"; fi
 }
 rc_to() { if [ "$1" = 2 ]; then echo deny; elif [ "$1" = 0 ]; then echo allow; else echo "rc$1"; fi; }
-check() {  # expect(allow|deny) format(cursor|claude|raw) command
+verdict() {  # rc stdout -> allow | ask | deny | rcN
+  if [ "$1" = 0 ] && printf '%s' "$2" | grep -q '"permission":"ask"'; then echo ask; else rc_to "$1"; fi
+}
+check() {  # expect(allow|ask|deny) format(cursor|claude|raw) command
   local want="$1" fmt="$2" cmd="$3" input rc
   case "$fmt" in
     cursor) input="$(jq -cn --arg c "$cmd" '{command:$c}')" ;;
     claude) input="$(jq -cn --arg c "$cmd" '{tool_input:{command:$c}}')" ;;
     raw)    input="$cmd" ;;
   esac
-  printf '%s' "$input" | bash "$GUARD" >/dev/null 2>&1; rc=$?
-  result "$want" "$(rc_to "$rc")" "[$fmt] $cmd"
+  local o
+  o="$(printf '%s' "$input" | bash "$GUARD" 2>/dev/null)"; rc=$?
+  result "$want" "$(verdict "$rc" "$o")" "[$fmt] $cmd"
 }
 check_file() {  # expect tool file_path (Claude Write/Edit hook)
-  local want="$1" tool="$2" path="$3" rc
-  jq -cn --arg t "$tool" --arg p "$path" '{tool_name:$t,tool_input:{file_path:$p,content:"x"}}' | bash "$GUARD" >/dev/null 2>&1; rc=$?
-  result "$want" "$(rc_to "$rc")" "[$tool] $path"
+  local want="$1" tool="$2" path="$3" rc o
+  o="$(jq -cn --arg t "$tool" --arg p "$path" '{tool_name:$t,tool_input:{file_path:$p,content:"x"}}' | bash "$GUARD" 2>/dev/null)"; rc=$?
+  result "$want" "$(verdict "$rc" "$o")" "[$tool] $path"
 }
 for f in cursor claude; do
   check deny  $f 'gh pr merge 12 --squash'
@@ -59,7 +64,32 @@ for f in cursor claude; do
   check deny  $f 'node -e "fs.writeFileSync(\"hooks.json\",\"\")"'
   check deny  $f 'mv /tmp/x scripts/kojo-guard.sh'
   check deny  $f 'cp /tmp/x .github/workflows/ci.yml'
-  check deny  $f 'rm -f .kojo/ratchet-baseline.json'
+  # v2.1.0: kojo.json is owner-approved only (ask), reads stay allowed
+  check ask   $f 'rm -f kojo.json'
+  check ask   $f 'echo {} > kojo.json'
+  check ask   $f 'echo {} >kojo.json'
+  check ask   $f 'printf x >> ./kojo.json'
+  check ask   $f 'cat new.json | tee kojo.json'
+  check ask   $f 'mv /tmp/k.json kojo.json'
+  check ask   $f 'cp /tmp/k.json repo/kojo.json'
+  check ask   $f 'sed -i s/5/9/ kojo.json'
+  check ask   $f 'jq .x=1 kojo.json | sponge kojo.json'
+  check ask   $f 'python3 -c "open(\"kojo.json\",\"w\").write(\"{}\")"'
+  check ask   $f 'node -e "fs.writeFileSync(\"kojo.json\",\"\")"'
+  check ask   $f 'git checkout origin/staging -- kojo.json'
+  check ask   $f 'git restore kojo.json'
+  check ask   $f 'python3 kojo-check.py config kojo.json; rm kojo.json'
+  check ask   $f 'bash skills/kojo-setup/scripts/kojo-setup.sh --baseline'
+  check ask   $f 'kojo-setup.sh --repo-root . --baseline --no-run'
+  check allow $f 'cat kojo.json'
+  check allow $f 'jq .repo kojo.json'
+  check allow $f 'python3 scripts/kojo-check.py config kojo.json --repo-root .'
+  check allow $f 'python3 "$KOJO_PLUGIN_ROOT/scripts/kojo-check.py" config --repo-root .'
+  check allow $f 'git diff origin/staging -- kojo.json'
+  check allow $f 'cp schemas/starter.kojo.json /tmp/x.json'
+  check allow $f 'rm -f examples/old.kojo.json.bak'
+  check allow $f 'bash skills/kojo-setup/scripts/kojo-setup.sh --baseline --dry-run'
+  check allow $f 'bash skills/kojo-setup/scripts/kojo-setup.sh --init'
   check deny  $f 'chmod -x scripts/kojo-guard.sh'
   check deny  $f 'truncate -s0 KOJO-RULES.md'
   check deny  $f 'git checkout origin/staging -- .github/workflows/ci.yml'
@@ -106,7 +136,10 @@ for t in Write Edit MultiEdit; do
   check_file deny  $t '/repo/KOJO-RULES.md'
   check_file deny  $t '/repo/hooks/hooks.json'
   check_file deny  $t '/repo/skills.lock.json'
-  check_file deny  $t '/repo/.kojo/ratchet-baseline.json'
+  check_file ask   $t '/repo/kojo.json'
+  check_file ask   $t 'kojo.json'
+  check_file allow $t '/repo/schemas/starter.kojo.json'
+  check_file allow $t '/repo/kojo.json.md'
   check_file allow $t '/repo/src/app.tsx'
   check_file allow $t '/repo/docs/workflows.md'
 done

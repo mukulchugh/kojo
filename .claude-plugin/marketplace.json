@@ -5,7 +5,7 @@
   },
   "metadata": {
     "description": "Kojo: skills, agents and commands that turn asks into reviewed PRs on staging.",
-    "version": "2.0.0"
+    "version": "2.1.0"
   },
   "plugins": [
     {

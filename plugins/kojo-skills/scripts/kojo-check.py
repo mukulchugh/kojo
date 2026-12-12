@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""kojo-check: deterministic Kojo gates. Standard library only. Read-only.
+"""kojo-check: deterministic Kojo gates (v2.1.0). Standard library only. Read-only.
 
 Every subcommand prints plain lines and exits with a fixed code, so a station
 can branch on the code instead of judging prose. Nothing here merges, pushes,
@@ -20,23 +20,34 @@ labels or writes to Linear.
                                         7 PR closed or merged          (G2)
   pr-body FILE [--docs] [--max-lines 40]  0 ok, 14 missing parts      (G8, G11, D-036)
 
+v2.1.0: every repo setting comes from kojo.json at the repo root (schemas/kojo.schema.json).
+A missing or unreadable kojo.json fails the gate with "FIX: run kojo-setup.sh --init".
+--base defaults to origin/<repo.defaultBaseBranch> from kojo.json.
+  config [PATH] [--repo-root DIR] [--print-effective]
+                                        0 valid, 1 invalid, 2 unreadable; ERROR + FIX per problem
+  detect [--repo-root DIR] [--team K] [--base B] [--owner O] [--diff FILE]
+                                        prints the kojo.json --init would write (0), or the diff
+                                        against FILE (0 same, 1 differs). Writes nothing.
+  counts [--repo-root DIR] [--json] [--no-run]
+                                        prints ratchet.baseline counts for kojo-setup.sh --baseline
+
 v2.0.0 (D-037, D-038):
-  ratchet [--base REF] [--baseline F] [--write-baseline F]
-                                        0 clean, 21 worse: new skip/only, @ts-ignore, untracked
+  ratchet [--base REF]                  0 clean, 21 worse: new skip/only, @ts-ignore, untracked
                                         @ts-expect-error, lint disable, deleted tests, loosened
-                                        thresholds, or counts above .kojo/ratchet-baseline.json (#4)
+                                        thresholds, or counts above ratchet.baseline in kojo.json (#4)
   scope [--spec FILE] [--allowed GLOB]... [--base REF]
-                                        0 inside allowed paths, 15 drift or unknown (#12, #29)
+                                        0 inside allowed paths, 15 drift, protected path
+                                        (boundaries.protectedPaths) or unknown (#12, #29)
   flaky [--runs 20] -- CMD              0 no failures, 22 prints the fail rate k/N  (#15)
-  cap --station S --state F [--cap 3] [--record]
+  cap --station S --state F [--cap N] [--record]   (N defaults to signals.proactiveDailyCardCap)
                                         0 under the daily cap (Asia/Calcutta), 16 at cap (#14)
   dryrun --state F [--record --card C --result PASS|FAIL --human-fixes N]
                                         0 last 5 manual cards clean, 17 hold the relay (#38)
   unused --log F [--days 30]            0 all used, 18 retirement proposals, 3 unknown (#33)
   tokens [--base REF]                   0 clean, 19 raw colors, undocumented arbitrary values,
-                                        transition-all, outline without focus, plus banned imports
-                                        and allowlists from .kojo/design.json; values written in
-                                        DESIGN.md are allowed (D-038)
+                                        transition-all, outline without focus, plus
+                                        boundaries.forbiddenPatterns and design allowlists from
+                                        kojo.json; values written in the design doc are allowed (D-038)
 
 Every failing gate prints a "FIX:" line with the exact next step (#30).
 
@@ -97,6 +108,8 @@ def gh_json(args):
 # ---------- naming and freshness ----------
 
 def cmd_branch_name(a):
+    if not a.key and os.path.isfile(os.path.join(repo_root(), CONFIG_NAME)):
+        a.key = team_key(load_kojo() or {})
     m = re.match(BRANCH, a.name)
     if not m:
         out("FAIL  %s does not match kojo/<KEY>-<id>-<slug> (lowercase slug, KEY uppercase)" % a.name)
@@ -108,7 +121,7 @@ def cmd_branch_name(a):
         fix("git branch -m kojo/%s-%s-<shorter-slug>" % (m["key"], m["id"]))
         return 1
     if a.key and m["key"] != a.key:
-        out("FAIL  team key %s, expected %s (from .kojo/kojo.json)" % (m["key"], a.key))
+        out("FAIL  team key %s, expected %s (from --key or repo.issueKeyPattern in kojo.json)" % (m["key"], a.key))
         fix("git branch -m %s" % a.name.replace("kojo/%s-" % m["key"], "kojo/%s-" % a.key, 1))
         return 1
     out("OK    %s" % a.name)
@@ -494,6 +507,346 @@ def cmd_pr_body(a):
     return 0
 
 
+# ---------- kojo.json (v2.1.0): the one repo config ----------
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SCHEMAS = os.path.normpath(os.path.join(HERE, "..", "schemas"))
+CONFIG_NAME = "kojo.json"
+LEGACY = (".kojo/kojo.json", ".kojo/design.json", ".kojo/ratchet-baseline.json")
+
+
+def kojo_config():
+    """The validator module (scripts/kojo_config.py), shared with the standalone validate_config.py."""
+    if HERE not in sys.path:
+        sys.path.insert(0, HERE)
+    import kojo_config as kc  # noqa: E402
+    return kc
+
+
+def repo_root(given=None):
+    if given:
+        return os.path.abspath(given)
+    r = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else os.getcwd()
+
+
+def load_kojo(root=None):
+    """Reads kojo.json at the repo root. Missing or unreadable prints a FIX and returns None (callers fail closed)."""
+    root = repo_root(root)
+    p = os.path.join(root, CONFIG_NAME)
+    if not os.path.isfile(p):
+        legacy = [x for x in LEGACY if os.path.isfile(os.path.join(root, x))]
+        out("CONFIG missing: no kojo.json at the repo root %s%s" % (root, " (old split files found: %s)" % ", ".join(legacy) if legacy else ""))
+        fix("run kojo-setup.sh --init (writes kojo.json at the repo root, never overwrites), then kojo-check.py config --repo-root .")
+        return None
+    try:
+        with open(p, encoding="utf-8") as f:
+            cfg = json.load(f)
+        if not isinstance(cfg, dict):
+            raise ValueError("top level must be an object")
+    except (OSError, ValueError) as e:
+        out("CONFIG unreadable: %s (%s)" % (p, e))
+        fix("kojo-check.py config %s   (prints one exact FIX line per problem)" % p)
+        return None
+    return cfg
+
+
+def cget(cfg, path, default=None):
+    node = cfg
+    for k in path.split("."):
+        if not isinstance(node, dict) or k not in node:
+            return default
+        node = node[k]
+    return default if node is None else node
+
+
+def base_ref(a, cfg):
+    """--base wins, then origin/<repo.defaultBaseBranch> from kojo.json, then origin/staging."""
+    if getattr(a, "base", None):
+        return a.base
+    b = cget(cfg or {}, "repo.defaultBaseBranch")
+    return "origin/%s" % b if b else "origin/staging"
+
+
+def globs_rx(globs):
+    kc = kojo_config()
+    return [glob_rx(v) for g in globs or [] if isinstance(g, str) for v in kc.expand_braces(g)]
+
+
+def matches(rxs, path):
+    return any(r.match(path) for r in rxs)
+
+
+def team_key(cfg):
+    m = re.match(r"^\^?([A-Z][A-Z0-9]{1,9})-", cget(cfg or {}, "repo.issueKeyPattern", ""))
+    return m.group(1) if m else None
+
+
+def cmd_config(a):
+    kc = kojo_config()
+    root = os.path.abspath(a.repo_root) if a.repo_root else None
+    path = a.path or os.path.join(root or repo_root(), CONFIG_NAME)
+    schema = a.schema or os.path.join(SCHEMAS, "kojo.schema.json")
+    return kc.run(path, schema, root, a.print_effective)
+
+
+# ---------- onboarding helpers for kojo-setup.sh (read-only: they print, setup writes) ----------
+
+def _read(root, rel):
+    try:
+        with open(os.path.join(root, rel), encoding="utf-8") as f:
+            return f.read()
+    except (OSError, UnicodeDecodeError):
+        return ""
+
+
+def _exists(root, *rels):
+    return next((r for r in rels if os.path.exists(os.path.join(root, r))), None)
+
+
+def _git_in(root, *args):
+    r = subprocess.run(["git", "-C", root, *args], capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def detect_config(root, team=None, base=None, owner=None):
+    """Proposed kojo.json for the repo at root: starter values plus what the repo shows. Deterministic."""
+    with open(os.path.join(SCHEMAS, "starter.kojo.json"), encoding="utf-8") as f:
+        cfg = json.load(f)
+    cfg.pop("$schema", None)
+    notes = []
+    url = _git_in(root, "remote", "get-url", "origin")
+    slug = re.sub(r"^(git@|ssh://git@|https?://)[^/:]+[:/]", "", url)
+    slug = re.sub(r"\.git$", "", slug) if re.match(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(\.git)?$", re.sub(r"^(git@|ssh://git@|https?://)[^/:]+[:/]", "", url)) else ""
+    name = re.sub(r"[^A-Za-z0-9_.-]", "-", os.path.basename(os.path.abspath(root))) or "repo"
+    cfg["repo"]["name"] = slug or "local/%s" % name
+    if not slug:
+        notes.append("No origin remote found: repo.name is a local placeholder. Set it to owner/repo.")
+    handle = owner or (slug.split("/")[0] if slug else "")
+    if not re.match(r"^@?[A-Za-z0-9][A-Za-z0-9-]{0,38}$", handle or ""):
+        handle = "owner"
+        notes.append("repo.ownerHandle is a placeholder: set the one person who merges.")
+    cfg["repo"]["ownerHandle"] = handle
+    if not base:
+        if _git_in(root, "rev-parse", "--verify", "--quiet", "refs/remotes/origin/staging") or _git_in(root, "rev-parse", "--verify", "--quiet", "refs/heads/staging"):
+            base = "staging"
+        else:
+            head = _git_in(root, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD")
+            base = head.rsplit("/", 1)[-1] if head else (_git_in(root, "branch", "--show-current") or "main")
+            notes.append("No staging branch yet: base is %s. Kojo PRs target staging; kojo-setup.sh creates it on GitHub." % base)
+    cfg["repo"]["defaultBaseBranch"] = base
+    if team:
+        cfg["repo"]["issueKeyPattern"] = "^%s-[0-9]+$" % team
+    stack = {"languages": [], "packageManager": None, "monorepo": False, "workspaceGlobs": []}
+    cmds = cfg["commands"]
+    pkg_text = _read(root, "package.json")
+    if pkg_text:
+        try:
+            pkg = json.loads(pkg_text)
+        except ValueError:
+            pkg = {}
+            notes.append("package.json does not parse: JS commands left null.")
+        stack["languages"].append("typescript" if _exists(root, "tsconfig.json") else "javascript")
+        pm = {"bun.lock": "bun", "bun.lockb": "bun", "pnpm-lock.yaml": "pnpm", "yarn.lock": "yarn", "package-lock.json": "npm"}
+        lock = _exists(root, *pm)
+        stack["packageManager"] = pm[lock] if lock else "npm"
+        run = "%s run" % stack["packageManager"]
+        scripts = pkg.get("scripts") if isinstance(pkg.get("scripts"), dict) else {}
+        cmds["install"] = "%s install" % stack["packageManager"]
+        for key, names in (("typecheck", ("typecheck", "type-check", "tsc")), ("lint", ("lint",)), ("unitTest", ("test", "test:unit")),
+                           ("integrationTest", ("test:integration",)), ("e2eTest", ("test:e2e", "e2e")), ("a11yTest", ("test:a11y", "a11y")),
+                           ("build", ("build",))):
+            hit = next((n for n in names if n in scripts), None)
+            if hit:
+                cmds[key] = "%s %s" % (run, hit)
+        ws = pkg.get("workspaces")
+        ws = ws.get("packages") if isinstance(ws, dict) else ws
+        if isinstance(ws, list) and ws:
+            stack["monorepo"] = True
+            stack["workspaceGlobs"] = sorted(set(w for w in ws if isinstance(w, str) and not w.startswith("!")))
+    if _exists(root, "pnpm-workspace.yaml", "nx.json", "turbo.json", "lerna.json"):
+        stack["monorepo"] = True
+    py_text = _read(root, "pyproject.toml") + _read(root, "requirements.txt") + _read(root, "requirements-dev.txt")
+    if py_text:
+        stack["languages"].append("python")
+        mgr = "uv" if _exists(root, "uv.lock") else "poetry" if _exists(root, "poetry.lock") else "pip"
+        stack["packageManager"] = stack["packageManager"] or mgr
+        pre = {"uv": "uv run ", "poetry": "poetry run ", "pip": ""}[mgr]
+        if cmds["install"] is None:
+            cmds["install"] = {"uv": "uv sync", "poetry": "poetry install", "pip": "pip install -r requirements.txt" if _exists(root, "requirements.txt") else "pip install -e ."}[mgr]
+        if "pytest" in py_text and cmds["unitTest"] is None:
+            cmds["unitTest"] = pre + "pytest"
+        if "ruff" in py_text and cmds["lint"] is None:
+            cmds["lint"] = pre + "ruff check ."
+        if "mypy" in py_text and cmds["typecheck"] is None:
+            cmds["typecheck"] = pre + "mypy ."
+    if _exists(root, "go.mod"):
+        stack["languages"].append("go")
+        stack["packageManager"] = stack["packageManager"] or "go"
+        for k, v in (("build", "go build ./..."), ("lint", "go vet ./..."), ("unitTest", "go test ./...")):
+            cmds[k] = cmds[k] or v
+    if _exists(root, "Cargo.toml"):
+        stack["languages"].append("rust")
+        stack["packageManager"] = stack["packageManager"] or "cargo"
+        for k, v in (("build", "cargo build"), ("lint", "cargo clippy -- -D warnings"), ("unitTest", "cargo test")):
+            cmds[k] = cmds[k] or v
+    if stack["languages"]:
+        cfg["repo"]["stack"] = stack
+    else:
+        notes.append("No package.json, pyproject.toml, go.mod or Cargo.toml found: every command is null until the owner fills it.")
+    docs = cfg["docs"]
+    docs["agentsGuide"] = _exists(root, "AGENTS.md", "CLAUDE.md") or "AGENTS.md"
+    docs["designGuide"] = _exists(root, "DESIGN.md", "docs/DESIGN.md", "docs/design.md")
+    if _exists(root, "docs/decisions"):
+        docs["decisionsDir"] = "docs/decisions"
+    elif _exists(root, "docs/adr"):
+        docs["decisionsDir"] = "docs/adr"
+    else:
+        notes.append("No decisions folder yet: propose docs/decisions/README.md in the setup PR.")
+    d = docs["decisionsDir"]
+    docs["decisionsIndex"] = _exists(root, d + "/README.md", d + "/index.md")
+    docs["platformLimits"] = _exists(root, d + "/platform-limits.md")
+    docs["qualityFile"] = _exists(root, "quality.md", "docs/quality.md")
+    docs["prTemplate"] = _exists(root, ".github/pull_request_template.md", ".github/PULL_REQUEST_TEMPLATE.md", "pull_request_template.md")
+    files = _git_in(root, "ls-files").splitlines()
+    tok = [f for f in files if re.search(r"(^|/)(globals|tokens?|theme|variables)\.(css|scss)$|(^|/)tailwind\.config\.(js|cjs|mjs|ts)$", f)]
+    cfg["design"]["tokenSourcePaths"] = sorted(tok)[:5]
+    libs = sorted({m.group(1) for f in files for m in [re.match(r"^((?:[^/]+/)*?(?:packages/ui/src|components/ui))/", f)] if m})
+    cfg["design"]["componentLibraryPaths"] = libs[:5]
+    cfg["boundaries"]["primitiveDirs"] = libs[:5]
+    if any(re.search(r"\.dark\b|prefers-color-scheme:\s*dark|data-theme", _read(root, t)) for t in tok):
+        cfg["design"]["themes"] = ["light", "dark"]
+    mig = sorted({m.group(1) + "/**" for f in files for m in [re.match(r"^(.*?(?:^|/)migrations)/", f)] if m})[:5]
+    for g in mig:
+        for key in ("protectedPaths", "tier0BlockedPaths"):
+            if g not in cfg["boundaries"][key]:
+                cfg["boundaries"][key].append(g)
+        if g not in cfg["boundaries"]["riskPaths"]["damage"]:
+            cfg["boundaries"]["riskPaths"]["damage"].append(g)
+    prov = next((p for f, p in (("vercel.json", "vercel"), ("netlify.toml", "netlify"), ("fly.toml", "fly")) if _exists(root, f)), None)
+    if prov:
+        notes.append("Found %s config: confirm preview.provider %s and set preview.urlPattern (left none until confirmed)." % (prov, prov))
+    nulls = sorted(k for k, v in cmds.items() if v is None)
+    if nulls:
+        notes.append("Commands left null (not found, never guessed; reported under What did not run): %s." % ", ".join(nulls))
+    notes.append("Written by kojo-setup.sh --init. Only the owner edits this file; kojo-setup.sh --baseline fills ratchet.baseline.")
+    cfg["notes"] = notes
+    return cfg
+
+
+def cmd_detect(a):
+    root = repo_root(a.repo_root)
+    cfg = detect_config(root, a.team, a.base, a.owner)
+    text = json.dumps(cfg, indent=2, ensure_ascii=False) + "\n"
+    if a.diff:
+        try:
+            with open(a.diff, encoding="utf-8") as f:
+                cur = json.load(f)
+        except (OSError, ValueError) as e:
+            out("DIFF unknown: %s" % e)
+            fix("kojo-check.py config %s" % a.diff)
+            return 2
+        prop = json.loads(text)
+        prop["notes"] = cur.get("notes", prop["notes"])
+        if isinstance(cur.get("ratchet"), dict):
+            prop["ratchet"]["baseline"] = cur["ratchet"].get("baseline")
+        if "$schema" in cur:
+            prop = dict([("$schema", cur["$schema"])] + list(prop.items()))
+        import difflib
+        lines = list(difflib.unified_diff(json.dumps(cur, indent=2, ensure_ascii=False).splitlines(),
+                                          json.dumps(prop, indent=2, ensure_ascii=False).splitlines(),
+                                          a.diff + " (current)", a.diff + " (proposed)", lineterm=""))
+        if not lines:
+            out("SAME  %s matches what --init would write" % a.diff)
+            return 0
+        for l in lines[:120]:
+            out(l)
+        if len(lines) > 120:
+            out("... %d more diff lines" % (len(lines) - 120))
+        return 1
+    sys.stdout.write(text)
+    return 0
+
+
+COUNT_PATTERNS = {
+    "skippedTests": r"(it|test|describe|context)\.(skip|todo)\(|(^|[^A-Za-z0-9_.])x(it|describe|test)\(|\.only\(|@pytest\.mark\.skip|t\.Skip\(|#\[ignore\]",
+    "typeSuppressions": r"@ts-ignore|@ts-nocheck|@ts-expect-error|# *type: *ignore",
+    "lintSuppressions": r"eslint-disable|biome-ignore|oxlint-disable|# *noqa|# *pylint: *disable|//nolint",
+}
+
+
+def tree_counts(root=None):
+    """Counts in tracked files (Markdown excluded), keyed like ratchet.baseline.counts."""
+    counts = {}
+    for key, pat in COUNT_PATTERNS.items():
+        args = ["git"] + (["-C", root] if root else []) + ["grep", "-c", "-E", pat, "--", ".", ":!*.md", ":!kojo.json"]
+        r = subprocess.run(args, capture_output=True, text=True)
+        if r.returncode not in (0, 1):
+            raise RuntimeError("git grep failed: %s" % r.stderr.strip()[:200])
+        counts[key] = sum(int(l.rsplit(":", 1)[1]) for l in r.stdout.splitlines() if ":" in l)
+    return counts
+
+
+def command_violations(cmd, root, timeout):
+    """0 when the command exits 0; else the number of lines naming a violation or failure (at least 1)."""
+    try:
+        r = subprocess.run(cmd, shell=True, cwd=root, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return None, "timed out after %ds" % timeout
+    if r.returncode == 0:
+        return 0, "exit 0"
+    n = len(re.findall(r"(?im)^.*\b(violations?|fail(ed|ure)?|error)\b.*$", r.stdout + r.stderr))
+    return max(n, 1), "exit %d" % r.returncode
+
+
+def cmd_counts(a):
+    root = repo_root(a.repo_root)
+    cfg = load_kojo(root)
+    if cfg is None:
+        return 1
+    try:
+        counts = tree_counts(root)
+        sha = _git_in(root, "rev-parse", "HEAD")
+        if not re.match(r"^[0-9a-f]{40}$", sha):
+            raise RuntimeError("no commit at HEAD")
+    except RuntimeError as e:
+        out("COUNTS unknown: %s" % e)
+        fix("commit at least once, then rerun kojo-setup.sh --baseline")
+        return 3
+    not_run = []
+    prev = cget(cfg, "ratchet.baseline")
+    prev = prev.get("counts", {}) if isinstance(prev, dict) and isinstance(prev.get("counts"), dict) else {}
+    for key, path in (("a11yViolations", "commands.a11yTest"), ("guideBudgetViolations", "docs.guideBudgetCommand")):
+        cmd = cget(cfg, path)
+        keep = prev.get(key) if isinstance(prev.get(key), int) else 0
+        if not cmd or not a.run:
+            counts[key] = keep
+            why = "is null" if not cmd else "not run (--no-run)"
+            not_run.append("%s: %s %s, %s %d" % (key, path, why, "kept previous" if key in prev else "recorded", keep))
+        else:
+            n, how = command_violations(cmd, root, a.timeout)
+            if n is None:
+                out("COUNTS unknown: %s %s" % (path, how))
+                fix("make %s finish under %ds, or set it to null in kojo.json" % (path, a.timeout))
+                return 3
+            counts[key] = n
+            not_run.append("%s: ran %s (%s)" % (key, path, how))
+    import datetime
+    now = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=5, minutes=30))).replace(microsecond=0)
+    result = {"capturedAt": now.isoformat(), "commitSha": sha,
+              "counts": {k: counts[k] for k in ("skippedTests", "typeSuppressions", "lintSuppressions", "a11yViolations", "guideBudgetViolations")},
+              "metrics": (cget(cfg, "ratchet.baseline") or {}).get("metrics", {}) if isinstance(cget(cfg, "ratchet.baseline"), dict) else {}}
+    if a.json:
+        sys.stdout.write(json.dumps({"baseline": result, "notes": not_run}) + "\n")
+    else:
+        for k, v in result["counts"].items():
+            out("%-22s %d" % (k, v))
+        out("commit %s" % sha)
+        for n in not_run:
+            out("note  " + n)
+    return 0
+
+
 # ---------- v2.0.0 gates ----------
 
 def added_removed(base, paths=None):
@@ -523,49 +876,48 @@ RATCHET_RULES = [
     ("ts-expect-error-no-ticket", re.compile(r"@ts-expect-error(?!.*([A-Z][A-Z0-9]+-\d+|https?://))")),
     ("lint-disable", re.compile(r"eslint-disable|biome-ignore|# *noqa|# *type: *ignore|# *pylint: *disable")),
 ]
-TREE_PATTERNS = {
-    "skip": r"(it|test|describe)\.(skip|todo)\(|\.only\(",
-    "ts-ignore": r"@ts-ignore|@ts-nocheck",
-    "lint-disable": r"eslint-disable|biome-ignore",
-}
 THRESH = re.compile(r"(?i)\b([\w.-]*(threshold|coverage|budget|max[\w-]*|min[\w-]*|limit)[\w.-]*)\b\s*[:=]\s*(\d+(?:\.\d+)?)")
 
 
-def tree_counts():
-    counts = {}
-    for key, pat in TREE_PATTERNS.items():
-        r = git("grep", "-c", "-E", pat, "--", ".", ":!*.md", check=False)
-        counts[key] = sum(int(l.rsplit(":", 1)[1]) for l in r.stdout.splitlines() if ":" in l)
-    return counts
-
-
 def cmd_ratchet(a):
+    cfg = load_kojo()
+    if cfg is None:
+        out("WORSE unknown: no readable kojo.json, so no ratchet settings or baseline. Unknown is never clean.")
+        return 21
+    base = base_ref(a, cfg)
+    r = cget(cfg, "ratchet", {})
     try:
-        rows = list(added_removed(a.base))
-        mb = git("merge-base", a.base, "HEAD").stdout.strip()
+        rows = list(added_removed(base))
+        mb = git("merge-base", base, "HEAD").stdout.strip()
         deleted = [l.split("\t", 1)[1] for l in git("diff", "--name-status", "--diff-filter=D", mb).stdout.splitlines() if "\t" in l]
     except RuntimeError as e:
         out("WORSE unknown: %s" % e)
-        fix("git fetch origin staging && kojo-check.py ratchet --base %s" % a.base)
+        fix("git fetch origin && kojo-check.py ratchet --base %s" % base)
         return 21
+    off = set()
+    if r.get("blockNewSkips") is False:
+        off.add("skip")
+    if r.get("blockNewSuppressions") is False:
+        off |= {"ts-ignore", "ts-expect-error-no-ticket", "lint-disable"}
     bad = []
     for path, sign, line in rows:
         if sign != "+" or path.endswith(".md"):
             continue
         for key, rx in RATCHET_RULES:
-            if rx.search(line):
+            if key not in off and rx.search(line):
                 bad.append((key, path, line.strip()[:100]))
-    for path in deleted:
-        if TEST_FILE.search(path):
-            bad.append(("deleted-test-file", path, ""))
-    case = re.compile(r"^\s*(it|test)\s*\(|^\s*def test_")
-    per_file = {}
-    for path, sign, line in rows:
-        if TEST_FILE.search(path) and case.search(line):
-            per_file[path] = per_file.get(path, 0) + (1 if sign == "+" else -1)
-    for path, net in per_file.items():
-        if net < 0 and path not in deleted:
-            bad.append(("deleted-test-case", path, "%d fewer test cases" % -net))
+    if r.get("blockDeletedTests") is not False:
+        for path in deleted:
+            if TEST_FILE.search(path):
+                bad.append(("deleted-test-file", path, ""))
+        case = re.compile(r"^\s*(it|test)\s*\(|^\s*def test_")
+        per_file = {}
+        for path, sign, line in rows:
+            if TEST_FILE.search(path) and case.search(line):
+                per_file[path] = per_file.get(path, 0) + (1 if sign == "+" else -1)
+        for path, net in per_file.items():
+            if net < 0 and path not in deleted:
+                bad.append(("deleted-test-case", path, "%d fewer test cases" % -net))
     old, new = {}, {}
     for path, sign, line in rows:
         for m in THRESH.finditer(line):
@@ -575,22 +927,24 @@ def cmd_ratchet(a):
             loosen_up = re.search(r"(?i)max|budget|limit", k[1]) is not None
             if (loosen_up and v_new > old[k]) or (not loosen_up and v_new < old[k]):
                 bad.append(("loosened-threshold", k[0], "%s %s -> %s" % (k[1], old[k], v_new)))
-    if a.baseline and os.path.exists(a.baseline):
+    bl = r.get("baseline") if isinstance(r, dict) else None
+    if bl is None:
+        out("note  ratchet.baseline in kojo.json is null, so only the diff was checked (the owner runs kojo-setup.sh --baseline)")
+    elif not isinstance(bl, dict) or not isinstance(bl.get("counts"), dict):
+        out("WORSE unreadable ratchet.baseline in kojo.json")
+        fix("kojo-check.py config   (prints the exact FIX for ratchet.baseline)")
+        return 21
+    else:
         try:
-            base_counts = json.load(open(a.baseline, encoding="utf-8")).get("counts", {})
-        except (OSError, ValueError) as e:
-            out("WORSE unreadable baseline: %s" % e)
-            fix("git checkout %s -- %s" % (a.base, a.baseline))
+            now = tree_counts()
+        except RuntimeError as e:
+            out("WORSE unknown: %s" % e)
+            fix("rerun kojo-check.py ratchet from inside the repo")
             return 21
-        now = tree_counts()
         for key, n in now.items():
-            if key in base_counts and n > base_counts[key]:
-                bad.append(("baseline-" + key, a.baseline, "%d now, baseline %d" % (n, base_counts[key])))
-    if a.write_baseline:
-        os.makedirs(os.path.dirname(os.path.abspath(a.write_baseline)), exist_ok=True)
-        with open(a.write_baseline, "w", encoding="utf-8") as f:
-            json.dump({"counts": tree_counts(), "note": "owner-approved ratchet baseline; counts may only go down"}, f, indent=2)
-        out("WROTE %s" % a.write_baseline)
+            want = bl["counts"].get(key)
+            if isinstance(want, int) and n > want:
+                bad.append(("baseline-" + key, "kojo.json", "%d now, baseline %d" % (n, want)))
     if bad:
         out("WORSE %d ratchet violation(s)" % len(bad))
         for key, path, detail in bad:
@@ -600,12 +954,12 @@ def cmd_ratchet(a):
             "ts-ignore": "fix the type error instead of @ts-ignore",
             "ts-expect-error-no-ticket": "add a card id to the comment: // @ts-expect-error <KEY>-123 <reason>",
             "lint-disable": "fix the lint finding instead of disabling the rule",
-            "deleted-test-file": "git checkout %s -- <file> (deleting tests needs a spec amendment)" % a.base,
+            "deleted-test-file": "git checkout %s -- <file> (deleting tests needs a spec amendment)" % base,
             "deleted-test-case": "restore the removed test cases or get a spec amendment that retires them",
             "loosened-threshold": "restore the previous threshold value",
         }
         for key in sorted({b[0] for b in bad}):
-            fix(fixes.get(key, "bring the count back to the baseline in %s" % a.baseline))
+            fix(fixes.get(key, "bring the count back to ratchet.baseline in kojo.json (only the owner refreshes the baseline)"))
         return 21
     out("OK    ratchet clean (no new skips, ignores, deleted tests or loosened thresholds)")
     return 0
@@ -644,6 +998,11 @@ def spec_allowed(text):
 
 
 def cmd_scope(a):
+    cfg = load_kojo()
+    if cfg is None:
+        out("DRIFT unknown: no readable kojo.json, so protected paths are unknown. Unknown is never in scope.")
+        return 15
+    base = base_ref(a, cfg)
     allowed = list(a.allowed or [])
     if a.spec:
         try:
@@ -657,12 +1016,20 @@ def cmd_scope(a):
         fix("add an 'Allowed paths:' line with backticked paths to the spec, or pass --allowed '<glob>'")
         return 15
     try:
-        mb = git("merge-base", a.base, "HEAD").stdout.strip()
+        mb = git("merge-base", base, "HEAD").stdout.strip()
         files = set(git("diff", "--name-only", mb).stdout.split())
         files |= set(git("ls-files", "--others", "--exclude-standard").stdout.split())
     except RuntimeError as e:
         out("DRIFT unknown: %s" % e)
-        fix("git fetch origin staging && kojo-check.py scope --base %s" % a.base)
+        fix("git fetch origin && kojo-check.py scope --base %s" % base)
+        return 15
+    prot = globs_rx(cget(cfg, "boundaries.protectedPaths", []))
+    protected = sorted(f for f in files if matches(prot, f))
+    if protected:
+        out("DRIFT %d protected file(s) changed (boundaries.protectedPaths in kojo.json)" % len(protected))
+        for f in protected:
+            out("  - " + f)
+        fix("git checkout %s -- %s   (protected files change only in an owner PR)" % (mb[:12], " ".join(protected[:5])))
         return 15
     rxs = [glob_rx(g) for g in allowed]
     outside = sorted(f for f in files if not any(r.match(f) for r in rxs))
@@ -708,13 +1075,20 @@ def ist_today(now=None):
 
 
 def cmd_cap(a):
+    cap = a.cap
+    if cap is None:
+        cfg = load_kojo()
+        if cfg is None:
+            out("CAP   unknown cap (no readable kojo.json), treated as reached")
+            return 16
+        cap = int(cget(cfg, "signals.proactiveDailyCardCap", 3))
     day = a.date or ist_today()
     rows = []
     if os.path.exists(a.state):
         rows = [l.split() for l in open(a.state, encoding="utf-8").read().splitlines() if l.strip()]
     used = sum(1 for r in rows if len(r) >= 2 and r[0] == day and r[1] == a.station)
-    out("%s %s: %d of %d proactive cards today (Asia/Calcutta)" % (day, a.station, used, a.cap))
-    if used >= a.cap:
+    out("%s %s: %d of %d proactive cards today (Asia/Calcutta)" % (day, a.station, used, cap))
+    if used >= cap:
         out("CAP   daily cap reached")
         fix("append this signal to the %s digest instead of filing a card; it can be filed tomorrow" % a.station)
         return 16
@@ -808,22 +1182,28 @@ CORE_TOKEN_RULES = [
 ]
 
 
-def design_config():
-    """Reads .kojo/design.json (optional). Every repo-specific rule lives there, never in Kojo."""
-    cfg = {"designDoc": "DESIGN.md", "tokenFiles": DEFAULT_TOKEN_FILE, "allowedArbitrary": [],
-           "allowedColors": [], "bannedImports": [], "warn": []}
-    p = os.path.join(".kojo", "design.json")
-    if os.path.isfile(p):
-        with open(p, encoding="utf-8") as f:
-            cfg.update(json.load(f))
+def design_config(cfg):
+    """Repo design rules come only from kojo.json (docs.designGuide, design.*, boundaries.forbiddenPatterns), never from Kojo."""
+    doc_path = cget(cfg, "docs.designGuide") or "DESIGN.md"
     doc = ""
-    if os.path.isfile(cfg["designDoc"]):
-        with open(cfg["designDoc"], encoding="utf-8") as f:
+    if os.path.isfile(doc_path):
+        with open(doc_path, encoding="utf-8") as f:
             doc = f.read()
-    allowed = set(cfg["allowedArbitrary"]) | {m.group(0).split(":")[-1] for m in ARBITRARY.finditer(doc)}
-    rules = list(CORE_TOKEN_RULES) + [(b["key"], re.compile(b["pattern"]), b["fix"]) for b in cfg["bannedImports"]]
-    warns = [(b["key"], re.compile(b["pattern"]), b["fix"]) for b in cfg["warn"]]
-    return cfg, allowed, {c.lower() for c in cfg["allowedColors"]}, rules, warns
+    allowed = set(cget(cfg, "design.allowedArbitraryValues", [])) | {m.group(0).split(":")[-1] for m in ARBITRARY.finditer(doc)}
+    colors = {c.lower() for c in cget(cfg, "design.allowedColors", [])}
+    rules = [r for r in CORE_TOKEN_RULES if not (r[0] == "raw-color" and cget(cfg, "design.allowArbitraryColors") is True)]
+    token_globs = cget(cfg, "design.tokenSourcePaths", [])
+    token_rxs = globs_rx(token_globs)
+    default_tok = re.compile(DEFAULT_TOKEN_FILE)
+
+    def is_token(path):
+        return matches(token_rxs, path) if token_globs else bool(default_tok.search(path))
+
+    def compile_list(items):
+        return [(p["id"], re.compile(p["pattern"]), p["message"], globs_rx(p.get("paths") or ["**"])) for p in items or []]
+    banned = compile_list(cget(cfg, "boundaries.forbiddenPatterns", []))
+    warns = compile_list(cget(cfg, "design.warnPatterns", []))
+    return doc_path, is_token, allowed, colors, rules, banned, warns
 
 
 def token_findings(path, line, allowed, colors, rules):
@@ -845,27 +1225,38 @@ def token_findings(path, line, allowed, colors, rules):
 
 
 def cmd_tokens(a):
+    cfg = load_kojo()
+    if cfg is None:
+        out("TOKENS unknown: no readable kojo.json, so the repo's design rules are unknown")
+        return 19
+    base = base_ref(a, cfg)
     try:
-        rows = list(added_removed(a.base))
-        mb = git("merge-base", a.base, "HEAD").stdout.strip()
+        rows = list(added_removed(base))
+        mb = git("merge-base", base, "HEAD").stdout.strip()
         changed_files = set(git("diff", "--name-only", mb).stdout.split())
-        cfg, allowed, colors, rules, warn_rules = design_config()
-        token_file = re.compile(cfg["tokenFiles"])
-    except (RuntimeError, ValueError, KeyError, re.error) as e:
+        doc_path, is_token, allowed, colors, rules, banned, warn_rules = design_config(cfg)
+    except (RuntimeError, ValueError, KeyError, TypeError, re.error) as e:
         out("TOKENS unknown: %s" % e)
-        fix("git fetch origin staging, check .kojo/design.json parses, then rerun kojo-check.py tokens --base %s" % a.base)
+        fix("git fetch origin, run kojo-check.py config to check kojo.json, then rerun kojo-check.py tokens --base %s" % base)
         return 19
     bad, warns = [], []
     for path, sign, line in rows:
-        if sign != "+" or not TOKEN_FILES.search(path) or token_file.search(path) or TEST_FILE.search(path):
+        if sign != "+" or TEST_FILE.search(path):
+            continue
+        for key, rx, hint, where in banned:
+            if matches(where, path):
+                for m in rx.finditer(line):
+                    bad.append((path, key, m.group(0), hint))
+        if not TOKEN_FILES.search(path) or is_token(path):
             continue
         bad += token_findings(path, line, allowed, colors, rules)
-        for key, rx, hint in warn_rules:
-            for m in rx.finditer(line):
-                warns.append((path, key, m.group(0), hint))
-    touched = sorted(f for f in changed_files if token_file.search(f))
-    if touched and cfg["designDoc"] not in changed_files:
-        bad.append((touched[0], "token-without-design-doc", "token file changed", "add the matching %s entry in the same PR (G11)" % cfg["designDoc"]))
+        for key, rx, hint, where in warn_rules:
+            if matches(where, path):
+                for m in rx.finditer(line):
+                    warns.append((path, key, m.group(0), hint))
+    touched = sorted(f for f in changed_files if is_token(f))
+    if touched and doc_path not in changed_files:
+        bad.append((touched[0], "token-without-design-doc", "token file changed", "add the matching %s entry in the same PR (G11)" % doc_path))
     for path, key, val, hint in warns:
         out("warn  %s %s %s (%s)" % (path, key, val, hint))
     if bad:
@@ -874,7 +1265,7 @@ def cmd_tokens(a):
             out("  - %s %s %s" % (path, key, val))
             fix("%s: %s" % (path, hint))
         return 19
-    out("OK    no raw colors, undocumented arbitrary values or banned imports in added lines")
+    out("OK    no raw colors, undocumented arbitrary values or forbidden patterns in added lines")
     return 0
 
 
@@ -901,20 +1292,23 @@ def main(argv=None):
             s.add_argument("--interval", type=float, default=10); s.add_argument("--no-checks-after", type=float, default=120)
             s.add_argument("--timeout", type=float, default=3600); s.add_argument("--include-existing-reviews", action="store_true")
     s = sp.add_parser("pr-body"); s.add_argument("file"); s.add_argument("--docs", action="store_true"); s.add_argument("--max-lines", type=int, default=40)
-    s = sp.add_parser("ratchet"); s.add_argument("--base", default="origin/staging"); s.add_argument("--baseline", default=".kojo/ratchet-baseline.json"); s.add_argument("--write-baseline")
-    s = sp.add_parser("scope"); s.add_argument("--spec"); s.add_argument("--allowed", action="append"); s.add_argument("--base", default="origin/staging")
+    s = sp.add_parser("ratchet"); s.add_argument("--base")
+    s = sp.add_parser("scope"); s.add_argument("--spec"); s.add_argument("--allowed", action="append"); s.add_argument("--base")
     s = sp.add_parser("flaky"); s.add_argument("--runs", type=int, default=20); s.add_argument("--timeout", type=float, default=600); s.add_argument("command", nargs=argparse.REMAINDER)
-    s = sp.add_parser("cap"); s.add_argument("--station", required=True); s.add_argument("--cap", type=int, default=3); s.add_argument("--state", required=True); s.add_argument("--record", action="store_true"); s.add_argument("--card"); s.add_argument("--date")
+    s = sp.add_parser("cap"); s.add_argument("--station", required=True); s.add_argument("--cap", type=int); s.add_argument("--state", required=True); s.add_argument("--record", action="store_true"); s.add_argument("--card"); s.add_argument("--date")
     s = sp.add_parser("dryrun"); s.add_argument("--state", required=True); s.add_argument("--record", action="store_true"); s.add_argument("--card"); s.add_argument("--result"); s.add_argument("--human-fixes", type=int); s.add_argument("--need", type=int, default=5)
     s = sp.add_parser("unused"); s.add_argument("--log", required=True); s.add_argument("--days", type=int, default=30); s.add_argument("--skills-dir"); s.add_argument("--now")
-    s = sp.add_parser("tokens"); s.add_argument("--base", default="origin/staging")
+    s = sp.add_parser("tokens"); s.add_argument("--base")
+    s = sp.add_parser("config"); s.add_argument("path", nargs="?"); s.add_argument("--repo-root"); s.add_argument("--schema"); s.add_argument("--print-effective", action="store_true")
+    s = sp.add_parser("detect"); s.add_argument("--repo-root"); s.add_argument("--team"); s.add_argument("--base"); s.add_argument("--owner"); s.add_argument("--diff")
+    s = sp.add_parser("counts"); s.add_argument("--repo-root"); s.add_argument("--json", action="store_true"); s.add_argument("--no-run", dest="run", action="store_false"); s.add_argument("--timeout", type=int, default=900)
     a = p.parse_args(argv)
     if a.cmd == "ready" and not a.sha:
         p.error("ready needs --sha")
     fn = {"branch-name": cmd_branch_name, "fresh": cmd_fresh, "slice-size": cmd_slice_size, "tier0": cmd_tier0,
           "hash": cmd_hash, "failsig": cmd_failsig, "ready": cmd_ready, "watch": cmd_watch, "pr-body": cmd_pr_body,
           "ratchet": cmd_ratchet, "scope": cmd_scope, "flaky": cmd_flaky, "cap": cmd_cap, "dryrun": cmd_dryrun,
-          "unused": cmd_unused, "tokens": cmd_tokens}[a.cmd]
+          "unused": cmd_unused, "tokens": cmd_tokens, "config": cmd_config, "detect": cmd_detect, "counts": cmd_counts}[a.cmd]
     return fn(a)
 
 

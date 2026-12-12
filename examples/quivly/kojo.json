@@ -1,0 +1,252 @@
+{
+  "schemaVersion": "1.1.0",
+  "notes": [
+    "Mapped from the repo as read on staging. Zero file moves.",
+    "Commands marked null were not verified from package.json and stay null until kojo-check.py config confirms them.",
+    "The app-level guide budget (5000 chars) is enforced by guideBudgetCommand, not by docBudgets.",
+    "preview.urlPattern is a placeholder shape: replace with the real preview host once PR previews are confirmed.",
+    "ratchet.baseline stays null until kojo-setup.sh --baseline runs on the base branch tip."
+  ],
+  "repo": {
+    "name": "quivly/quivly-app",
+    "defaultBaseBranch": "staging",
+    "branchPrefix": "kojo/",
+    "issueKeyPattern": "^DESK-[0-9]+$",
+    "ownerHandle": "mukulchugh",
+    "maxWipPrs": 5,
+    "maxSliceLines": 1000,
+    "requireRebaseOnBase": true,
+    "allowAutoMerge": false,
+    "stack": {
+      "languages": [
+        "typescript"
+      ],
+      "packageManager": "bun",
+      "monorepo": true,
+      "workspaceGlobs": [
+        "apps/*",
+        "packages/*"
+      ]
+    }
+  },
+  "docs": {
+    "agentsGuide": "AGENTS.md",
+    "designGuide": "DESIGN.md",
+    "decisionsDir": "docs/decisions",
+    "decisionsIndex": "docs/decisions/README.md",
+    "platformLimits": "docs/decisions/platform-limits.md",
+    "qualityFile": null,
+    "proceduresDir": ".claude/docs",
+    "prTemplate": ".github/pull_request_template.md",
+    "guideBudgetCommand": "bun test apps/quivly-app/gate-baseline/agent-guides.test.ts",
+    "docBudgets": {
+      "root": {
+        "maxChars": 10000,
+        "maxChainBytes": 24000
+      },
+      "folder": {
+        "maxChars": 8000
+      },
+      "pointer": {
+        "maxChars": 600
+      }
+    }
+  },
+  "commands": {
+    "install": "bun install",
+    "typecheck": "bun run typecheck",
+    "lint": "bun run lint",
+    "unitTest": "bun test",
+    "integrationTest": null,
+    "e2eTest": null,
+    "a11yTest": null,
+    "build": "bun run build",
+    "designTokenCheck": null,
+    "deadCodeCheck": null
+  },
+  "boundaries": {
+    "protectedPaths": [
+      "kojo.json",
+      ".github/workflows/**",
+      ".github/CODEOWNERS",
+      "apps/quivly-app/supabase/migrations/**"
+    ],
+    "riskPaths": {
+      "blast": [
+        "packages/ui/src/**",
+        "packages/ai/src/**",
+        "apps/quivly-app/lib/constants/**"
+      ],
+      "complexity": [
+        "apps/quivly-app/trigger/**"
+      ],
+      "damage": [
+        "apps/quivly-app/supabase/migrations/**",
+        "apps/quivly-app/lib/auth/**"
+      ],
+      "sentinel": [
+        "apps/quivly-app/lib/auth/**",
+        "apps/quivly-app/supabase/migrations/**"
+      ]
+    },
+    "tier0EligiblePaths": [
+      "**/*.md",
+      "docs/**"
+    ],
+    "tier0BlockedPaths": [
+      "kojo.json",
+      ".github/**",
+      "apps/quivly-app/supabase/migrations/**",
+      "apps/quivly-app/lib/auth/**",
+      "**/*billing*/**",
+      "**/*audit*/**",
+      "**/*.proto",
+      "**/infra/**"
+    ],
+    "primitiveDirs": [
+      "packages/ui/src",
+      "packages/ai/src",
+      "packages/time/src",
+      "apps/quivly-app/lib",
+      "apps/quivly-app/components/ui"
+    ],
+    "forbiddenPatterns": [
+      {
+        "id": "no-db-url-in-workflows",
+        "pattern": "(postgres(ql)?|mysql)://[^\\s$]*@",
+        "paths": [
+          ".github/workflows/**"
+        ],
+        "message": "Workflows must not carry raw database URLs. Use a secret reference."
+      },
+      {
+        "id": "framer-motion",
+        "pattern": "from ['\"]framer-motion['\"]",
+        "paths": [
+          "**/*.{ts,tsx,js,jsx}"
+        ],
+        "message": "import { motion } from 'motion/react'"
+      },
+      {
+        "id": "use-toast",
+        "pattern": "\\buseToast\\b|from ['\"]sonner['\"]",
+        "paths": [
+          "**/*.{ts,tsx,js,jsx}"
+        ],
+        "message": "use notify.success / notify.error from @quivly/ui"
+      },
+      {
+        "id": "legacy-ui-import",
+        "pattern": "from ['\"]@/components/ui/",
+        "paths": [
+          "**/*.{ts,tsx,js,jsx}"
+        ],
+        "message": "import from @quivly/ui instead of apps/quivly-app/components/ui"
+      },
+      {
+        "id": "direct-radix",
+        "pattern": "from ['\"](?:@radix-ui/|cmdk['\"])",
+        "paths": [
+          "**/*.{ts,tsx,js,jsx}"
+        ],
+        "message": "compose the @quivly/ui primitive instead of Radix or cmdk directly"
+      }
+    ]
+  },
+  "design": {
+    "tokenSourcePaths": [
+      "apps/quivly-app/app/globals.css",
+      "apps/quivly-app/lib/constants/theme.ts"
+    ],
+    "componentLibraryPaths": [
+      "packages/ui/src",
+      "apps/quivly-app/components/ui"
+    ],
+    "wcagLevel": "AA",
+    "viewports": [
+      {
+        "name": "mobile",
+        "width": 390,
+        "height": 844
+      },
+      {
+        "name": "desktop",
+        "width": 1440,
+        "height": 900
+      }
+    ],
+    "themes": [
+      "light",
+      "dark"
+    ],
+    "allowArbitraryColors": false,
+    "motionReducedCheck": true,
+    "allowedArbitraryValues": [
+      "text-[9px]",
+      "text-[10px]",
+      "text-[11px]",
+      "rounded-[18px]",
+      "min-h-[3.5rem]"
+    ],
+    "allowedColors": [
+      "#2f6b4f",
+      "#1a3a2a",
+      "#e9f1ec",
+      "#bfd5c8"
+    ],
+    "warnPatterns": [
+      {
+        "id": "non-zinc-neutral",
+        "pattern": "\\b(?:bg|text|border|ring|divide)-(?:gray|slate)-\\d{2,3}\\b",
+        "paths": [
+          "**/*.{ts,tsx,js,jsx}"
+        ],
+        "message": "zinc-* is the canonical neutral"
+      }
+    ]
+  },
+  "preview": {
+    "provider": "vercel",
+    "urlPattern": "https://example-preview-{pr}.vercel.app",
+    "bypassHeaderEnvVar": "VERCEL_AUTOMATION_BYPASS_SECRET",
+    "smokePaths": [
+      "/"
+    ],
+    "healthEndpoint": null
+  },
+  "ratchet": {
+    "blockNewSkips": true,
+    "blockNewSuppressions": true,
+    "blockDeletedTests": true,
+    "trackedMetrics": [
+      "skippedTests",
+      "typeSuppressions",
+      "lintSuppressions",
+      "a11yViolations",
+      "guideBudgetViolations"
+    ],
+    "baseline": null
+  },
+  "signals": {
+    "proactiveDailyCardCap": 3,
+    "readOnlySources": [
+      {
+        "name": "analytics",
+        "kind": "analytics",
+        "url": null
+      },
+      {
+        "name": "chat",
+        "kind": "chat",
+        "url": null
+      }
+    ]
+  },
+  "stationOverrides": {
+    "scribe": {
+      "extraChecks": [
+        "bun test apps/quivly-app/gate-baseline/agent-guides.test.ts"
+      ]
+    }
+  }
+}

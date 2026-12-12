@@ -3,7 +3,7 @@ name: kojo-spec-freeze
 description: "Writes and freezes a Kojo spec: live primitives inventory, numbered criteria each with one proving command, user scenarios, decision table, allowed paths, flags, a spec hash and a validation contract hash. Use when a card carries station:spec, the owner says spec this out or write the spec, or a frozen spec needs an amendment. Do not use while owner questions are open (use kojo-grill), when the work exceeds one slice (kojo-card-split first), for UI token and component picks (kojo-design-system supplies them), or to write code (kojo-build)."
 metadata:
   station: Spec
-  version: "2.0.0"
+  version: "2.1.0"
 ---
 
 # Kojo Spec Freeze

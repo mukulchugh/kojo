@@ -3,7 +3,7 @@ name: kojo-review
 description: "Reviews one PR head SHA in a fresh context as Critic: spec and standards axes in separate subagents, file-to-criterion trace with a scope-drift label, reuse and token checks, proof present, blast radius, and the Sentinel security pass on flagged cards. Every serious finding says why existing guards miss it. Use when a card carries station:critic, the owner asks review this PR or is this safe, or flag:security or flag:migration needs Sentinel. Do not use to fix code (use kojo-build), to test the running preview (kojo-witness-proof), for visual and accessibility proof (kojo-design-review), or on any SHA that is not the PR's current head."
 metadata:
   station: Critic, Sentinel
-  version: "2.0.0"
+  version: "2.1.0"
 ---
 
 # Kojo Review
@@ -12,7 +12,7 @@ Station: Critic (primary), Sentinel (security pass on flagged cards).
 Credit: adapted from mattpocock/skills `code-review` (MIT, (c) 2026 Matt Pocock) and pstack `blast-radius`, `interrogate`, `no-comments` (MIT, (c) 2026 Lauren Tan).
 
 ## Contract
-- **Inputs:** PR number and head SHA; the frozen spec and amendments; repo standards; hook-check results. Nothing from the builder's chat (#31).
+- **Inputs:** PR number and head SHA; the frozen spec and amendments; repo standards; `kojo.json` (`boundaries.*`, `ratchet.*`, `commands.*`); hook-check results. Nothing from the builder's chat (#31).
 - **Output:** one verdict post keyed on (PR, head SHA): `Proceed on <SHA>`, `Clean on <SHA>` or `Block` with findings (file:line, criterion or rule, why existing guards miss it), a file-to-criterion table, per-axis counts, What did not run.
 - **Invariants:** current head only (G1); never the same (PR, SHA) twice; reviewer vendor differs from the builder's when available; findings only, never fixes; Sentinel never self-clears; tier from code (G7); proof present (G8); tokens and hook checks (G6, G11).
 - **Terminal states:** `PASS` (proceed or clean, `station:witness`), bounce (`station:maker`), or `needs-owner` (any security finding, or a third bounce).
@@ -48,7 +48,7 @@ The head moved during review. A secret in the diff. A migration without rollback
 KC="python3 $KOJO_PLUGIN_ROOT/scripts/kojo-check.py"
 test "$(gh pr view <n> --json headRefOid --jq .headRefOid)" = "<sha>" || echo "FIX: stale SHA, re-pin"
 $KC pr-body <(gh pr view <n> --json body --jq .body) && $KC tier0 --base origin/staging
-$KC scope --spec spec.md --base origin/staging && $KC ratchet --base origin/staging
+$KC config && $KC scope --spec spec.md --base origin/staging && $KC ratchet --base origin/staging   # 15 or 21 = Block
 ```
 
 ## Report

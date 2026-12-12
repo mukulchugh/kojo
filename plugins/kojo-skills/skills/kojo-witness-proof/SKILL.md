@@ -3,7 +3,7 @@ name: kojo-witness-proof
 description: "Proves each spec criterion blind, in a fresh context, on the preview of one head SHA: verifies the contract hash, runs user scenarios, reruns each proving command, and for bugs and security fixes shows fail on staging, pass on the PR, one variant and one control, with evidence strength per criterion. LIVE is never PASS. Use when Critic said proceed (station:witness), the owner asks prove it or does it actually work, or Recorder audits that proof is real. Do not use to read or review the diff (use kojo-review), to debug a failure (kojo-diagnose), for visual and accessibility audits (kojo-design-review), or on production data."
 metadata:
   station: Witness, Recorder
-  version: "2.0.0"
+  version: "2.1.0"
 ---
 
 # Kojo Witness Proof
@@ -12,7 +12,7 @@ Station: Witness (primary), Recorder (audits proof).
 Credit: Kojo original. Seam ideas from mattpocock/skills `tdd` (MIT, (c) 2026 Matt Pocock); pstack `benchmark-checklist`, `explain-the-number`, `visual-parity` (MIT, (c) 2026 Lauren Tan).
 
 ## Contract
-- **Inputs:** the SHA Critic approved; the contract block and its hash on the card; the preview for exactly that SHA; protected holdouts; the test identity. Nothing from the builder's chat (#31).
+- **Inputs:** the SHA Critic approved; the contract block and its hash on the card; the preview for exactly that SHA (`preview.*` in `kojo.json`); `commands.e2eTest`, `a11yTest` and `design.viewports`; protected holdouts; the test identity. Nothing from the builder's chat (#31).
 - **Output:** a verdict table, one row per `Cn`: verdict, evidence strength, expected vs actual, command output, run id; then what is proven, what is not, and What did not run.
 - **Invariants:** blind, never read the diff or source (G8); contract hash must match; every verdict names its SHA; LIVE, other-SHA and old-run evidence never count; no production data, tokens or cookies in evidence.
 - **Terminal states:** `PASS` (every criterion PASS on the head SHA, to Desk for `kojo-merge-packet`), FAIL (bounce to Maker), or `needs-owner` for a BLOCKED row only the owner can clear.

@@ -3,7 +3,7 @@ name: kojo-lessons
 description: "Turns a repeated mistake, correction or review comment (seen twice or more) into a proposed type, lint, test or script, eval-gated with decision cases; gates every model-written skill, rule or prompt behind owner review plus an eval that beats the baseline; runs the weekly outcome audit and the 30-day unused-skill check. Use when a mistake class repeats, a card bounced twice, a skill gave wrong guidance, or the owner says make sure this never happens again. Do not use for a one-off bug (use kojo-diagnose), for codebase shape (kojo-architecture-sweep), or to apply any change to Kojo without the owner's yes."
 metadata:
   station: Foreman, Recorder
-  version: "2.0.0"
+  version: "2.1.0"
 ---
 
 # Kojo Lessons

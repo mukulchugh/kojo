@@ -1,22 +1,29 @@
 #!/usr/bin/env bash
-# Kojo repo setup. Idempotent. Safe to rerun.
+# Kojo repo setup (v2.1.0). Idempotent. Safe to rerun.
 # Usage: kojo-setup.sh [--repo-root DIR] [--team KEY] [--base staging] [--owner LOGIN]
-#                      [--no-remote] [--protect] [--dry-run] [--force]
+#                      [--no-remote] [--protect] [--dry-run]
+#        kojo-setup.sh --init     [--repo-root DIR] [--team KEY] [--base B] [--owner LOGIN] [--dry-run]
+#        kojo-setup.sh --baseline [--repo-root DIR] [--no-run] [--dry-run]
 # Last line is "changes: N". A rerun on a set-up repo prints "changes: 0".
+# kojo.json at the repo root is the one Kojo file (schemas/kojo.schema.json). This script
+# writes it only when absent and never overwrites it; --baseline changes only ratchet.baseline.
 set -euo pipefail
 
-ROOT="."; TEAM="KOJO"; BASE="staging"; OWNER=""; REMOTE=1; PROTECT=0; DRY=0; FORCE=0
+ROOT="."; TEAM="KOJO"; TEAM_SET=0; BASE=""; OWNER=""; REMOTE=1; PROTECT=0; DRY=0; MODE="full"; RUNCMDS=1
 while [ $# -gt 0 ]; do
   case "$1" in
     --repo-root) ROOT="$2"; shift 2 ;;
-    --team) TEAM="$2"; shift 2 ;;
+    --team) TEAM="$2"; TEAM_SET=1; shift 2 ;;
     --base) BASE="$2"; shift 2 ;;
     --owner) OWNER="$2"; shift 2 ;;
     --no-remote) REMOTE=0; shift ;;
     --protect) PROTECT=1; shift ;;
     --dry-run) DRY=1; shift ;;
-    --force) FORCE=1; shift ;;
-    -h|--help) sed -n 2,6p "$0"; exit 0 ;;
+    --init) MODE="init"; shift ;;
+    --baseline) MODE="baseline"; shift ;;
+    --no-run) RUNCMDS=0; shift ;;
+    --force) echo "--force was removed in v2.1.0: kojo.json is never overwritten. Edit it in an owner PR." >&2; exit 2 ;;
+    -h|--help) sed -n 2,9p "$0"; exit 0 ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
 done
@@ -27,13 +34,24 @@ changed() { CHANGES=$((CHANGES + 1)); }
 
 # Inputs are written into JSON and Markdown, so keep them to safe characters.
 printf '%s' "$TEAM" | grep -Eq '^[A-Z][A-Z0-9]{1,9}$' || { echo "--team must be 2 to 10 uppercase letters or digits, got: $TEAM" >&2; exit 2; }
-printf '%s' "$BASE" | grep -Eq '^[A-Za-z0-9._/-]+$' || { echo "--base has unsafe characters: $BASE" >&2; exit 2; }
+[ -z "$BASE" ] || printf '%s' "$BASE" | grep -Eq '^[A-Za-z0-9._/-]+$' || { echo "--base has unsafe characters: $BASE" >&2; exit 2; }
+[ -z "$OWNER" ] || printf '%s' "$OWNER" | grep -Eq '^[A-Za-z0-9-]+$' || { echo "--owner must be a GitHub login, got: $OWNER" >&2; exit 2; }
 run() { if [ "$DRY" = 1 ]; then say "  [dry-run] $*"; else "$@"; fi; }
+
+# kojo-check.py does every read (detect, counts, config); this script does the writes.
+HERE="$(cd "$(dirname "$0")" && pwd)"
+KC=""
+for c in "${KOJO_PLUGIN_ROOT:-}" "${CLAUDE_PLUGIN_ROOT:-}" "$HERE/../../.."; do
+  if [ -n "$c" ] && [ -f "$c/scripts/kojo-check.py" ] && [ -f "$c/schemas/kojo.schema.json" ]; then KC="$(cd "$c" && pwd)/scripts/kojo-check.py"; break; fi
+done
+[ -n "$KC" ] || { echo "kojo-check.py not found. FIX: export KOJO_PLUGIN_ROOT=<path to the kojo-skills plugin> and rerun." >&2; exit 1; }
+command -v python3 >/dev/null 2>&1 || { echo "python3 not found. FIX: install python3 (3.8+), then rerun." >&2; exit 1; }
 
 cd "$ROOT"
 git rev-parse --show-toplevel >/dev/null 2>&1 || { say "Not a git repo: $(pwd)"; exit 1; }
 cd "$(git rev-parse --show-toplevel)"
 say "Kojo setup in $(pwd)"
+CFG="kojo.json"
 
 # Resolve GitHub slug from origin (owner/repo), if any.
 SLUG=""
@@ -41,9 +59,93 @@ if URL="$(git remote get-url origin 2>/dev/null)"; then
   SLUG="$(printf '%s' "$URL" | sed -E 's#^(git@|ssh://git@|https?://)github\.com[:/]##; s#\.git$##')"
   case "$SLUG" in */*) ;; *) SLUG="" ;; esac
 fi
+OWNER_SET=0; [ -z "$OWNER" ] || OWNER_SET=1
 [ -n "$OWNER" ] || OWNER="${SLUG%%/*}"
 [ -n "$OWNER" ] || OWNER="owner"
 printf '%s' "$OWNER" | grep -Eq '^[A-Za-z0-9-]+$' || { echo "--owner must be a GitHub login, got: $OWNER" >&2; exit 2; }
+
+# 1. kojo.json: write only when absent; otherwise print the proposed diff and keep it.
+init_config() {
+  local args=(detect --repo-root .)
+  [ "$TEAM_SET" = 0 ] || args+=(--team "$TEAM")
+  [ -z "$BASE" ] || args+=(--base "$BASE")
+  [ "$OWNER_SET" = 0 ] || args+=(--owner "$OWNER")
+  if [ -f "$CFG" ]; then
+    local diff rc=0
+    diff="$(python3 "$KC" "${args[@]}" --diff "$CFG")" || rc=$?
+    if [ "$rc" = 0 ]; then say "ok      $CFG (unchanged)"
+    elif [ "$rc" = 1 ]; then
+      say "kept    $CFG (exists, never overwritten). Proposed changes for an owner PR:"
+      printf '%s\n' "$diff" | sed 's/^/        /'
+    else say "kept    $CFG (unreadable, never overwritten)"; printf '%s\n' "$diff"; fi
+  else
+    local body
+    body="$(python3 "$KC" "${args[@]}")"
+    if [ "$DRY" = 1 ]; then say "  [dry-run] write $CFG"; else printf '%s\n' "$body" > "$CFG"; say "wrote   $CFG"; changed; fi
+  fi
+  for f in .kojo/kojo.json .kojo/design.json .kojo/ratchet-baseline.json; do
+    if [ -f "$f" ]; then say "note    old split file $f found. kojo.json replaces it: move its values into kojo.json and delete it in the setup PR."; fi
+  done
+  if [ -f "$CFG" ]; then python3 "$KC" config "$CFG" | sed 's/^/        /' || true; fi
+  return 0
+}
+
+# --baseline: capture real counts and update only ratchet.baseline inside kojo.json.
+baseline() {
+  [ -f "$CFG" ] || { say "No $CFG at the repo root. FIX: run kojo-setup.sh --init first."; say "changes: 0"; exit 1; }
+  if ! python3 "$KC" config "$CFG" >/dev/null; then
+    python3 "$KC" config "$CFG" || true
+    say "FIX: fix $CFG first (lines above), then rerun --baseline."; say "changes: 0"; exit 1
+  fi
+  local cargs=(counts --repo-root . --json) counts head base res rc=0
+  [ "$RUNCMDS" = 1 ] || cargs+=(--no-run)
+  counts="$(python3 "$KC" "${cargs[@]}")" || { printf '%s\n' "$counts"; say "Could not capture counts. FIX: see the lines above, then rerun --baseline."; say "changes: 0"; exit 1; }
+  head="$(git rev-parse HEAD)"
+  base="$(python3 -c 'import json,sys;print((json.load(open(sys.argv[1])).get("repo") or {}).get("defaultBaseBranch",""))' "$CFG")"
+  if [ -n "$base" ] && git rev-parse --verify --quiet "refs/remotes/origin/$base" >/dev/null && [ "$(git rev-parse "origin/$base")" != "$head" ]; then
+    say "warn    HEAD $head is not origin/$base. Capture the baseline on the base branch tip."
+  fi
+  if [ "$DRY" = 1 ]; then say "  [dry-run] would set ratchet.baseline to: $counts"; return 0; fi
+  res="$(KOJO_COUNTS="$counts" python3 - "$CFG" <<'PY'
+import json, os, sys
+path = sys.argv[1]
+with open(path, encoding="utf-8") as f:
+    cfg = json.load(f)
+new = json.loads(os.environ["KOJO_COUNTS"])
+old = cfg["ratchet"].get("baseline")
+same = isinstance(old, dict) and old.get("commitSha") == new["baseline"]["commitSha"] and old.get("counts") == new["baseline"]["counts"]
+for n in new["notes"]:
+    print("note    " + n)
+if same:
+    print("ok      kojo.json ratchet.baseline (unchanged at %s)" % old["commitSha"][:12])
+    sys.exit(0)
+cfg["ratchet"]["baseline"] = new["baseline"]
+tmp = path + ".kojo-tmp"
+with open(tmp, "w", encoding="utf-8") as f:
+    json.dump(cfg, f, indent=2, ensure_ascii=False)
+    f.write("\n")
+os.replace(tmp, path)
+print("synced  kojo.json ratchet.baseline (%s)" % ", ".join("%s %d" % kv for kv in new["baseline"]["counts"].items()))
+sys.exit(10)
+PY
+)" || rc=$?
+  printf '%s\n' "$res"
+  if [ "$rc" = 10 ]; then changed; elif [ "$rc" != 0 ]; then say "Could not update $CFG."; say "changes: $CHANGES"; exit 1; fi
+  say "next    commit kojo.json in an owner-approved PR; agents never refresh the baseline."
+}
+
+if [ "$MODE" = baseline ]; then baseline; say "done."; say "changes: $CHANGES"; exit 0; fi
+init_config
+if [ "$MODE" = init ]; then
+  say "next    python3 $KC config --repo-root .   then kojo-setup.sh --baseline"
+  say "done."; say "changes: $CHANGES"; exit 0
+fi
+[ -n "$BASE" ] || BASE="$(python3 -c 'import json,sys;print((json.load(open(sys.argv[1])).get("repo") or {}).get("defaultBaseBranch","staging"))' "$CFG" 2>/dev/null || echo staging)"
+printf '%s' "$BASE" | grep -Eq '^[A-Za-z0-9._/-]+$' || BASE="staging"
+if [ "$TEAM_SET" = 0 ]; then
+  K="$(python3 -c 'import json,re,sys;m=re.match(r"^\^?([A-Z][A-Z0-9]{1,9})-",(json.load(open(sys.argv[1])).get("repo") or {}).get("issueKeyPattern",""));print(m.group(1) if m else "")' "$CFG" 2>/dev/null || true)"
+  [ -z "$K" ] || TEAM="$K"
+fi
 
 LABELS="route:bug|1d76db|Kojo route: bug fix
 route:small|1d76db|Kojo route: small feature
@@ -76,35 +178,6 @@ risk-damage:high|b60205|Kojo risk axis: potential damage high (unknown counts as
 agent-authored|bfdadc|Written by a Kojo station, reviewed by a person
 needs-owner|d93f0b|Waiting on the owner (counts toward the WIP cap of 5)
 kojo:stop|000000|Kojo stop flag: no new dispatch (owner sets and clears)"
-
-# 1. Config file
-CFG=".kojo/kojo.json"
-NEW_CFG="$(cat <<JSON
-{
-  "kojo": 1,
-  "linearTeam": "$TEAM",
-  "cardPattern": "$TEAM-<id>",
-  "baseBranch": "$BASE",
-  "prTarget": "$BASE",
-  "branchPattern": "kojo/$TEAM-<id>-<slug>",
-  "branchBase": "latest origin/$BASE",
-  "autoMerge": false,
-  "owner": "$OWNER",
-  "ownerOnly": ["merge", "promote-to-main", "release", "run-migrations"],
-  "slackReadOnly": true,
-  "liveIsPass": false,
-  "caps": {"wipWaitingOnOwner": 5, "sliceLines": 1000, "reviewFixRounds": 3, "ciFixCommits": 3, "respawns": 3},
-  "labels": {"needsOwner": "needs-owner", "stop": "kojo:stop", "agentAuthored": "agent-authored"}
-}
-JSON
-)"
-if [ -f "$CFG" ] && [ "$(cat "$CFG")" != "$NEW_CFG" ] && [ "$FORCE" = 0 ]; then
-  say "kept    $CFG (differs from defaults; rerun with --force to replace)"
-elif [ -f "$CFG" ] && [ "$(cat "$CFG")" = "$NEW_CFG" ]; then
-  say "ok      $CFG (unchanged)"
-else
-  if [ "$DRY" = 1 ]; then say "  [dry-run] write $CFG"; else mkdir -p .kojo; printf '%s\n' "$NEW_CFG" > "$CFG"; say "wrote   $CFG"; changed; fi
-fi
 
 # 2. Agent rules block in AGENTS.md and CLAUDE.md (between markers)
 BEGIN="<!-- kojo:begin -->"; END="<!-- kojo:end -->"
@@ -223,6 +296,6 @@ else
 fi
 
 # 5. Linear link
-say "linear  team $TEAM recorded in $CFG. Branch names carry $TEAM-<id>, so Linear links each PR to its card once the Linear GitHub integration is on for the workspace."
+say "linear  team $TEAM (repo.issueKeyPattern in $CFG). Branch names carry $TEAM-<id>, so Linear links each PR to its card once the Linear GitHub integration is on for the workspace."
 say "done."
 say "changes: $CHANGES"

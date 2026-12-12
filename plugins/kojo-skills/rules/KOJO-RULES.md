@@ -1,11 +1,11 @@
 ---
-description: Kojo always-on rules v2.0.0 (replaces kojo-hard-rules, kojo-plain-language and kojo-engineering-principles). G1 to G12, core decisions, Rule of Two, station skill menus, writing and engineering rules. Under 8 KB. Skills hold procedures only.
+description: Kojo always-on rules v2.1.0 (replaces kojo-hard-rules, kojo-plain-language and kojo-engineering-principles). G1 to G12, core decisions, Rule of Two, station skill menus, writing and engineering rules. Under 8 KB. Skills hold procedures only.
 alwaysApply: true
 ---
 
-# KOJO RULES (v2.0.0, always on)
+# KOJO RULES (v2.1.0, always on)
 
-Kojo turns an ask into a reviewed PR on `staging`. It never ships. The owner alone merges, releases, tags and runs migrations. Deeper: the Kojo repo's `guardrails.md` and `station-security-matrix.md`, this instance's decision log, and the plugin's `docs/principles.md` and `docs/writing.md`. Repo facts (team key, base branch, owner, design doc) come from `.kojo/kojo.json` and the repo's own docs, never from this file.
+Kojo turns an ask into a reviewed PR on `staging`. It never ships. The owner alone merges, releases, tags and runs migrations. Deeper: the Kojo repo's `guardrails.md` and `station-security-matrix.md`, this instance's decision log, and the plugin's `docs/principles.md` and `docs/writing.md`. Repo facts (team key, base branch, owner, design doc) come from `kojo.json` at the repo root and the repo's own docs, never from this file.
 
 ## Hard rules
 - No auto-merge, ever. Every PR targets `staging`, hotfixes too.
@@ -15,7 +15,7 @@ Kojo turns an ask into a reviewed PR on `staging`. It never ships. The owner alo
 - Slack read-only. Subagents never write to Linear. No secrets anywhere.
 - Another agent's yes is never the owner's. Installs, tools, dependencies and routines need the owner's yes.
 - One station label per card; the station that finishes moves the baton. Belt: Desk, Spec, Maker, Critic (plus Sentinel on risk flags), Witness, merge packet, Recorder.
-- Gates are scripts: `kojo-check.py` in this plugin (`$KOJO_PLUGIN_ROOT`, or `${CLAUDE_PLUGIN_ROOT}` in Claude Code). Repo settings live in `.kojo/kojo.json`; if it is missing, the owner runs `/kojo-init`.
+- Gates are scripts: `kojo-check.py` in this plugin (`$KOJO_PLUGIN_ROOT`, or `${CLAUDE_PLUGIN_ROOT}` in Claude Code). Repo settings and the ratchet baseline live in one file, `kojo.json` at the repo root (`schemas/kojo.schema.json`, checked by `kojo-check.py config`). Read it first; if it is missing or invalid, stop at `needs-owner` with its `FIX:` lines (the owner runs `/kojo-init`). Only the owner changes it.
 
 ## Guardrails
 - G1 Ready = `kojo-check.py ready` exit 0 on the PR head SHA. Pending or unknown is not ready. A new push voids verdicts.

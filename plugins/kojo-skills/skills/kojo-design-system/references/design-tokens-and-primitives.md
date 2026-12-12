@@ -18,7 +18,7 @@ How to discover any repo's design system before touching UI. The repo's own desi
 
 ## 1. Find the sources of truth
 Search in this order and stop at the first that answers:
-1. `.kojo/design.json` `designDoc` path.
+1. `docs.designGuide` in `kojo.json` (and `design.tokenSourcePaths`, `design.componentLibraryPaths`).
 2. `DESIGN.md`, `docs/design*.md`, `docs/ui/`, a design-system folder, or the UI package README.
 3. Folder guides: `AGENTS.md`, `CLAUDE.md`, `CONTRIBUTING.md` near the components.
 4. The token file: `globals.css` or `tokens.css` (CSS custom properties), `@theme` blocks (Tailwind v4), `tailwind.config.*` (Tailwind v3), `tokens.json` (Style Dictionary), a theme object (styled-components, MUI, Chakra), or SCSS variables.
@@ -88,18 +88,23 @@ Post it once on the card (later stations reuse it):
 - `kojo-check.py tokens` enforces this on added lines.
 
 ## 11. Repo config for the tokens gate
-`.kojo/design.json` (all keys optional):
+Everything lives in `kojo.json` at the repo root (schema: the plugin's `schemas/kojo.schema.json`). Only the owner edits it.
 ```json
 {
-  "designDoc": "DESIGN.md",
-  "tokenFiles": "(^|/)globals\\.css$",
-  "allowedArbitrary": ["text-[10px]"],
-  "allowedColors": [],
-  "bannedImports": [{"key": "old-toast", "pattern": "from ['\"]old-toast['\"]", "fix": "use the repo's notify helper"}],
-  "warn": [{"key": "second-neutral", "pattern": "\\bbg-gray-\\d+", "fix": "use the canonical neutral"}]
+  "docs": { "designGuide": "DESIGN.md" },
+  "design": {
+    "tokenSourcePaths": ["app/globals.css"],
+    "allowArbitraryColors": false,
+    "allowedArbitraryValues": ["text-[10px]"],
+    "allowedColors": [],
+    "warnPatterns": [{ "id": "second-neutral", "pattern": "bg-gray-[0-9]+", "paths": ["**/*.tsx"], "message": "use the canonical neutral" }]
+  },
+  "boundaries": {
+    "forbiddenPatterns": [{ "id": "old-toast", "pattern": "from ['\"]old-toast['\"]", "paths": ["**/*.{ts,tsx}"], "message": "use the repo's notify helper" }]
+  }
 }
 ```
-Any `-[...]` value written in the design doc is allowed automatically.
+Any `-[...]` value written in the design doc is allowed automatically. A forbidden pattern fails `tokens` (exit 19) with its `message` as the `FIX:`; a warn pattern only prints.
 
 ## 12. When nothing fits
 Write two options (closest existing variant, or a new variant with its token rows) with a one-line cost each, and stop at `needs-owner`.

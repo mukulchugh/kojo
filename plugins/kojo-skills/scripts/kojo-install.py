@@ -68,7 +68,7 @@ def build_lock(root=SKILLS):
     for n in skill_names(root):
         digest, count = dir_hash(os.path.join(root, n))
         skills[n] = {"version": skill_version(n, root), "sha256": digest, "files": count}
-    return {"schema": 1, "algorithm": "sha256", "version": "2.0.0", "skills": skills}
+    return {"schema": 1, "algorithm": "sha256", "version": "2.1.0", "skills": skills}
 
 
 def verify_lock(lock_path=LOCK, root=SKILLS):

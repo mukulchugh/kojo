@@ -66,10 +66,10 @@ for (const vp of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
 
 ## 7. Token diff audit (Critic)
 `kojo-check.py tokens --base origin/staging` scans added lines in source and style files and fails (exit 19) on:
-- raw hex, `rgb()`, `hsl()` or `oklch()` colors outside the token file and the repo's `allowedColors`;
-- arbitrary utility values (`p-[13px]`) not written in the design doc or `allowedArbitrary`;
+- raw hex, `rgb()`, `hsl()` or `oklch()` colors outside the token files (`design.tokenSourcePaths`) and `design.allowedColors` in `kojo.json`;
+- arbitrary utility values (`p-[13px]`) not written in the design doc or `design.allowedArbitraryValues`;
 - `transition-all`, and `outline-none` on a line without `focus-visible`;
-- every `bannedImports` rule from `.kojo/design.json`;
+- every `boundaries.forbiddenPatterns` rule in `kojo.json` (banned imports and the like);
 - a token file change without a design doc change in the same diff.
 Each finding prints the file, the rule and a `FIX:` line.
 

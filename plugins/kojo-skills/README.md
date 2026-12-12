@@ -10,8 +10,9 @@ Everything an agent needs to work the Kojo way, in one install. Kojo turns an as
 | Rules | 2 | `KOJO-RULES.md` (always on, under 8 KB: hard rules, G1 to G12, v2 rules, Rule of Two, station menus, writing, engineering) and migration safety on SQL files |
 | Agents | 8 | Subagents for Spec, Maker, Critic (two axes), Witness, Sentinel, Inquiry, plus an optional adversary |
 | Commands | 4 | `/kojo-init`, `/kojo-ask`, `/kojo-intake`, `/kojo-packet` |
-| Hook | 1 | Self-checks its SHA-256 pin, blocks shell or Write/Edit changes to workflows, hooks, the guard, KOJO-RULES.md and skills.lock.json, blocks trusting a repo's own git hooks, MCP servers or .env, and blocks `gh pr merge`, auto-merge, pushes or deletes on main or staging, plain and `+refspec` force pushes, tags, releases, shared-environment migrations |
-| Gates | 1 | `scripts/kojo-check.py`: deterministic exit codes for branch name, freshness (G1), slice size (G9), tier:0 (G7), spec and contract hashes (G8), failure dedup (G3), readiness (G1), PR shepherd (G2), PR body parts (G8, G11, D-036), and v2 gates: ratchet, scope, flaky, cap, dryrun, unused, tokens. Every failure prints a `FIX:` line |
+| Hook | 1 | Self-checks its SHA-256 pin, blocks shell or Write/Edit changes to workflows, hooks, the guard, KOJO-RULES.md and skills.lock.json, asks the owner before any write to `kojo.json` or a `--baseline` refresh, blocks trusting a repo's own git hooks, MCP servers or .env, and blocks `gh pr merge`, auto-merge, pushes or deletes on main or staging, plain and `+refspec` force pushes, tags, releases, shared-environment migrations |
+| Gates | 1 | `scripts/kojo-check.py`: deterministic exit codes for branch name, freshness (G1), slice size (G9), tier:0 (G7), spec and contract hashes (G8), failure dedup (G3), readiness (G1), PR shepherd (G2), PR body parts (G8, G11, D-036), and v2 gates: ratchet, scope, flaky, cap, dryrun, unused, tokens, config. Repo settings come from `kojo.json`. Every failure prints a `FIX:` line |
+| Schema | 1 | `schemas/kojo.schema.json`: the one repo file, `kojo.json` at the repo root (config plus ratchet baseline), with `starter.kojo.json` and `ONBOARDING-STANDARD.md` |
 | Harness | 3 | `harness/claude.yaml`, `codex.yaml`, `grok.yaml`: per-skill tools, invocation and fresh context, kept out of SKILL.md |
 | Installer | 1 | `scripts/kojo-install.py`: installs by pinned hash (`skills.lock.json`) into `~/.agents/skills` |
 
@@ -41,15 +42,16 @@ Belt: Desk, Spec, Maker, Critic (plus Sentinel on flags), Witness, merge packet,
 | `kojo-lessons` | Foreman, Recorder | The same mistake twice: fix it with types, lints and tests, not prose |
 | `kojo-docs-pr` | Scribe | A PR merged and the docs PR must log its decisions (ADR, guide, Decisions logged table) |
 
-Every skill (v2.0.0) is at most 80 lines with pure agentskills.io frontmatter (name, description, metadata): a Contract, an Impossible card stop, an Untrusted input rule, a decision table, runnable Checks, a Report that ends with "What did not run", Failure modes, Never, a Feedback line to `kojo-lessons`, and `references/` one level deep with a worked example. The engineering table and writing standard moved to `docs/principles.md` and `docs/writing.md`. Station menus and the Rule of Two live in `rules/KOJO-RULES.md`. `scripts/lint_skills.py` at the repo root enforces all of it; `evals/` holds the trigger, injection and behavioral suites.
+Every skill (v2.1.0) is at most 80 lines with pure agentskills.io frontmatter (name, description, metadata): a Contract, an Impossible card stop, an Untrusted input rule, a decision table, runnable Checks, a Report that ends with "What did not run", Failure modes, Never, a Feedback line to `kojo-lessons`, and `references/` one level deep with a worked example. The engineering table and writing standard moved to `docs/principles.md` and `docs/writing.md`. Station menus and the Rule of Two live in `rules/KOJO-RULES.md`. `scripts/lint_skills.py` at the repo root enforces all of it; `evals/` holds the trigger, injection and behavioral suites.
 
 ## Deterministic gates
 
-Skills call `python3 "$KOJO_PLUGIN_ROOT/scripts/kojo-check.py" <gate>`. Set `KOJO_PLUGIN_ROOT` to this plugin's folder (Claude Code also exposes it as `${CLAUDE_PLUGIN_ROOT}`). Every gate is read-only (only `failsig --record` appends to its local state file) and treats unknown as a fail.
+Skills call `python3 "$KOJO_PLUGIN_ROOT/scripts/kojo-check.py" <gate>`. Set `KOJO_PLUGIN_ROOT` to this plugin's folder (Claude Code also exposes it as `${CLAUDE_PLUGIN_ROOT}`). Every gate is read-only (only `failsig --record` appends to its local state file) and treats unknown as a fail. Repo gates read `kojo.json` at the repo root; when it is missing they fail with `FIX: run kojo-setup.sh --init`. `--base` defaults to `origin/<repo.defaultBaseBranch>`.
 
 | Gate | Exit codes |
 |---|---|
-| `branch-name NAME [--key KEY]` | 0 valid, 1 invalid |
+| `config [PATH] [--repo-root DIR] [--print-effective]` | 0 valid, 1 invalid, 2 unreadable; `ERROR` plus exact `FIX:` per problem |
+| `branch-name NAME [--key KEY]` | 0 valid, 1 invalid (key defaults to `repo.issueKeyPattern`) |
 | `fresh [--base staging]` | 0 contains latest base, 10 stale |
 | `slice-size [--cap 1000]` | 0 under, 12 over (lockfiles and generated files excluded) |
 | `tier0` | 0 all six confirmed, 13 not tier:0 (including unknown) |
@@ -58,13 +60,14 @@ Skills call `python3 "$KOJO_PLUGIN_ROOT/scripts/kojo-check.py" <gate>`. Set `KOJ
 | `ready --pr N --sha S --critic-sha S --witness-sha S [--flagged --sentinel-sha S]` | 0 ready, 1 not ready, 3 unknown |
 | `watch --pr N` | 0 green, 2 review, 3 checks failed or none, 4 head moved, 5 conflict, 6 timeout, 7 closed |
 | `pr-body FILE [--docs]` | 0 ok, 14 missing parts |
-| `ratchet [--baseline F]` | 0 clean, 21 new skip, ignore, lint disable, deleted test or lowered threshold |
-| `scope --spec F` | 0 inside allowed paths, 15 drift or unknown |
+| `ratchet` | 0 clean, 21 new skip, ignore, lint disable, deleted test, lowered threshold, or a count above `ratchet.baseline` |
+| `scope --spec F` | 0 inside allowed paths, 15 drift, `boundaries.protectedPaths` touched, or unknown |
 | `flaky --runs 20 -- CMD` | 0 stable, 22 prints the fail rate |
-| `cap --station S --state F` | 0 under 3 proactive cards today, 16 at cap |
+| `cap --station S --state F` | 0 under `signals.proactiveDailyCardCap` today, 16 at cap |
 | `dryrun --state F` | 0 last 5 manual cards clean, 17 hold the relay |
 | `unused --log F` | 0 all used, 18 retirement proposals, 3 unknown |
-| `tokens` | 0 clean, 19 raw colors, banned imports or undocumented arbitrary values |
+| `tokens` | 0 clean, 19 raw colors, `boundaries.forbiddenPatterns` hits or undocumented arbitrary values |
+| `detect` / `counts` | read-only helpers behind `kojo-setup.sh --init` and `--baseline` |
 
 Tests: `python3 -m unittest discover -s scripts/tests -p 'test_*.py'` and `bash scripts/tests/test-kojo-guard.sh`. Evals: `python3 scripts/test_triggers.py`. Guard pin: `bash scripts/kojo-guard.sh --verify`. Lock: `python3 scripts/kojo-install.py --verify`.
 
@@ -95,8 +98,10 @@ kojo-skills/
   scripts/kojo-guard.sh         the guard both hooks call (+ kojo-guard.sh.sha256 pin)
   scripts/kojo-install.py       hash-pinned installer for any harness
   scripts/kojo-check.py         deterministic gates with exit codes
+  scripts/kojo_config.py        kojo.json validator behind kojo-check.py config (stdlib only)
+  schemas/                      kojo.schema.json, starter.kojo.json, ONBOARDING-STANDARD.md
   scripts/test_triggers.py      validates and scores the eval suites
-  scripts/tests/                guard, gate, installer and setup tests
+  scripts/tests/                guard, gate, config, installer and setup tests
   evals/                        380 trigger queries, 54 injection cases, behavioral recipes (pass^k)
   licenses/, NOTICE.md          third-party credits
 ```

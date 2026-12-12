@@ -10,11 +10,16 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.x"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
       - name: Manifests, frontmatter, em dashes, secrets
         run: python3 scripts/validate.py
-      - name: Skill quality (every skill 10/10 on the Kojo rubric, shellcheck, stale terms)
-        run: python3 scripts/lint_skills.py --scores
-      - name: Script tests (kojo-check gates, kojo-setup idempotence)
+      - name: Skill lint v2 (shape, safety, references, lock, harness, guard pin, agnostic names, shellcheck)
+        run: python3 scripts/lint_skills.py
+      - name: Script tests (gates, installer, setup)
         run: python3 -m unittest discover -s plugins/kojo-skills/scripts/tests -p 'test_*.py' -v
-      - name: Guard hook table test
-        run: bash plugins/kojo-skills/scripts/tests/test-kojo-guard.sh
+      - name: Guard hook table test and pin
+        run: bash plugins/kojo-skills/scripts/tests/test-kojo-guard.sh && bash plugins/kojo-skills/scripts/kojo-guard.sh --verify
+      - name: Eval suites (380 trigger, 54 injection, behavioral recipes)
+        run: python3 plugins/kojo-skills/scripts/test_triggers.py

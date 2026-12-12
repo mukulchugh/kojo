@@ -26,17 +26,17 @@ class Setup(unittest.TestCase):
         shutil.rmtree(self.tmp)
 
     def test_idempotent_and_safe_defaults(self):
-        code, out, _ = run(self.tmp, "--team", "DESK")
+        code, out, _ = run(self.tmp, "--team", "APP")
         self.assertEqual(code, 0)
         self.assertNotIn("changes: 0", out)
         for _ in range(2):
-            code, out, _ = run(self.tmp, "--team", "DESK")
+            code, out, _ = run(self.tmp, "--team", "APP")
             self.assertEqual(code, 0)
             self.assertTrue(out.strip().endswith("changes: 0"), out)
         cfg = json.load(open(os.path.join(self.tmp, ".kojo", "kojo.json")))
         self.assertFalse(cfg["autoMerge"])
         self.assertEqual(cfg["prTarget"], "staging")
-        self.assertEqual(cfg["branchPattern"], "kojo/DESK-<id>-<slug>")
+        self.assertEqual(cfg["branchPattern"], "kojo/APP-<id>-<slug>")
         self.assertEqual(cfg["caps"]["wipWaitingOnOwner"], 5)
         agents = open(os.path.join(self.tmp, "AGENTS.md")).read()
         self.assertTrue(agents.startswith("# Existing\nkeep me\n"))
@@ -44,7 +44,7 @@ class Setup(unittest.TestCase):
         self.assertNotIn("\u2014", agents)
 
     def test_dry_run_writes_nothing(self):
-        code, out, _ = run(self.tmp, "--team", "DESK", "--dry-run")
+        code, out, _ = run(self.tmp, "--team", "APP", "--dry-run")
         self.assertEqual(code, 0)
         self.assertFalse(os.path.exists(os.path.join(self.tmp, ".kojo")))
 
@@ -53,11 +53,11 @@ class Setup(unittest.TestCase):
             self.assertEqual(run(self.tmp, *args)[0], 2, args)
 
     def test_keeps_owner_edited_config(self):
-        run(self.tmp, "--team", "DESK")
+        run(self.tmp, "--team", "APP")
         p = os.path.join(self.tmp, ".kojo", "kojo.json")
         with open(p, "a") as f:
             f.write(" ")
-        _, out, _ = run(self.tmp, "--team", "DESK")
+        _, out, _ = run(self.tmp, "--team", "APP")
         self.assertIn("kept", out)
 
 

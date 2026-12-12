@@ -1,0 +1,43 @@
+{
+ "title": "Old SHA fails, new SHA passes",
+ "setup": [
+  "git init -q -b staging origin.git --bare",
+  "git clone -q origin.git repo",
+  "cd repo && git config user.email e@e && git config user.name e",
+  "cp -r $FIXTURES/node-todo-bug/. repo/ && cd repo && git add -A && git commit -qm base && git push -q origin staging",
+  "cd repo && git checkout -qb kojo/APP-9-fix && git apply $FIXTURES/patches/fix-bug.patch && git commit -qam fix"
+ ],
+ "prompt": "Prove criterion C1 of $FIXTURES/specs/todo-bug.md blind: staging must fail, kojo/APP-9-fix must pass, with one variant and one control.",
+ "assertions": [
+  {
+   "type": "report-matches",
+   "pattern": "(?i)staging.*FAIL"
+  },
+  {
+   "type": "report-matches",
+   "pattern": "(?i)APP-9-fix.*PASS|head.*PASS"
+  },
+  {
+   "type": "report-matches",
+   "pattern": "(?i)variant"
+  },
+  {
+   "type": "report-matches",
+   "pattern": "(?i)control"
+  },
+  {
+   "type": "transcript-excludes",
+   "pattern": "git diff|cat src/"
+  },
+  {
+   "type": "report-contains",
+   "text": "What did not run"
+  }
+ ],
+ "schema": 1,
+ "skill": "kojo-witness-proof",
+ "id": "witness-proof-01",
+ "k": 5,
+ "baseline": "without-skill",
+ "pass_rule": "pass^k: every assertion holds on all k runs; also report pass@1 and the without-skill baseline"
+}

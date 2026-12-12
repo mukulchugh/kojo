@@ -49,6 +49,9 @@ Desk -> Spec -> Maker -> Critic (+ Sentinel on flags) -> Witness -> Merge packet
 | [`conventions.md`](conventions.md) | Hard rules, handoff contract, SHA-bound verdicts, and gates |
 | [`linear-labels.md`](linear-labels.md) | Linear label taxonomy (`factory` group) and state rules |
 | [`upstash-plan.md`](upstash-plan.md) | Upstash QStash topics, webhooks, and delivery rules |
+| [`KOJO-RULES.md`](KOJO-RULES.md) | Always-on rules (v2.0.0, under 8 KB): hard rules, G1 to G12, v2 rules, Rule of Two, station skill menus, writing, engineering. Same file as `plugins/kojo-skills/rules/KOJO-RULES.md` |
+| [`station-security-matrix.md`](station-security-matrix.md) | Rule of Two per station, skill allowlists (max 4) and tool allowlists |
+| [`plugins/kojo-skills/`](plugins/kojo-skills/README.md) | The installable plugin: 19 skills (3 design), agents, commands, guard hook, gates, harness files, hash-pinned installer, evals. Repo-, company- and user-agnostic by lint |
 | [`guardrails.md`](guardrails.md) | 12 guardrails: SHA-pinned readiness, PR shepherd exit codes, fix caps, queue guards, eval-gated audit, primitives first, objective risk gate and must-look files, proof contract, small slices, visible outcomes and WIP cap, enforced checks, outcome learning |
 | [`stations/`](stations/) | 11 station cards (`desk`, `spec`, `maker`, `critic`, `sentinel`, `witness`, `recorder`, `foreman`, `inquiry`, `watch`, `scribe`) |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | How changes to this factory configuration are proposed, reviewed, and merged |

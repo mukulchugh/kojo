@@ -1,0 +1,11 @@
+diff --git a/src/todo.js b/src/todo.js
+index 3e0b6c2..49ae086 100644
+--- a/src/todo.js
++++ b/src/todo.js
+@@ -3,5 +3,5 @@ export function addTodo(list, title) {
+ }
+ 
+ export function toggle(list, id) {
+-  return list.map((t) => (t.id == String(id + 1) ? { ...t, done: !t.done } : t));
++  return list.map((t) => (t.id === id ? { ...t, done: !t.done } : t));
+ }

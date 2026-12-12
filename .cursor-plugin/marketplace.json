@@ -5,13 +5,13 @@
   },
   "metadata": {
     "description": "Kojo: skills, rules, agents and commands that turn asks into reviewed PRs on staging.",
-    "version": "1.5.0"
+    "version": "2.0.0"
   },
   "plugins": [
     {
       "name": "kojo-skills",
       "source": "plugins/kojo-skills",
-      "description": "The complete Kojo setup in one install: 19 station skills, always-on Kojo rules, 8 agents, 4 commands, a guard hook and a one-run repo setup."
+      "description": "The complete Kojo setup in one install: 19 station skills including 3 design skills, always-on KOJO-RULES, 8 agents, 4 commands, a guard hook, gates, evals and a one-run repo setup."
     }
   ]
 }

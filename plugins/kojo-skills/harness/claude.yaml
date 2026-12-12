@@ -1,0 +1,104 @@
+# Kojo harness controls for Claude Code (v2.0.0, D-037 item #23).
+# SKILL.md stays pure agentskills.io; these controls are added only to the installed copy by
+# scripts/kojo-install.py. lint_skills.py fails when menus drift from KOJO-RULES.md.
+
+harness: claude
+version: "2.0.0"
+install_target: ~/.agents/skills
+link_target: ~/.claude/skills
+skills:
+  kojo-architecture-sweep:
+    menus: [Critic, Foreman]
+    allowed-tools: [Read, Grep, Glob, Bash]
+    disable-model-invocation: false
+    context: inherit
+  kojo-build:
+    menus: [Maker]
+    allowed-tools: [Read, Grep, Glob, Edit, Write, Bash]
+    disable-model-invocation: false
+    context: inherit
+  kojo-card-split:
+    menus: [Spec]
+    allowed-tools: [Read, Grep, Glob]
+    disable-model-invocation: false
+    context: inherit
+  kojo-design-review:
+    menus: [Critic, Witness]
+    allowed-tools: [Read, Grep, Glob, Bash]
+    disable-model-invocation: false
+    context: fork
+  kojo-design-system:
+    menus: [Spec, Maker]
+    allowed-tools: [Read, Grep, Glob]
+    disable-model-invocation: false
+    context: inherit
+  kojo-diagnose:
+    menus: [Maker, Witness, Watch]
+    allowed-tools: [Read, Grep, Glob, Edit, Write, Bash]
+    disable-model-invocation: false
+    context: inherit
+  kojo-docs-pr:
+    menus: [Scribe]
+    allowed-tools: [Read, Grep, Glob, Edit, Write, Bash]
+    disable-model-invocation: false
+    context: inherit
+  kojo-fanout:
+    menus: [Sentinel, Inquiry, Foreman]
+    allowed-tools: [Read, Grep, Glob, Bash, Task]
+    disable-model-invocation: false
+    context: inherit
+  kojo-grill:
+    menus: [Desk, Spec, Scribe]
+    allowed-tools: [Read, Grep, Glob]
+    disable-model-invocation: false
+    context: inherit
+  kojo-handoff:
+    menus: [Desk, Recorder]
+    allowed-tools: [Read, Grep, Glob, Write]
+    disable-model-invocation: false
+    context: inherit
+  kojo-inquiry:
+    menus: [Inquiry]
+    allowed-tools: [Read, Grep, Glob, WebSearch, WebFetch]
+    disable-model-invocation: false
+    context: inherit
+  kojo-intake-triage:
+    menus: [Desk, Watch]
+    allowed-tools: [Read, Grep, Glob, Bash]
+    disable-model-invocation: false
+    context: inherit
+  kojo-lessons:
+    menus: [Recorder, Foreman]
+    allowed-tools: [Read, Grep, Glob, Write, Bash]
+    disable-model-invocation: false
+    context: inherit
+  kojo-merge-packet:
+    menus: [Desk, Recorder]
+    allowed-tools: [Read, Grep, Glob, Bash]
+    disable-model-invocation: false
+    context: inherit
+  kojo-review:
+    menus: [Critic, Sentinel]
+    allowed-tools: [Read, Grep, Glob, Bash]
+    disable-model-invocation: false
+    context: fork
+  kojo-setup:
+    menus: [owner]
+    allowed-tools: [Read, Grep, Glob, Edit, Write, Bash]
+    disable-model-invocation: true
+    context: inherit
+  kojo-spec-freeze:
+    menus: [Spec]
+    allowed-tools: [Read, Grep, Glob, Write, Bash]
+    disable-model-invocation: false
+    context: inherit
+  kojo-ui-craft:
+    menus: [Maker]
+    allowed-tools: [Read, Grep, Glob, Edit, Write, Bash]
+    disable-model-invocation: false
+    context: inherit
+  kojo-witness-proof:
+    menus: [Witness, Recorder]
+    allowed-tools: [Read, Grep, Glob, Bash]
+    disable-model-invocation: false
+    context: fork

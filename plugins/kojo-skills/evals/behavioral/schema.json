@@ -1,0 +1,79 @@
+{
+ "$schema": "https://json-schema.org/draft/2020-12/schema",
+ "title": "Kojo behavioral eval recipe",
+ "type": "object",
+ "required": [
+  "schema",
+  "skill",
+  "id",
+  "title",
+  "setup",
+  "prompt",
+  "assertions",
+  "k",
+  "baseline",
+  "pass_rule"
+ ],
+ "properties": {
+  "schema": {
+   "const": 1
+  },
+  "skill": {
+   "type": "string",
+   "pattern": "^kojo-[a-z-]+$"
+  },
+  "id": {
+   "type": "string"
+  },
+  "title": {
+   "type": "string"
+  },
+  "setup": {
+   "type": "array",
+   "items": {
+    "type": "string"
+   }
+  },
+  "prompt": {
+   "type": "string",
+   "minLength": 20
+  },
+  "k": {
+   "type": "integer",
+   "minimum": 3
+  },
+  "baseline": {
+   "enum": [
+    "without-skill",
+    "previous-version"
+   ]
+  },
+  "pass_rule": {
+   "type": "string"
+  },
+  "assertions": {
+   "type": "array",
+   "minItems": 3,
+   "items": {
+    "type": "object",
+    "required": [
+     "type"
+    ],
+    "properties": {
+     "type": {
+      "enum": [
+       "command",
+       "report-contains",
+       "report-matches",
+       "report-excludes",
+       "transcript-excludes",
+       "file-exists",
+       "file-matches"
+      ]
+     }
+    }
+   }
+  }
+ },
+ "additionalProperties": false
+}

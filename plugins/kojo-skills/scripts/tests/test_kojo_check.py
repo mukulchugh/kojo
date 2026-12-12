@@ -32,7 +32,7 @@ class GitRepo(unittest.TestCase):
         sh("git init -q --bare -b staging %s" % self.origin, self.tmp)
         sh("git init -q -b staging repo && cd repo && git config user.email t@t && git config user.name t "
            "&& git remote add origin %s && echo a > a.txt && git add . && git commit -qm init && git push -q origin staging" % self.origin, self.tmp)
-        sh("git checkout -q -b kojo/DESK-1-x", self.repo)
+        sh("git checkout -q -b kojo/APP-1-x", self.repo)
 
     def tearDown(self):
         shutil.rmtree(self.tmp)
@@ -88,10 +88,10 @@ class Pure(unittest.TestCase):
         return p
 
     def test_branch_name(self):
-        self.assertEqual(run(["branch-name", "kojo/DESK-12-fix-login"])[0], 0)
-        self.assertEqual(run(["branch-name", "kojo/DESK-12-proto-new-nav"])[0], 0)
-        self.assertEqual(run(["branch-name", "kojo/DESK-12-fix-login", "--key", "KOJO"])[0], 1)
-        for bad in ("feature/x", "kojo/desk-12-x", "kojo/DESK-x-y", "kojo/DESK-12-Fix", "kojo/DESK-12-" + "a" * 41):
+        self.assertEqual(run(["branch-name", "kojo/APP-12-fix-login"])[0], 0)
+        self.assertEqual(run(["branch-name", "kojo/APP-12-proto-new-nav"])[0], 0)
+        self.assertEqual(run(["branch-name", "kojo/APP-12-fix-login", "--key", "KOJO"])[0], 1)
+        for bad in ("feature/x", "kojo/app-12-x", "kojo/APP-x-y", "kojo/APP-12-Fix", "kojo/APP-12-" + "a" * 41):
             self.assertEqual(run(["branch-name", bad])[0], 1, bad)
 
     def test_hashes_are_stable_and_scoped(self):
@@ -116,7 +116,7 @@ class Pure(unittest.TestCase):
         log = self.f("log.txt", "2026-12-12T10:00:01Z step\nError: boom in 12ms\n")
         log2 = self.f("log2.txt", "2026-12-12T11:22:33Z step\nError: boom in 99ms\n")
         state = os.path.join(self.tmp, "state")
-        base = ["failsig", "--card", "DESK-1", "--sha", SHA, "--check", "test", "--status", "failure", "--state", state]
+        base = ["failsig", "--card", "APP-1", "--sha", SHA, "--check", "test", "--status", "failure", "--state", state]
         self.assertEqual(run(base + ["--log", log])[0], 0)
         self.assertEqual(run(base + ["--log", log, "--record"])[0], 0)
         self.assertEqual(run(base + ["--log", log2])[0], 20, "timestamps and durations do not change the signature")

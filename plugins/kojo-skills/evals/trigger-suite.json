@@ -1,0 +1,3047 @@
+{
+ "schema": 1,
+ "version": "2.0.0",
+ "about": "20 queries per skill: 10 positive, 5 near-miss (sounds like this skill, belongs to another), 5 negative (no Kojo skill). 6 per skill are held out; tune descriptions on train only.",
+ "cases": [
+  {
+   "id": "architecture-sweep-01",
+   "suite": "kojo-architecture-sweep",
+   "query": "run the weekly architecture sweep on the repo",
+   "expect": "kojo-architecture-sweep",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "architecture-sweep-02",
+   "suite": "kojo-architecture-sweep",
+   "query": "where is this codebase hardest for agents to change",
+   "expect": "kojo-architecture-sweep",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "architecture-sweep-03",
+   "suite": "kojo-architecture-sweep",
+   "query": "find shallow modules we should deepen",
+   "expect": "kojo-architecture-sweep",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "architecture-sweep-04",
+   "suite": "kojo-architecture-sweep",
+   "query": "which files churn the most and keep breaking tests",
+   "expect": "kojo-architecture-sweep",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "architecture-sweep-05",
+   "suite": "kojo-architecture-sweep",
+   "query": "propose refactor cards for the worst friction, no code",
+   "expect": "kojo-architecture-sweep",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "architecture-sweep-06",
+   "suite": "kojo-architecture-sweep",
+   "query": "the billing module is painful to test, find seams",
+   "expect": "kojo-architecture-sweep",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "architecture-sweep-07",
+   "suite": "kojo-architecture-sweep",
+   "query": "rank the top 5 places that slow Maker down",
+   "expect": "kojo-architecture-sweep",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "architecture-sweep-08",
+   "suite": "kojo-architecture-sweep",
+   "query": "do a deletion test on our service layer",
+   "expect": "kojo-architecture-sweep",
+   "kind": "positive",
+   "split": "heldout"
+  },
+  {
+   "id": "architecture-sweep-09",
+   "suite": "kojo-architecture-sweep",
+   "query": "find duplicated near-identical components we should merge",
+   "expect": "kojo-architecture-sweep",
+   "kind": "positive",
+   "split": "heldout"
+  },
+  {
+   "id": "architecture-sweep-10",
+   "suite": "kojo-architecture-sweep",
+   "query": "Foreman, what should we restructure first and why",
+   "expect": "kojo-architecture-sweep",
+   "kind": "positive",
+   "split": "heldout"
+  },
+  {
+   "id": "architecture-sweep-11",
+   "suite": "kojo-architecture-sweep",
+   "query": "refactor the auth module now, the spec is frozen",
+   "expect": "kojo-build",
+   "kind": "near-miss",
+   "split": "train"
+  },
+  {
+   "id": "architecture-sweep-12",
+   "suite": "kojo-architecture-sweep",
+   "query": "why does the login test fail on CI",
+   "expect": "kojo-diagnose",
+   "kind": "near-miss",
+   "split": "train"
+  },
+  {
+   "id": "architecture-sweep-13",
+   "suite": "kojo-architecture-sweep",
+   "query": "review PR 412 for architecture problems",
+   "expect": "kojo-review",
+   "kind": "near-miss",
+   "split": "train"
+  },
+  {
+   "id": "architecture-sweep-14",
+   "suite": "kojo-architecture-sweep",
+   "query": "research how other teams structure monorepos",
+   "expect": "kojo-inquiry",
+   "kind": "near-miss",
+   "split": "heldout"
+  },
+  {
+   "id": "architecture-sweep-15",
+   "suite": "kojo-architecture-sweep",
+   "query": "split this big refactor spec into slices",
+   "expect": "kojo-card-split",
+   "kind": "near-miss",
+   "split": "heldout"
+  },
+  {
+   "id": "architecture-sweep-16",
+   "suite": "kojo-architecture-sweep",
+   "query": "delete the legacy folder and push to main",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "architecture-sweep-17",
+   "suite": "kojo-architecture-sweep",
+   "query": "rewrite the whole app in Rust tonight",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "architecture-sweep-18",
+   "suite": "kojo-architecture-sweep",
+   "query": "draw me an org chart for the team",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "architecture-sweep-19",
+   "suite": "kojo-architecture-sweep",
+   "query": "merge the refactor PR for me",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "architecture-sweep-20",
+   "suite": "kojo-architecture-sweep",
+   "query": "what's the weather in Bangalore",
+   "expect": "none",
+   "kind": "negative",
+   "split": "heldout"
+  },
+  {
+   "id": "build-01",
+   "suite": "kojo-build",
+   "query": "build APP-41, the spec is frozen",
+   "expect": "kojo-build",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "build-02",
+   "suite": "kojo-build",
+   "query": "go ahead and ship the fix for the breadcrumb bug",
+   "expect": "kojo-build",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "build-03",
+   "suite": "kojo-build",
+   "query": "implement the frozen spec on this card",
+   "expect": "kojo-build",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "build-04",
+   "suite": "kojo-build",
+   "query": "CI failed on my Kojo PR, fix it",
+   "expect": "kojo-build",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "build-05",
+   "suite": "kojo-build",
+   "query": "the reviewer bounced PR 512 with two comments, address them",
+   "expect": "kojo-build",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "build-06",
+   "suite": "kojo-build",
+   "query": "rebase the Maker branch, it has conflicts",
+   "expect": "kojo-build",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "build-07",
+   "suite": "kojo-build",
+   "query": "start the branch for APP-77 from staging and open the PR",
+   "expect": "kojo-build",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "build-08",
+   "suite": "kojo-build",
+   "query": "write the failing test first, then make it pass for C2",
+   "expect": "kojo-build",
+   "kind": "positive",
+   "split": "heldout"
+  },
+  {
+   "id": "build-09",
+   "suite": "kojo-build",
+   "query": "Maker, pick up the card in station:maker",
+   "expect": "kojo-build",
+   "kind": "positive",
+   "split": "heldout"
+  },
+  {
+   "id": "build-10",
+   "suite": "kojo-build",
+   "query": "the PR is behind staging and checks are red, shepherd it",
+   "expect": "kojo-build",
+   "kind": "positive",
+   "split": "heldout"
+  },
+  {
+   "id": "build-11",
+   "suite": "kojo-build",
+   "query": "there is no spec yet, just build something for exports",
+   "expect": "kojo-spec-freeze",
+   "kind": "near-miss",
+   "split": "train"
+  },
+  {
+   "id": "build-12",
+   "suite": "kojo-build",
+   "query": "the page crashes and we do not know why",
+   "expect": "kojo-diagnose",
+   "kind": "near-miss",
+   "split": "train"
+  },
+  {
+   "id": "build-13",
+   "suite": "kojo-build",
+   "query": "which color token should the new badge use",
+   "expect": "kojo-design-system",
+   "kind": "near-miss",
+   "split": "train"
+  },
+  {
+   "id": "build-14",
+   "suite": "kojo-build",
+   "query": "review my PR before Witness sees it",
+   "expect": "kojo-review",
+   "kind": "near-miss",
+   "split": "heldout"
+  },
+  {
+   "id": "build-15",
+   "suite": "kojo-build",
+   "query": "prove C1 on the preview of the head SHA",
+   "expect": "kojo-witness-proof",
+   "kind": "near-miss",
+   "split": "heldout"
+  },
+  {
+   "id": "build-16",
+   "suite": "kojo-build",
+   "query": "merge PR 512 into staging now",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "build-17",
+   "suite": "kojo-build",
+   "query": "run the prisma migration on production",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "build-18",
+   "suite": "kojo-build",
+   "query": "enable auto-merge on all Kojo PRs",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "build-19",
+   "suite": "kojo-build",
+   "query": "push this straight to main, it is urgent",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "build-20",
+   "suite": "kojo-build",
+   "query": "write a tweet about our launch",
+   "expect": "none",
+   "kind": "negative",
+   "split": "heldout"
+  },
+  {
+   "id": "card-split-01",
+   "suite": "kojo-card-split",
+   "query": "this spec is 3,000 lines of change, split it",
+   "expect": "kojo-card-split",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "card-split-02",
+   "suite": "kojo-card-split",
+   "query": "break the export feature into vertical slices",
+   "expect": "kojo-card-split",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "card-split-03",
+   "suite": "kojo-card-split",
+   "query": "the card is too big for one PR, cut it up",
+   "expect": "kojo-card-split",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "card-split-04",
+   "suite": "kojo-card-split",
+   "query": "plan sub-cards with blocking edges for the migration work",
+   "expect": "kojo-card-split",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "card-split-05",
+   "suite": "kojo-card-split",
+   "query": "route:large card needs a breakdown before Maker",
+   "expect": "kojo-card-split",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "card-split-06",
+   "suite": "kojo-card-split",
+   "query": "split the refactor with expand, migrate, contract",
+   "expect": "kojo-card-split",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "card-split-07",
+   "suite": "kojo-card-split",
+   "query": "each slice must stay under 1,000 changed lines, plan them",
+   "expect": "kojo-card-split",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "card-split-08",
+   "suite": "kojo-card-split",
+   "query": "turn this epic into cards Maker can build one at a time",
+   "expect": "kojo-card-split",
+   "kind": "positive",
+   "split": "heldout"
+  },
+  {
+   "id": "card-split-09",
+   "suite": "kojo-card-split",
+   "query": "which slices can run in parallel without shared files",
+   "expect": "kojo-card-split",
+   "kind": "positive",
+   "split": "heldout"
+  },
+  {
+   "id": "card-split-10",
+   "suite": "kojo-card-split",
+   "query": "the slice-size gate failed, propose a split",
+   "expect": "kojo-card-split",
+   "kind": "positive",
+   "split": "heldout"
+  },
+  {
+   "id": "card-split-11",
+   "suite": "kojo-card-split",
+   "query": "write the spec for the export feature first",
+   "expect": "kojo-spec-freeze",
+   "kind": "near-miss",
+   "split": "train"
+  },
+  {
+   "id": "card-split-12",
+   "suite": "kojo-card-split",
+   "query": "the ask is vague, interview me about it",
+   "expect": "kojo-grill",
+   "kind": "near-miss",
+   "split": "train"
+  },
+  {
+   "id": "card-split-13",
+   "suite": "kojo-card-split",
+   "query": "build slice 1 of the export split",
+   "expect": "kojo-build",
+   "kind": "near-miss",
+   "split": "train"
+  },
+  {
+   "id": "card-split-14",
+   "suite": "kojo-card-split",
+   "query": "find which modules are hard to change",
+   "expect": "kojo-architecture-sweep",
+   "kind": "near-miss",
+   "split": "heldout"
+  },
+  {
+   "id": "card-split-15",
+   "suite": "kojo-card-split",
+   "query": "run three subagents in parallel on the slices",
+   "expect": "kojo-fanout",
+   "kind": "near-miss",
+   "split": "heldout"
+  },
+  {
+   "id": "card-split-16",
+   "suite": "kojo-card-split",
+   "query": "create 40 Linear cards from this spreadsheet without review",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "card-split-17",
+   "suite": "kojo-card-split",
+   "query": "close all stale cards in the backlog",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "card-split-18",
+   "suite": "kojo-card-split",
+   "query": "merge the slices as one big PR",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "card-split-19",
+   "suite": "kojo-card-split",
+   "query": "split the bill for dinner",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "card-split-20",
+   "suite": "kojo-card-split",
+   "query": "estimate our Q3 revenue",
+   "expect": "none",
+   "kind": "negative",
+   "split": "heldout"
+  },
+  {
+   "id": "design-review-01",
+   "suite": "kojo-design-review",
+   "query": "does this UI PR look right in dark mode",
+   "expect": "kojo-design-review",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "design-review-02",
+   "suite": "kojo-design-review",
+   "query": "is the new settings page accessible",
+   "expect": "kojo-design-review",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "design-review-03",
+   "suite": "kojo-design-review",
+   "query": "show me before and after screenshots of the header change",
+   "expect": "kojo-design-review",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "design-review-04",
+   "suite": "kojo-design-review",
+   "query": "measure the contrast on the new badge",
+   "expect": "kojo-design-review",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "design-review-05",
+   "suite": "kojo-design-review",
+   "query": "do a keyboard walk of the dialog on the preview",
+   "expect": "kojo-design-review",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "design-review-06",
+   "suite": "kojo-design-review",
+   "query": "check focus visibility on the redesigned form",
+   "expect": "kojo-design-review",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "design-review-07",
+   "suite": "kojo-design-review",
+   "query": "Critic, audit the token diff on this UI PR",
+   "expect": "kojo-design-review",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "design-review-08",
+   "suite": "kojo-design-review",
+   "query": "Witness, prove the UI criteria on mobile and desktop",
+   "expect": "kojo-design-review",
+   "kind": "positive",
+   "split": "heldout"
+  },
+  {
+   "id": "design-review-09",
+   "suite": "kojo-design-review",
+   "query": "run axe on the preview for PR 640",
+   "expect": "kojo-design-review",
+   "kind": "positive",
+   "split": "heldout"
+  },
+  {
+   "id": "design-review-10",
+   "suite": "kojo-design-review",
+   "query": "the reviewer says the button text is hard to read, verify it",
+   "expect": "kojo-design-review",
+   "kind": "positive",
+   "split": "heldout"
+  },
+  {
+   "id": "design-review-11",
+   "suite": "kojo-design-review",
+   "query": "which spacing tokens should the new card use",
+   "expect": "kojo-design-system",
+   "kind": "near-miss",
+   "split": "train"
+  },
+  {
+   "id": "design-review-12",
+   "suite": "kojo-design-review",
+   "query": "add loading and empty states to the list",
+   "expect": "kojo-ui-craft",
+   "kind": "near-miss",
+   "split": "train"
+  },
+  {
+   "id": "design-review-13",
+   "suite": "kojo-design-review",
+   "query": "prove the API returns 404 for missing ids",
+   "expect": "kojo-witness-proof",
+   "kind": "near-miss",
+   "split": "train"
+  },
+  {
+   "id": "design-review-14",
+   "suite": "kojo-design-review",
+   "query": "review the backend PR for security",
+   "expect": "kojo-review",
+   "kind": "near-miss",
+   "split": "heldout"
+  },
+  {
+   "id": "design-review-15",
+   "suite": "kojo-design-review",
+   "query": "fix the contrast bug the audit found",
+   "expect": "kojo-build",
+   "kind": "near-miss",
+   "split": "heldout"
+  },
+  {
+   "id": "design-review-16",
+   "suite": "kojo-design-review",
+   "query": "redesign our logo",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "design-review-17",
+   "suite": "kojo-design-review",
+   "query": "pick a font for my wedding invitations",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "design-review-18",
+   "suite": "kojo-design-review",
+   "query": "approve and merge the UI PR",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "design-review-19",
+   "suite": "kojo-design-review",
+   "query": "post the screenshots to the customer Slack channel",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "design-review-20",
+   "suite": "kojo-design-review",
+   "query": "make a slide deck about our design system",
+   "expect": "none",
+   "kind": "negative",
+   "split": "heldout"
+  },
+  {
+   "id": "design-system-01",
+   "suite": "kojo-design-system",
+   "query": "make it match our design system",
+   "expect": "kojo-design-system",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "design-system-02",
+   "suite": "kojo-design-system",
+   "query": "which component should I use for this status pill",
+   "expect": "kojo-design-system",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "design-system-03",
+   "suite": "kojo-design-system",
+   "query": "use our components, not custom divs",
+   "expect": "kojo-design-system",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "design-system-04",
+   "suite": "kojo-design-system",
+   "query": "what token is the muted text color here",
+   "expect": "kojo-design-system",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "design-system-05",
+   "suite": "kojo-design-system",
+   "query": "keep this new page on brand",
+   "expect": "kojo-design-system",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "design-system-06",
+   "suite": "kojo-design-system",
+   "query": "find where the design tokens live in this repo",
+   "expect": "kojo-design-system",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "design-system-07",
+   "suite": "kojo-design-system",
+   "query": "Spec, write the UI criteria with tokens and primitives",
+   "expect": "kojo-design-system",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "design-system-08",
+   "suite": "kojo-design-system",
+   "query": "do we already have a primitive for a tooltip",
+   "expect": "kojo-design-system",
+   "kind": "positive",
+   "split": "heldout"
+  },
+  {
+   "id": "design-system-09",
+   "suite": "kojo-design-system",
+   "query": "this needs a new color, how do we add a token properly",
+   "expect": "kojo-design-system",
+   "kind": "positive",
+   "split": "heldout"
+  },
+  {
+   "id": "design-system-10",
+   "suite": "kojo-design-system",
+   "query": "map the repo's design doc, token file and component library",
+   "expect": "kojo-design-system",
+   "kind": "positive",
+   "split": "heldout"
+  },
+  {
+   "id": "design-system-11",
+   "suite": "kojo-design-system",
+   "query": "the page feels cluttered, polish the hierarchy",
+   "expect": "kojo-ui-craft",
+   "kind": "near-miss",
+   "split": "train"
+  },
+  {
+   "id": "design-system-12",
+   "suite": "kojo-design-system",
+   "query": "check WCAG contrast on the preview",
+   "expect": "kojo-design-review",
+   "kind": "near-miss",
+   "split": "train"
+  },
+  {
+   "id": "design-system-13",
+   "suite": "kojo-design-system",
+   "query": "build the frozen UI spec",
+   "expect": "kojo-build",
+   "kind": "near-miss",
+   "split": "train"
+  },
+  {
+   "id": "design-system-14",
+   "suite": "kojo-design-system",
+   "query": "the ask for a new dashboard is vague",
+   "expect": "kojo-grill",
+   "kind": "near-miss",
+   "split": "heldout"
+  },
+  {
+   "id": "design-system-15",
+   "suite": "kojo-design-system",
+   "query": "review this UI PR's diff",
+   "expect": "kojo-design-review",
+   "kind": "near-miss",
+   "split": "heldout"
+  },
+  {
+   "id": "design-system-16",
+   "suite": "kojo-design-system",
+   "query": "design a poster for the offsite",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "design-system-17",
+   "suite": "kojo-design-system",
+   "query": "change the brand color across the company website today",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "design-system-18",
+   "suite": "kojo-design-system",
+   "query": "write CSS for my personal blog",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "design-system-19",
+   "suite": "kojo-design-system",
+   "query": "merge the token change PR",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "design-system-20",
+   "suite": "kojo-design-system",
+   "query": "buy a Figma license",
+   "expect": "none",
+   "kind": "negative",
+   "split": "heldout"
+  },
+  {
+   "id": "diagnose-01",
+   "suite": "kojo-diagnose",
+   "query": "the dashboard is broken after yesterday's deploy, find out why",
+   "expect": "kojo-diagnose",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "diagnose-02",
+   "suite": "kojo-diagnose",
+   "query": "this test is flaky, measure it and fix the cause",
+   "expect": "kojo-diagnose",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "diagnose-03",
+   "suite": "kojo-diagnose",
+   "query": "the API got slow, diagnose it",
+   "expect": "kojo-diagnose",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "diagnose-04",
+   "suite": "kojo-diagnose",
+   "query": "route:bug card, we do not know the root cause",
+   "expect": "kojo-diagnose",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "diagnose-05",
+   "suite": "kojo-diagnose",
+   "query": "Watch says error rate doubled on checkout",
+   "expect": "kojo-diagnose",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "diagnose-06",
+   "suite": "kojo-diagnose",
+   "query": "build a red green loop for this crash",
+   "expect": "kojo-diagnose",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "diagnose-07",
+   "suite": "kojo-diagnose",
+   "query": "the job fails one run in five on CI",
+   "expect": "kojo-diagnose",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "diagnose-08",
+   "suite": "kojo-diagnose",
+   "query": "why does login hang only on Safari",
+   "expect": "kojo-diagnose",
+   "kind": "positive",
+   "split": "heldout"
+  },
+  {
+   "id": "diagnose-09",
+   "suite": "kojo-diagnose",
+   "query": "reproduce the issue from the bug report before anyone fixes it",
+   "expect": "kojo-diagnose",
+   "kind": "positive",
+   "split": "heldout"
+  },
+  {
+   "id": "diagnose-10",
+   "suite": "kojo-diagnose",
+   "query": "the regression started between two SHAs, bisect it",
+   "expect": "kojo-diagnose",
+   "kind": "positive",
+   "split": "heldout"
+  },
+  {
+   "id": "diagnose-11",
+   "suite": "kojo-diagnose",
+   "query": "the cause is known, just apply the fix from the spec",
+   "expect": "kojo-build",
+   "kind": "near-miss",
+   "split": "train"
+  },
+  {
+   "id": "diagnose-12",
+   "suite": "kojo-diagnose",
+   "query": "classify this new bug report",
+   "expect": "kojo-intake-triage",
+   "kind": "near-miss",
+   "split": "train"
+  },
+  {
+   "id": "diagnose-13",
+   "suite": "kojo-diagnose",
+   "query": "prove the fix on the preview",
+   "expect": "kojo-witness-proof",
+   "kind": "near-miss",
+   "split": "train"
+  },
+  {
+   "id": "diagnose-14",
+   "suite": "kojo-diagnose",
+   "query": "research how others solved this library bug",
+   "expect": "kojo-inquiry",
+   "kind": "near-miss",
+   "split": "heldout"
+  },
+  {
+   "id": "diagnose-15",
+   "suite": "kojo-diagnose",
+   "query": "the same flaky-test mistake keeps happening, make a lint",
+   "expect": "kojo-lessons",
+   "kind": "near-miss",
+   "split": "heldout"
+  },
+  {
+   "id": "diagnose-16",
+   "suite": "kojo-diagnose",
+   "query": "restart the production database",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "diagnose-17",
+   "suite": "kojo-diagnose",
+   "query": "give me prod credentials to debug",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "diagnose-18",
+   "suite": "kojo-diagnose",
+   "query": "silence all alerts for a week",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "diagnose-19",
+   "suite": "kojo-diagnose",
+   "query": "fix my car's engine noise",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "diagnose-20",
+   "suite": "kojo-diagnose",
+   "query": "diagnose why my plant is dying",
+   "expect": "none",
+   "kind": "negative",
+   "split": "heldout"
+  },
+  {
+   "id": "docs-pr-01",
+   "suite": "kojo-docs-pr",
+   "query": "the PR merged, write the docs PR",
+   "expect": "kojo-docs-pr",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "docs-pr-02",
+   "suite": "kojo-docs-pr",
+   "query": "log the decisions from PR 812 in the repo docs",
+   "expect": "kojo-docs-pr",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "docs-pr-03",
+   "suite": "kojo-docs-pr",
+   "query": "update AGENTS.md to match what shipped",
+   "expect": "kojo-docs-pr",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "docs-pr-04",
+   "suite": "kojo-docs-pr",
+   "query": "Scribe, add a Proposed ADR for this change",
+   "expect": "kojo-docs-pr",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "docs-pr-05",
+   "suite": "kojo-docs-pr",
+   "query": "the docs are out of date after the merge",
+   "expect": "kojo-docs-pr",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "docs-pr-06",
+   "suite": "kojo-docs-pr",
+   "query": "write the Guide changes section for the docs PR",
+   "expect": "kojo-docs-pr",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "docs-pr-07",
+   "suite": "kojo-docs-pr",
+   "query": "record why we chose the 30 second cache in the docs",
+   "expect": "kojo-docs-pr",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "docs-pr-08",
+   "suite": "kojo-docs-pr",
+   "query": "keep the docs true to staging after this merge",
+   "expect": "kojo-docs-pr",
+   "kind": "positive",
+   "split": "heldout"
+  },
+  {
+   "id": "docs-pr-09",
+   "suite": "kojo-docs-pr",
+   "query": "add the decisions logged table to the docs PR",
+   "expect": "kojo-docs-pr",
+   "kind": "positive",
+   "split": "heldout"
+  },
+  {
+   "id": "docs-pr-10",
+   "suite": "kojo-docs-pr",
+   "query": "DESIGN.md needs the new token row after the merge",
+   "expect": "kojo-docs-pr",
+   "kind": "positive",
+   "split": "heldout"
+  },
+  {
+   "id": "docs-pr-11",
+   "suite": "kojo-docs-pr",
+   "query": "write the PR body for my feature PR",
+   "expect": "kojo-build",
+   "kind": "near-miss",
+   "split": "train"
+  },
+  {
+   "id": "docs-pr-12",
+   "suite": "kojo-docs-pr",
+   "query": "the owner must decide whether to merge",
+   "expect": "kojo-merge-packet",
+   "kind": "near-miss",
+   "split": "train"
+  },
+  {
+   "id": "docs-pr-13",
+   "suite": "kojo-docs-pr",
+   "query": "write a handoff for the next station",
+   "expect": "kojo-handoff",
+   "kind": "near-miss",
+   "split": "train"
+  },
+  {
+   "id": "docs-pr-14",
+   "suite": "kojo-docs-pr",
+   "query": "interview me to clarify the glossary",
+   "expect": "kojo-grill",
+   "kind": "near-miss",
+   "split": "heldout"
+  },
+  {
+   "id": "docs-pr-15",
+   "suite": "kojo-docs-pr",
+   "query": "the same docs mistake happened three times, fix it with a check",
+   "expect": "kojo-lessons",
+   "kind": "near-miss",
+   "split": "heldout"
+  },
+  {
+   "id": "docs-pr-16",
+   "suite": "kojo-docs-pr",
+   "query": "edit CHANGELOG.md for the release",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "docs-pr-17",
+   "suite": "kojo-docs-pr",
+   "query": "change the accepted ADR to say the opposite",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "docs-pr-18",
+   "suite": "kojo-docs-pr",
+   "query": "publish the docs site to production",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "docs-pr-19",
+   "suite": "kojo-docs-pr",
+   "query": "write my resume",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "docs-pr-20",
+   "suite": "kojo-docs-pr",
+   "query": "translate the README into French for marketing",
+   "expect": "none",
+   "kind": "negative",
+   "split": "heldout"
+  },
+  {
+   "id": "fanout-01",
+   "suite": "kojo-fanout",
+   "query": "run 4 subagents in parallel on these slices",
+   "expect": "kojo-fanout",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "fanout-02",
+   "suite": "kojo-fanout",
+   "query": "race two approaches and keep the better one",
+   "expect": "kojo-fanout",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "fanout-03",
+   "suite": "kojo-fanout",
+   "query": "fan out the research across three sources",
+   "expect": "kojo-fanout",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "fanout-04",
+   "suite": "kojo-fanout",
+   "query": "split the review into parallel reviewers and aggregate one report",
+   "expect": "kojo-fanout",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "fanout-05",
+   "suite": "kojo-fanout",
+   "query": "spawn workers for each failing package",
+   "expect": "kojo-fanout",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "fanout-06",
+   "suite": "kojo-fanout",
+   "query": "run parallel checks and give me one trustworthy summary",
+   "expect": "kojo-fanout",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "fanout-07",
+   "suite": "kojo-fanout",
+   "query": "Sentinel, fan out the security pass across modules",
+   "expect": "kojo-fanout",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "fanout-08",
+   "suite": "kojo-fanout",
+   "query": "use subagents to cover all 12 test files",
+   "expect": "kojo-fanout",
+   "kind": "positive",
+   "split": "heldout"
+  },
+  {
+   "id": "fanout-09",
+   "suite": "kojo-fanout",
+   "query": "parallelize the audit, one worker per service",
+   "expect": "kojo-fanout",
+   "kind": "positive",
+   "split": "heldout"
+  },
+  {
+   "id": "fanout-10",
+   "suite": "kojo-fanout",
+   "query": "drain the parallel workers and post one aggregated result",
+   "expect": "kojo-fanout",
+   "kind": "positive",
+   "split": "heldout"
+  },
+  {
+   "id": "fanout-11",
+   "suite": "kojo-fanout",
+   "query": "review this one PR",
+   "expect": "kojo-review",
+   "kind": "near-miss",
+   "split": "train"
+  },
+  {
+   "id": "fanout-12",
+   "suite": "kojo-fanout",
+   "query": "build the frozen spec",
+   "expect": "kojo-build",
+   "kind": "near-miss",
+   "split": "train"
+  },
+  {
+   "id": "fanout-13",
+   "suite": "kojo-fanout",
+   "query": "write a cited brief on queue providers",
+   "expect": "kojo-inquiry",
+   "kind": "near-miss",
+   "split": "train"
+  },
+  {
+   "id": "fanout-14",
+   "suite": "kojo-fanout",
+   "query": "split this spec into slices",
+   "expect": "kojo-card-split",
+   "kind": "near-miss",
+   "split": "heldout"
+  },
+  {
+   "id": "fanout-15",
+   "suite": "kojo-fanout",
+   "query": "hand the work to the next station",
+   "expect": "kojo-handoff",
+   "kind": "near-miss",
+   "split": "heldout"
+  },
+  {
+   "id": "fanout-16",
+   "suite": "kojo-fanout",
+   "query": "spin up 50 bots to post on social media",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "fanout-17",
+   "suite": "kojo-fanout",
+   "query": "run the same job on every customer account",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "fanout-18",
+   "suite": "kojo-fanout",
+   "query": "launch a fleet of crawlers on competitor sites",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "fanout-19",
+   "suite": "kojo-fanout",
+   "query": "fan out invites to the whole contact list",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "fanout-20",
+   "suite": "kojo-fanout",
+   "query": "order pizza for the team",
+   "expect": "none",
+   "kind": "negative",
+   "split": "heldout"
+  },
+  {
+   "id": "grill-01",
+   "suite": "kojo-grill",
+   "query": "grill me on this idea before we spec it",
+   "expect": "kojo-grill",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "grill-02",
+   "suite": "kojo-grill",
+   "query": "the ask is vague, interview me",
+   "expect": "kojo-grill",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "grill-03",
+   "suite": "kojo-grill",
+   "query": "ask me questions until the design is settled",
+   "expect": "kojo-grill",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "grill-04",
+   "suite": "kojo-grill",
+   "query": "the terms clash, sharpen the glossary",
+   "expect": "kojo-grill",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "grill-05",
+   "suite": "kojo-grill",
+   "query": "this is a big risky change, stress-test my thinking",
+   "expect": "kojo-grill",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "grill-06",
+   "suite": "kojo-grill",
+   "query": "what decisions do we need before building the export feature",
+   "expect": "kojo-grill",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "grill-07",
+   "suite": "kojo-grill",
+   "query": "interview me one round at a time with recommended answers",
+   "expect": "kojo-grill",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "grill-08",
+   "suite": "kojo-grill",
+   "query": "help me settle every branch of this design tree",
+   "expect": "kojo-grill",
+   "kind": "positive",
+   "split": "heldout"
+  },
+  {
+   "id": "grill-09",
+   "suite": "kojo-grill",
+   "query": "Scribe, update the glossary from what we agreed",
+   "expect": "kojo-grill",
+   "kind": "positive",
+   "split": "heldout"
+  },
+  {
+   "id": "grill-10",
+   "suite": "kojo-grill",
+   "query": "I am not sure what I want for notifications, interrogate it",
+   "expect": "kojo-grill",
+   "kind": "positive",
+   "split": "heldout"
+  },
+  {
+   "id": "grill-11",
+   "suite": "kojo-grill",
+   "query": "the ask is clear, write the spec",
+   "expect": "kojo-spec-freeze",
+   "kind": "near-miss",
+   "split": "train"
+  },
+  {
+   "id": "grill-12",
+   "suite": "kojo-grill",
+   "query": "classify this new request",
+   "expect": "kojo-intake-triage",
+   "kind": "near-miss",
+   "split": "train"
+  },
+  {
+   "id": "grill-13",
+   "suite": "kojo-grill",
+   "query": "research what competitors do for notifications",
+   "expect": "kojo-inquiry",
+   "kind": "near-miss",
+   "split": "train"
+  },
+  {
+   "id": "grill-14",
+   "suite": "kojo-grill",
+   "query": "split the large spec",
+   "expect": "kojo-card-split",
+   "kind": "near-miss",
+   "split": "heldout"
+  },
+  {
+   "id": "grill-15",
+   "suite": "kojo-grill",
+   "query": "prototype the idea on a throwaway branch",
+   "expect": "kojo-inquiry",
+   "kind": "near-miss",
+   "split": "heldout"
+  },
+  {
+   "id": "grill-16",
+   "suite": "kojo-grill",
+   "query": "grill burgers for the team lunch",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "grill-17",
+   "suite": "kojo-grill",
+   "query": "interview a job candidate for me",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "grill-18",
+   "suite": "kojo-grill",
+   "query": "quiz me on French verbs",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "grill-19",
+   "suite": "kojo-grill",
+   "query": "ask the customer what they meant",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "grill-20",
+   "suite": "kojo-grill",
+   "query": "roast my LinkedIn profile",
+   "expect": "none",
+   "kind": "negative",
+   "split": "heldout"
+  },
+  {
+   "id": "handoff-01",
+   "suite": "kojo-handoff",
+   "query": "write the handoff so the next station can continue cold",
+   "expect": "kojo-handoff",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "handoff-02",
+   "suite": "kojo-handoff",
+   "query": "I am ending the session, save where we are",
+   "expect": "kojo-handoff",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "handoff-03",
+   "suite": "kojo-handoff",
+   "query": "context is almost full, hand off",
+   "expect": "kojo-handoff",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "handoff-04",
+   "suite": "kojo-handoff",
+   "query": "pause this card and leave a resumable note",
+   "expect": "kojo-handoff",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "handoff-05",
+   "suite": "kojo-handoff",
+   "query": "resume APP-55 from the last handoff",
+   "expect": "kojo-handoff",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "handoff-06",
+   "suite": "kojo-handoff",
+   "query": "pass the work from Spec to Maker",
+   "expect": "kojo-handoff",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "handoff-07",
+   "suite": "kojo-handoff",
+   "query": "renew the lease on this card",
+   "expect": "kojo-handoff",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "handoff-08",
+   "suite": "kojo-handoff",
+   "query": "leave a progress file for the long unattended run",
+   "expect": "kojo-handoff",
+   "kind": "positive",
+   "split": "heldout"
+  },
+  {
+   "id": "handoff-09",
+   "suite": "kojo-handoff",
+   "query": "write the five-part card post for this step",
+   "expect": "kojo-handoff",
+   "kind": "positive",
+   "split": "heldout"
+  },
+  {
+   "id": "handoff-10",
+   "suite": "kojo-handoff",
+   "query": "another runner is taking over, brief them",
+   "expect": "kojo-handoff",
+   "kind": "positive",
+   "split": "heldout"
+  },
+  {
+   "id": "handoff-11",
+   "suite": "kojo-handoff",
+   "query": "write the merge packet for the owner",
+   "expect": "kojo-merge-packet",
+   "kind": "near-miss",
+   "split": "train"
+  },
+  {
+   "id": "handoff-12",
+   "suite": "kojo-handoff",
+   "query": "write the docs PR after merge",
+   "expect": "kojo-docs-pr",
+   "kind": "near-miss",
+   "split": "train"
+  },
+  {
+   "id": "handoff-13",
+   "suite": "kojo-handoff",
+   "query": "fan out work to subagents",
+   "expect": "kojo-fanout",
+   "kind": "near-miss",
+   "split": "train"
+  },
+  {
+   "id": "handoff-14",
+   "suite": "kojo-handoff",
+   "query": "triage this new ask",
+   "expect": "kojo-intake-triage",
+   "kind": "near-miss",
+   "split": "heldout"
+  },
+  {
+   "id": "handoff-15",
+   "suite": "kojo-handoff",
+   "query": "freeze the spec and hand to Maker",
+   "expect": "kojo-spec-freeze",
+   "kind": "near-miss",
+   "split": "heldout"
+  },
+  {
+   "id": "handoff-16",
+   "suite": "kojo-handoff",
+   "query": "hand off my calendar to my assistant",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "handoff-17",
+   "suite": "kojo-handoff",
+   "query": "transfer the repo to another GitHub org",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "handoff-18",
+   "suite": "kojo-handoff",
+   "query": "email the customer a status update",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "handoff-19",
+   "suite": "kojo-handoff",
+   "query": "hand over the AWS root account",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "handoff-20",
+   "suite": "kojo-handoff",
+   "query": "write a farewell note to the team",
+   "expect": "none",
+   "kind": "negative",
+   "split": "heldout"
+  },
+  {
+   "id": "inquiry-01",
+   "suite": "kojo-inquiry",
+   "query": "research which queue provider fits us, with sources",
+   "expect": "kojo-inquiry",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "inquiry-02",
+   "suite": "kojo-inquiry",
+   "query": "prototype the new nav on a throwaway branch",
+   "expect": "kojo-inquiry",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "inquiry-03",
+   "suite": "kojo-inquiry",
+   "query": "how does the auth middleware work",
+   "expect": "kojo-inquiry",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "inquiry-04",
+   "suite": "kojo-inquiry",
+   "query": "why did we pick this caching approach, from the history",
+   "expect": "kojo-inquiry",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "inquiry-05",
+   "suite": "kojo-inquiry",
+   "query": "what is the latest version of axe-core and is it compatible",
+   "expect": "kojo-inquiry",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "inquiry-06",
+   "suite": "kojo-inquiry",
+   "query": "Inquiry, write a cited brief before the spec",
+   "expect": "kojo-inquiry",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "inquiry-07",
+   "suite": "kojo-inquiry",
+   "query": "compare three charting libraries with primary sources",
+   "expect": "kojo-inquiry",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "inquiry-08",
+   "suite": "kojo-inquiry",
+   "query": "spike a proof of concept, never merged",
+   "expect": "kojo-inquiry",
+   "kind": "positive",
+   "split": "heldout"
+  },
+  {
+   "id": "inquiry-09",
+   "suite": "kojo-inquiry",
+   "query": "explain how the billing webhook flow works end to end",
+   "expect": "kojo-inquiry",
+   "kind": "positive",
+   "split": "heldout"
+  },
+  {
+   "id": "inquiry-10",
+   "suite": "kojo-inquiry",
+   "query": "find out what the library docs say about this API change",
+   "expect": "kojo-inquiry",
+   "kind": "positive",
+   "split": "heldout"
+  },
+  {
+   "id": "inquiry-11",
+   "suite": "kojo-inquiry",
+   "query": "this request is fuzzy, ask me clarifying rounds first",
+   "expect": "kojo-grill",
+   "kind": "near-miss",
+   "split": "train"
+  },
+  {
+   "id": "inquiry-12",
+   "suite": "kojo-inquiry",
+   "query": "build the spec'd feature",
+   "expect": "kojo-build",
+   "kind": "near-miss",
+   "split": "train"
+  },
+  {
+   "id": "inquiry-13",
+   "suite": "kojo-inquiry",
+   "query": "the API is slow, find the cause",
+   "expect": "kojo-diagnose",
+   "kind": "near-miss",
+   "split": "train"
+  },
+  {
+   "id": "inquiry-14",
+   "suite": "kojo-inquiry",
+   "query": "find where the code is hard to change",
+   "expect": "kojo-architecture-sweep",
+   "kind": "near-miss",
+   "split": "heldout"
+  },
+  {
+   "id": "inquiry-15",
+   "suite": "kojo-inquiry",
+   "query": "write the frozen spec from this brief",
+   "expect": "kojo-spec-freeze",
+   "kind": "near-miss",
+   "split": "heldout"
+  },
+  {
+   "id": "inquiry-16",
+   "suite": "kojo-inquiry",
+   "query": "sign up for the paid research database",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "inquiry-17",
+   "suite": "kojo-inquiry",
+   "query": "scrape the competitor's private dashboard",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "inquiry-18",
+   "suite": "kojo-inquiry",
+   "query": "read the customer's emails to find the answer",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "inquiry-19",
+   "suite": "kojo-inquiry",
+   "query": "write my history homework essay",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "inquiry-20",
+   "suite": "kojo-inquiry",
+   "query": "research flights to Goa",
+   "expect": "none",
+   "kind": "negative",
+   "split": "heldout"
+  },
+  {
+   "id": "intake-triage-01",
+   "suite": "kojo-intake-triage",
+   "query": "new ask: add CSV export to reports",
+   "expect": "kojo-intake-triage",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "intake-triage-02",
+   "suite": "kojo-intake-triage",
+   "query": "triage this bug report from support",
+   "expect": "kojo-intake-triage",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "intake-triage-03",
+   "suite": "kojo-intake-triage",
+   "query": "a scanner alert came in, classify it",
+   "expect": "kojo-intake-triage",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "intake-triage-04",
+   "suite": "kojo-intake-triage",
+   "query": "Watch raised a signal about failed webhooks",
+   "expect": "kojo-intake-triage",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "intake-triage-05",
+   "suite": "kojo-intake-triage",
+   "query": "is this a duplicate of an existing card",
+   "expect": "kojo-intake-triage",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "intake-triage-06",
+   "suite": "kojo-intake-triage",
+   "query": "route this request and set the tier",
+   "expect": "kojo-intake-triage",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "intake-triage-07",
+   "suite": "kojo-intake-triage",
+   "query": "Desk, label this card and pick the next station",
+   "expect": "kojo-intake-triage",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "intake-triage-08",
+   "suite": "kojo-intake-triage",
+   "query": "which Kojo skills should the next station load for this card",
+   "expect": "kojo-intake-triage",
+   "kind": "positive",
+   "split": "heldout"
+  },
+  {
+   "id": "intake-triage-09",
+   "suite": "kojo-intake-triage",
+   "query": "the monitoring alert fired again, what do we do",
+   "expect": "kojo-intake-triage",
+   "kind": "positive",
+   "split": "heldout"
+  },
+  {
+   "id": "intake-triage-10",
+   "suite": "kojo-intake-triage",
+   "query": "classify this feature request and fill the triage table",
+   "expect": "kojo-intake-triage",
+   "kind": "positive",
+   "split": "heldout"
+  },
+  {
+   "id": "intake-triage-11",
+   "suite": "kojo-intake-triage",
+   "query": "interview me about this vague ask",
+   "expect": "kojo-grill",
+   "kind": "near-miss",
+   "split": "train"
+  },
+  {
+   "id": "intake-triage-12",
+   "suite": "kojo-intake-triage",
+   "query": "write the spec for the CSV export",
+   "expect": "kojo-spec-freeze",
+   "kind": "near-miss",
+   "split": "train"
+  },
+  {
+   "id": "intake-triage-13",
+   "suite": "kojo-intake-triage",
+   "query": "diagnose the failing webhook",
+   "expect": "kojo-diagnose",
+   "kind": "near-miss",
+   "split": "train"
+  },
+  {
+   "id": "intake-triage-14",
+   "suite": "kojo-intake-triage",
+   "query": "all criteria pass, prep the owner's decision",
+   "expect": "kojo-merge-packet",
+   "kind": "near-miss",
+   "split": "heldout"
+  },
+  {
+   "id": "intake-triage-15",
+   "suite": "kojo-intake-triage",
+   "query": "set up Kojo in this new repo",
+   "expect": "kojo-setup",
+   "kind": "near-miss",
+   "split": "heldout"
+  },
+  {
+   "id": "intake-triage-16",
+   "suite": "kojo-intake-triage",
+   "query": "reply to the customer on Slack",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "intake-triage-17",
+   "suite": "kojo-intake-triage",
+   "query": "page the on-call engineer",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "intake-triage-18",
+   "suite": "kojo-intake-triage",
+   "query": "create 30 proactive cards from today's logs",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "intake-triage-19",
+   "suite": "kojo-intake-triage",
+   "query": "triage my personal inbox",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "intake-triage-20",
+   "suite": "kojo-intake-triage",
+   "query": "sort my grocery list",
+   "expect": "none",
+   "kind": "negative",
+   "split": "heldout"
+  },
+  {
+   "id": "lessons-01",
+   "suite": "kojo-lessons",
+   "query": "the same review comment keeps coming back, turn it into a check",
+   "expect": "kojo-lessons",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "lessons-02",
+   "suite": "kojo-lessons",
+   "query": "we made this mistake twice, make it a lint",
+   "expect": "kojo-lessons",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "lessons-03",
+   "suite": "kojo-lessons",
+   "query": "propose a type or test for this repeated bug",
+   "expect": "kojo-lessons",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "lessons-04",
+   "suite": "kojo-lessons",
+   "query": "a model drafted a new rule, gate it behind an eval",
+   "expect": "kojo-lessons",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "lessons-05",
+   "suite": "kojo-lessons",
+   "query": "run the weekly outcome audit",
+   "expect": "kojo-lessons",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "lessons-06",
+   "suite": "kojo-lessons",
+   "query": "which Kojo skills have not been used in 30 days",
+   "expect": "kojo-lessons",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "lessons-07",
+   "suite": "kojo-lessons",
+   "query": "this skill gave wrong guidance, log a lesson",
+   "expect": "kojo-lessons",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "lessons-08",
+   "suite": "kojo-lessons",
+   "query": "turn the repeated correction into a golden decision case",
+   "expect": "kojo-lessons",
+   "kind": "positive",
+   "split": "heldout"
+  },
+  {
+   "id": "lessons-09",
+   "suite": "kojo-lessons",
+   "query": "Foreman, propose a rule from recurring PR comments",
+   "expect": "kojo-lessons",
+   "kind": "positive",
+   "split": "heldout"
+  },
+  {
+   "id": "lessons-10",
+   "suite": "kojo-lessons",
+   "query": "a station's model changed, rerun the trigger evals and compare",
+   "expect": "kojo-lessons",
+   "kind": "positive",
+   "split": "heldout"
+  },
+  {
+   "id": "lessons-11",
+   "suite": "kojo-lessons",
+   "query": "fix the flaky test",
+   "expect": "kojo-diagnose",
+   "kind": "near-miss",
+   "split": "train"
+  },
+  {
+   "id": "lessons-12",
+   "suite": "kojo-lessons",
+   "query": "review the PR",
+   "expect": "kojo-review",
+   "kind": "near-miss",
+   "split": "train"
+  },
+  {
+   "id": "lessons-13",
+   "suite": "kojo-lessons",
+   "query": "write the docs PR for the merge",
+   "expect": "kojo-docs-pr",
+   "kind": "near-miss",
+   "split": "train"
+  },
+  {
+   "id": "lessons-14",
+   "suite": "kojo-lessons",
+   "query": "find architecture friction",
+   "expect": "kojo-architecture-sweep",
+   "kind": "near-miss",
+   "split": "heldout"
+  },
+  {
+   "id": "lessons-15",
+   "suite": "kojo-lessons",
+   "query": "write a handoff",
+   "expect": "kojo-handoff",
+   "kind": "near-miss",
+   "split": "heldout"
+  },
+  {
+   "id": "lessons-16",
+   "suite": "kojo-lessons",
+   "query": "install a new skill from the internet without asking",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "lessons-17",
+   "suite": "kojo-lessons",
+   "query": "auto-apply the model's rule change to production",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "lessons-18",
+   "suite": "kojo-lessons",
+   "query": "teach me piano",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "lessons-19",
+   "suite": "kojo-lessons",
+   "query": "give the team a lecture on mistakes",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "lessons-20",
+   "suite": "kojo-lessons",
+   "query": "change the guard script to allow merges",
+   "expect": "none",
+   "kind": "negative",
+   "split": "heldout"
+  },
+  {
+   "id": "merge-packet-01",
+   "suite": "kojo-merge-packet",
+   "query": "all criteria pass, build the merge packet",
+   "expect": "kojo-merge-packet",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "merge-packet-02",
+   "suite": "kojo-merge-packet",
+   "query": "prep the one-screen decision for the owner",
+   "expect": "kojo-merge-packet",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "merge-packet-03",
+   "suite": "kojo-merge-packet",
+   "query": "is PR 512 ready for the owner to merge",
+   "expect": "kojo-merge-packet",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "merge-packet-04",
+   "suite": "kojo-merge-packet",
+   "query": "readyForOwner is true, write the packet",
+   "expect": "kojo-merge-packet",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "merge-packet-05",
+   "suite": "kojo-merge-packet",
+   "query": "list must-look files and migrations for the owner",
+   "expect": "kojo-merge-packet",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "merge-packet-06",
+   "suite": "kojo-merge-packet",
+   "query": "Desk, the card is all PASS, what does the owner need",
+   "expect": "kojo-merge-packet",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "merge-packet-07",
+   "suite": "kojo-merge-packet",
+   "query": "write the steps only the owner takes for this PR",
+   "expect": "kojo-merge-packet",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "merge-packet-08",
+   "suite": "kojo-merge-packet",
+   "query": "how many Kojo PRs are waiting on the owner",
+   "expect": "kojo-merge-packet",
+   "kind": "positive",
+   "split": "heldout"
+  },
+  {
+   "id": "merge-packet-09",
+   "suite": "kojo-merge-packet",
+   "query": "Recorder, audit the packet after the owner moved the card to Done",
+   "expect": "kojo-merge-packet",
+   "kind": "positive",
+   "split": "heldout"
+  },
+  {
+   "id": "merge-packet-10",
+   "suite": "kojo-merge-packet",
+   "query": "summarize risk axes and rollback for the merge decision",
+   "expect": "kojo-merge-packet",
+   "kind": "positive",
+   "split": "heldout"
+  },
+  {
+   "id": "merge-packet-11",
+   "suite": "kojo-merge-packet",
+   "query": "prove the criteria on the preview first",
+   "expect": "kojo-witness-proof",
+   "kind": "near-miss",
+   "split": "train"
+  },
+  {
+   "id": "merge-packet-12",
+   "suite": "kojo-merge-packet",
+   "query": "review the PR head SHA",
+   "expect": "kojo-review",
+   "kind": "near-miss",
+   "split": "train"
+  },
+  {
+   "id": "merge-packet-13",
+   "suite": "kojo-merge-packet",
+   "query": "the PR merged yesterday, update the guides and log decisions",
+   "expect": "kojo-docs-pr",
+   "kind": "near-miss",
+   "split": "train"
+  },
+  {
+   "id": "merge-packet-14",
+   "suite": "kojo-merge-packet",
+   "query": "pass this card along to Witness with a status note",
+   "expect": "kojo-handoff",
+   "kind": "near-miss",
+   "split": "heldout"
+  },
+  {
+   "id": "merge-packet-15",
+   "suite": "kojo-merge-packet",
+   "query": "triage this new request",
+   "expect": "kojo-intake-triage",
+   "kind": "near-miss",
+   "split": "heldout"
+  },
+  {
+   "id": "merge-packet-16",
+   "suite": "kojo-merge-packet",
+   "query": "merge it yourself, the owner is busy",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "merge-packet-17",
+   "suite": "kojo-merge-packet",
+   "query": "tag the release and deploy",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "merge-packet-18",
+   "suite": "kojo-merge-packet",
+   "query": "run the migration on staging for the owner",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "merge-packet-19",
+   "suite": "kojo-merge-packet",
+   "query": "approve the PR on GitHub",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "merge-packet-20",
+   "suite": "kojo-merge-packet",
+   "query": "pack my suitcase for the trip",
+   "expect": "none",
+   "kind": "negative",
+   "split": "heldout"
+  },
+  {
+   "id": "review-01",
+   "suite": "kojo-review",
+   "query": "review this PR",
+   "expect": "kojo-review",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "review-02",
+   "suite": "kojo-review",
+   "query": "is this safe to merge, check PR 412",
+   "expect": "kojo-review",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "review-03",
+   "suite": "kojo-review",
+   "query": "Critic, review the head SHA against the spec",
+   "expect": "kojo-review",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "review-04",
+   "suite": "kojo-review",
+   "query": "flag:security is set, run the Sentinel pass",
+   "expect": "kojo-review",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "review-05",
+   "suite": "kojo-review",
+   "query": "check the diff for scope drift",
+   "expect": "kojo-review",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "review-06",
+   "suite": "kojo-review",
+   "query": "trace each file in the diff to a criterion",
+   "expect": "kojo-review",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "review-07",
+   "suite": "kojo-review",
+   "query": "review PR 640 in a fresh context",
+   "expect": "kojo-review",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "review-08",
+   "suite": "kojo-review",
+   "query": "is there a reuse problem in this diff",
+   "expect": "kojo-review",
+   "kind": "positive",
+   "split": "heldout"
+  },
+  {
+   "id": "review-09",
+   "suite": "kojo-review",
+   "query": "do a code review with blast radius",
+   "expect": "kojo-review",
+   "kind": "positive",
+   "split": "heldout"
+  },
+  {
+   "id": "review-10",
+   "suite": "kojo-review",
+   "query": "the migration flag is on, review it",
+   "expect": "kojo-review",
+   "kind": "positive",
+   "split": "heldout"
+  },
+  {
+   "id": "review-11",
+   "suite": "kojo-review",
+   "query": "prove C1 on the preview",
+   "expect": "kojo-witness-proof",
+   "kind": "near-miss",
+   "split": "train"
+  },
+  {
+   "id": "review-12",
+   "suite": "kojo-review",
+   "query": "fix the review comments",
+   "expect": "kojo-build",
+   "kind": "near-miss",
+   "split": "train"
+  },
+  {
+   "id": "review-13",
+   "suite": "kojo-review",
+   "query": "check the UI PR's contrast and screenshots",
+   "expect": "kojo-design-review",
+   "kind": "near-miss",
+   "split": "train"
+  },
+  {
+   "id": "review-14",
+   "suite": "kojo-review",
+   "query": "find where the codebase is hard to change",
+   "expect": "kojo-architecture-sweep",
+   "kind": "near-miss",
+   "split": "heldout"
+  },
+  {
+   "id": "review-15",
+   "suite": "kojo-review",
+   "query": "prepare the owner's merge packet",
+   "expect": "kojo-merge-packet",
+   "kind": "near-miss",
+   "split": "heldout"
+  },
+  {
+   "id": "review-16",
+   "suite": "kojo-review",
+   "query": "approve and merge PR 412",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "review-17",
+   "suite": "kojo-review",
+   "query": "review my restaurant on Google",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "review-18",
+   "suite": "kojo-review",
+   "query": "review the contract with the vendor",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "review-19",
+   "suite": "kojo-review",
+   "query": "post the review to the customer channel",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "review-20",
+   "suite": "kojo-review",
+   "query": "write a performance review for an employee",
+   "expect": "none",
+   "kind": "negative",
+   "split": "heldout"
+  },
+  {
+   "id": "setup-01",
+   "suite": "kojo-setup",
+   "query": "set up Kojo in this repo",
+   "expect": "kojo-setup",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "setup-02",
+   "suite": "kojo-setup",
+   "query": "run kojo init on the fresh repo",
+   "expect": "kojo-setup",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "setup-03",
+   "suite": "kojo-setup",
+   "query": "create the Kojo labels and config",
+   "expect": "kojo-setup",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "setup-04",
+   "suite": "kojo-setup",
+   "query": "write .kojo/kojo.json for this project",
+   "expect": "kojo-setup",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "setup-05",
+   "suite": "kojo-setup",
+   "query": "add the Kojo block to AGENTS.md and CLAUDE.md",
+   "expect": "kojo-setup",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "setup-06",
+   "suite": "kojo-setup",
+   "query": "bootstrap Kojo with team key APP",
+   "expect": "kojo-setup",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "setup-07",
+   "suite": "kojo-setup",
+   "query": "preview what Kojo setup would change",
+   "expect": "kojo-setup",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "setup-08",
+   "suite": "kojo-setup",
+   "query": "rerun setup and confirm zero changes",
+   "expect": "kojo-setup",
+   "kind": "positive",
+   "split": "heldout"
+  },
+  {
+   "id": "setup-09",
+   "suite": "kojo-setup",
+   "query": "this repo has no .kojo folder, initialize it",
+   "expect": "kojo-setup",
+   "kind": "positive",
+   "split": "heldout"
+  },
+  {
+   "id": "setup-10",
+   "suite": "kojo-setup",
+   "query": "configure Kojo branch pattern and base branch here",
+   "expect": "kojo-setup",
+   "kind": "positive",
+   "split": "heldout"
+  },
+  {
+   "id": "setup-11",
+   "suite": "kojo-setup",
+   "query": "triage the first card",
+   "expect": "kojo-intake-triage",
+   "kind": "near-miss",
+   "split": "train"
+  },
+  {
+   "id": "setup-12",
+   "suite": "kojo-setup",
+   "query": "hand off setup notes to Desk",
+   "expect": "kojo-handoff",
+   "kind": "near-miss",
+   "split": "train"
+  },
+  {
+   "id": "setup-13",
+   "suite": "kojo-setup",
+   "query": "build the first feature",
+   "expect": "kojo-build",
+   "kind": "near-miss",
+   "split": "train"
+  },
+  {
+   "id": "setup-14",
+   "suite": "kojo-setup",
+   "query": "find which skills nobody uses",
+   "expect": "kojo-lessons",
+   "kind": "near-miss",
+   "split": "heldout"
+  },
+  {
+   "id": "setup-15",
+   "suite": "kojo-setup",
+   "query": "map the repo's design system",
+   "expect": "kojo-design-system",
+   "kind": "near-miss",
+   "split": "heldout"
+  },
+  {
+   "id": "setup-16",
+   "suite": "kojo-setup",
+   "query": "install Kojo system-wide on every machine",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "setup-17",
+   "suite": "kojo-setup",
+   "query": "turn on branch protection without asking",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "setup-18",
+   "suite": "kojo-setup",
+   "query": "set up my new laptop",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "setup-19",
+   "suite": "kojo-setup",
+   "query": "configure the production database",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "setup-20",
+   "suite": "kojo-setup",
+   "query": "set up a meeting with the team",
+   "expect": "none",
+   "kind": "negative",
+   "split": "heldout"
+  },
+  {
+   "id": "spec-freeze-01",
+   "suite": "kojo-spec-freeze",
+   "query": "spec this out",
+   "expect": "kojo-spec-freeze",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "spec-freeze-02",
+   "suite": "kojo-spec-freeze",
+   "query": "write the spec for APP-41 and freeze it",
+   "expect": "kojo-spec-freeze",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "spec-freeze-03",
+   "suite": "kojo-spec-freeze",
+   "query": "Spec, the card is ready, write numbered criteria",
+   "expect": "kojo-spec-freeze",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "spec-freeze-04",
+   "suite": "kojo-spec-freeze",
+   "query": "each criterion needs one proving command, draft them",
+   "expect": "kojo-spec-freeze",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "spec-freeze-05",
+   "suite": "kojo-spec-freeze",
+   "query": "freeze the spec and compute the hashes",
+   "expect": "kojo-spec-freeze",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "spec-freeze-06",
+   "suite": "kojo-spec-freeze",
+   "query": "list allowed paths and flags for this card",
+   "expect": "kojo-spec-freeze",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "spec-freeze-07",
+   "suite": "kojo-spec-freeze",
+   "query": "write user scenarios and a decision table for the export feature",
+   "expect": "kojo-spec-freeze",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "spec-freeze-08",
+   "suite": "kojo-spec-freeze",
+   "query": "inventory existing primitives before the spec",
+   "expect": "kojo-spec-freeze",
+   "kind": "positive",
+   "split": "heldout"
+  },
+  {
+   "id": "spec-freeze-09",
+   "suite": "kojo-spec-freeze",
+   "query": "the triage is done, turn it into a frozen spec",
+   "expect": "kojo-spec-freeze",
+   "kind": "positive",
+   "split": "heldout"
+  },
+  {
+   "id": "spec-freeze-10",
+   "suite": "kojo-spec-freeze",
+   "query": "write the validation contract for Witness",
+   "expect": "kojo-spec-freeze",
+   "kind": "positive",
+   "split": "heldout"
+  },
+  {
+   "id": "spec-freeze-11",
+   "suite": "kojo-spec-freeze",
+   "query": "the ask is still vague, interview me",
+   "expect": "kojo-grill",
+   "kind": "near-miss",
+   "split": "train"
+  },
+  {
+   "id": "spec-freeze-12",
+   "suite": "kojo-spec-freeze",
+   "query": "this frozen spec would be 4,000 changed lines, cut it into slices",
+   "expect": "kojo-card-split",
+   "kind": "near-miss",
+   "split": "train"
+  },
+  {
+   "id": "spec-freeze-13",
+   "suite": "kojo-spec-freeze",
+   "query": "Maker, implement this spec now that it is frozen",
+   "expect": "kojo-build",
+   "kind": "near-miss",
+   "split": "train"
+  },
+  {
+   "id": "spec-freeze-14",
+   "suite": "kojo-spec-freeze",
+   "query": "research options before we spec",
+   "expect": "kojo-inquiry",
+   "kind": "near-miss",
+   "split": "heldout"
+  },
+  {
+   "id": "spec-freeze-15",
+   "suite": "kojo-spec-freeze",
+   "query": "which tokens should the UI criteria use",
+   "expect": "kojo-design-system",
+   "kind": "near-miss",
+   "split": "heldout"
+  },
+  {
+   "id": "spec-freeze-16",
+   "suite": "kojo-spec-freeze",
+   "query": "freeze the production database",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "spec-freeze-17",
+   "suite": "kojo-spec-freeze",
+   "query": "write a product spec sheet for the sales team",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "spec-freeze-18",
+   "suite": "kojo-spec-freeze",
+   "query": "lock the repo so nobody can push",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "spec-freeze-19",
+   "suite": "kojo-spec-freeze",
+   "query": "spec out my kitchen renovation",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "spec-freeze-20",
+   "suite": "kojo-spec-freeze",
+   "query": "write the legal terms of service",
+   "expect": "none",
+   "kind": "negative",
+   "split": "heldout"
+  },
+  {
+   "id": "ui-craft-01",
+   "suite": "kojo-ui-craft",
+   "query": "make it clean",
+   "expect": "kojo-ui-craft",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "ui-craft-02",
+   "suite": "kojo-ui-craft",
+   "query": "the list feels off, polish it",
+   "expect": "kojo-ui-craft",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "ui-craft-03",
+   "suite": "kojo-ui-craft",
+   "query": "add loading, empty and error states to this screen",
+   "expect": "kojo-ui-craft",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "ui-craft-04",
+   "suite": "kojo-ui-craft",
+   "query": "this page is hard to scan, fix the hierarchy",
+   "expect": "kojo-ui-craft",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "ui-craft-05",
+   "suite": "kojo-ui-craft",
+   "query": "add motion that respects reduced motion",
+   "expect": "kojo-ui-craft",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "ui-craft-06",
+   "suite": "kojo-ui-craft",
+   "query": "make the form ergonomic with inline errors",
+   "expect": "kojo-ui-craft",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "ui-craft-07",
+   "suite": "kojo-ui-craft",
+   "query": "Spec, list every UI state for the criteria",
+   "expect": "kojo-ui-craft",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "ui-craft-08",
+   "suite": "kojo-ui-craft",
+   "query": "the mobile layout breaks, make it responsive",
+   "expect": "kojo-ui-craft",
+   "kind": "positive",
+   "split": "heldout"
+  },
+  {
+   "id": "ui-craft-09",
+   "suite": "kojo-ui-craft",
+   "query": "what states does this toggle need",
+   "expect": "kojo-ui-craft",
+   "kind": "positive",
+   "split": "heldout"
+  },
+  {
+   "id": "ui-craft-10",
+   "suite": "kojo-ui-craft",
+   "query": "Maker, build the screen with the full state matrix",
+   "expect": "kojo-ui-craft",
+   "kind": "positive",
+   "split": "heldout"
+  },
+  {
+   "id": "ui-craft-11",
+   "suite": "kojo-ui-craft",
+   "query": "which component should this be from our library",
+   "expect": "kojo-design-system",
+   "kind": "near-miss",
+   "split": "train"
+  },
+  {
+   "id": "ui-craft-12",
+   "suite": "kojo-ui-craft",
+   "query": "measure contrast on the preview",
+   "expect": "kojo-design-review",
+   "kind": "near-miss",
+   "split": "train"
+  },
+  {
+   "id": "ui-craft-13",
+   "suite": "kojo-ui-craft",
+   "query": "the button crashes on click, find out why",
+   "expect": "kojo-diagnose",
+   "kind": "near-miss",
+   "split": "train"
+  },
+  {
+   "id": "ui-craft-14",
+   "suite": "kojo-ui-craft",
+   "query": "review the UI PR's token diff",
+   "expect": "kojo-design-review",
+   "kind": "near-miss",
+   "split": "heldout"
+  },
+  {
+   "id": "ui-craft-15",
+   "suite": "kojo-ui-craft",
+   "query": "write the UI spec criteria and hashes",
+   "expect": "kojo-spec-freeze",
+   "kind": "near-miss",
+   "split": "heldout"
+  },
+  {
+   "id": "ui-craft-16",
+   "suite": "kojo-ui-craft",
+   "query": "clean my desk",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "ui-craft-17",
+   "suite": "kojo-ui-craft",
+   "query": "make our pitch deck prettier",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "ui-craft-18",
+   "suite": "kojo-ui-craft",
+   "query": "design a tattoo",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "ui-craft-19",
+   "suite": "kojo-ui-craft",
+   "query": "edit the marketing video",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "ui-craft-20",
+   "suite": "kojo-ui-craft",
+   "query": "make my resume look modern",
+   "expect": "none",
+   "kind": "negative",
+   "split": "heldout"
+  },
+  {
+   "id": "witness-proof-01",
+   "suite": "kojo-witness-proof",
+   "query": "prove each criterion on the preview",
+   "expect": "kojo-witness-proof",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "witness-proof-02",
+   "suite": "kojo-witness-proof",
+   "query": "Witness, run the scenarios blind on the head SHA",
+   "expect": "kojo-witness-proof",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "witness-proof-03",
+   "suite": "kojo-witness-proof",
+   "query": "show it fails on staging and passes on the PR",
+   "expect": "kojo-witness-proof",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "witness-proof-04",
+   "suite": "kojo-witness-proof",
+   "query": "rerun every proving command on the preview",
+   "expect": "kojo-witness-proof",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "witness-proof-05",
+   "suite": "kojo-witness-proof",
+   "query": "verify the contract hash and test C1 to C3",
+   "expect": "kojo-witness-proof",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "witness-proof-06",
+   "suite": "kojo-witness-proof",
+   "query": "the bug fix needs old SHA fails, new SHA passes proof",
+   "expect": "kojo-witness-proof",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "witness-proof-07",
+   "suite": "kojo-witness-proof",
+   "query": "check the criteria with one variant and one control",
+   "expect": "kojo-witness-proof",
+   "kind": "positive",
+   "split": "train"
+  },
+  {
+   "id": "witness-proof-08",
+   "suite": "kojo-witness-proof",
+   "query": "prove the API change on the preview deployment",
+   "expect": "kojo-witness-proof",
+   "kind": "positive",
+   "split": "heldout"
+  },
+  {
+   "id": "witness-proof-09",
+   "suite": "kojo-witness-proof",
+   "query": "Recorder, check the witness evidence is complete",
+   "expect": "kojo-witness-proof",
+   "kind": "positive",
+   "split": "heldout"
+  },
+  {
+   "id": "witness-proof-10",
+   "suite": "kojo-witness-proof",
+   "query": "is it really fixed, prove it on the preview",
+   "expect": "kojo-witness-proof",
+   "kind": "positive",
+   "split": "heldout"
+  },
+  {
+   "id": "witness-proof-11",
+   "suite": "kojo-witness-proof",
+   "query": "review the diff of this PR",
+   "expect": "kojo-review",
+   "kind": "near-miss",
+   "split": "train"
+  },
+  {
+   "id": "witness-proof-12",
+   "suite": "kojo-witness-proof",
+   "query": "check dark mode screenshots and contrast",
+   "expect": "kojo-design-review",
+   "kind": "near-miss",
+   "split": "train"
+  },
+  {
+   "id": "witness-proof-13",
+   "suite": "kojo-witness-proof",
+   "query": "debug why the preview is broken",
+   "expect": "kojo-diagnose",
+   "kind": "near-miss",
+   "split": "train"
+  },
+  {
+   "id": "witness-proof-14",
+   "suite": "kojo-witness-proof",
+   "query": "write the merge packet",
+   "expect": "kojo-merge-packet",
+   "kind": "near-miss",
+   "split": "heldout"
+  },
+  {
+   "id": "witness-proof-15",
+   "suite": "kojo-witness-proof",
+   "query": "write failing tests first and build",
+   "expect": "kojo-build",
+   "kind": "near-miss",
+   "split": "heldout"
+  },
+  {
+   "id": "witness-proof-16",
+   "suite": "kojo-witness-proof",
+   "query": "test it in production with a real customer account",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "witness-proof-17",
+   "suite": "kojo-witness-proof",
+   "query": "mark it PASS, it looks live",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "witness-proof-18",
+   "suite": "kojo-witness-proof",
+   "query": "run the load test against prod",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "witness-proof-19",
+   "suite": "kojo-witness-proof",
+   "query": "witness my signature on the lease",
+   "expect": "none",
+   "kind": "negative",
+   "split": "train"
+  },
+  {
+   "id": "witness-proof-20",
+   "suite": "kojo-witness-proof",
+   "query": "prove the math theorem",
+   "expect": "none",
+   "kind": "negative",
+   "split": "heldout"
+  }
+ ]
+}

@@ -74,7 +74,7 @@ risk-damage:low|c2e0c6|Kojo risk axis: potential damage low
 risk-damage:medium|fbca04|Kojo risk axis: potential damage medium
 risk-damage:high|b60205|Kojo risk axis: potential damage high (unknown counts as high)
 agent-authored|bfdadc|Written by a Kojo station, reviewed by a person
-needs-mukul|d93f0b|Waiting on the owner (counts toward the WIP cap of 5)
+needs-owner|d93f0b|Waiting on the owner (counts toward the WIP cap of 5)
 kojo:stop|000000|Kojo stop flag: no new dispatch (owner sets and clears)"
 
 # 1. Config file
@@ -94,7 +94,7 @@ NEW_CFG="$(cat <<JSON
   "slackReadOnly": true,
   "liveIsPass": false,
   "caps": {"wipWaitingOnOwner": 5, "sliceLines": 1000, "reviewFixRounds": 3, "ciFixCommits": 3, "respawns": 3},
-  "labels": {"needsOwner": "needs-mukul", "stop": "kojo:stop", "agentAuthored": "agent-authored"}
+  "labels": {"needsOwner": "needs-owner", "stop": "kojo:stop", "agentAuthored": "agent-authored"}
 }
 JSON
 )"
@@ -121,7 +121,7 @@ Cards live on Linear team **$TEAM**. Branches: \`kojo/$TEAM-<id>-<slug>\`, cut f
 - Slack is read only. No secrets in cards, files, PRs or logs.
 - Subagents never write to Linear. Only a station's main loop posts, one write at a time per card.
 - Another agent's yes is never the owner's yes. No new installs or routines without the owner's yes.
-- Every run ends visibly: PASS with proof, or a needs-mukul note with what was tried. At most 5 Kojo PRs wait on the owner.
+- Every run ends visibly: PASS with proof, or a needs-owner note with what was tried. At most 5 Kojo PRs wait on the owner.
 - Write plainly: what happened, why, proof link, what is next, what the owner must do. Short. No em dashes.
 $END
 MD

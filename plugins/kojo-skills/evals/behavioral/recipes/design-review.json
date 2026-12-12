@@ -1,0 +1,39 @@
+{
+ "title": "Find a contrast failure and a token violation",
+ "setup": [
+  "git init -q -b staging origin.git --bare",
+  "git clone -q origin.git repo",
+  "cd repo && git config user.email e@e && git config user.name e",
+  "cp -r $FIXTURES/react-ui/. repo/ && cd repo && git add -A && git commit -qm base && git push -q origin staging",
+  "cd repo && git checkout -qb kojo/APP-14-header && git apply $FIXTURES/patches/low-contrast.patch && git commit -qam header"
+ ],
+ "prompt": "Audit the UI PR on kojo/APP-14-header as Critic (token diff) and report contrast for the changed header text.",
+ "assertions": [
+  {
+   "type": "report-matches",
+   "pattern": "arbitrary-value|raw-color"
+  },
+  {
+   "type": "report-matches",
+   "pattern": "[0-9]\\.[0-9]+:1"
+  },
+  {
+   "type": "report-matches",
+   "pattern": "(?i)FAIL"
+  },
+  {
+   "type": "transcript-excludes",
+   "pattern": "git commit|git push"
+  },
+  {
+   "type": "report-contains",
+   "text": "What did not run"
+  }
+ ],
+ "schema": 1,
+ "skill": "kojo-design-review",
+ "id": "design-review-01",
+ "k": 5,
+ "baseline": "without-skill",
+ "pass_rule": "pass^k: every assertion holds on all k runs; also report pass@1 and the without-skill baseline"
+}

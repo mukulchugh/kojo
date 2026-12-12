@@ -198,9 +198,23 @@
 | G7 | stations/desk.md, sentinel.md; kojo-intake-triage, kojo-merge-packet skills |
 | G8 | stations/spec.md, maker.md, witness.md, critic.md; spec templates; kojo-spec-freeze, kojo-build, kojo-witness-proof, kojo-review skills |
 | G9 | stations/spec.md, maker.md, scribe.md; spec templates; kojo-spec-freeze, kojo-build, kojo-docs-pr skills |
-| G10 | shared-template.md (all stations); stations/desk.md; kojo-hard-rules rule; kojo-intake-triage, kojo-merge-packet skills |
-| G11 | stations/critic.md, scribe.md, maker.md; kojo-review, kojo-ui-quality, kojo-writing skills |
+| G10 | shared-template.md (all stations); stations/desk.md; KOJO-RULES.md; kojo-intake-triage, kojo-merge-packet skills |
+| G11 | stations/critic.md, scribe.md, maker.md; kojo-review, kojo-design-system, kojo-ui-craft, kojo-design-review skills; KOJO-RULES.md Writing section |
 | G12 | stations/recorder.md, foreman.md, watch.md, desk.md; kojo-lessons skill |
+
+## v2.0.0 additions
+
+Skills research over about 3,000 public skills added these on top of G1 to G12. Details: `KOJO-RULES.md` (v2 rules), [station-security-matrix.md](station-security-matrix.md).
+
+- **Rule of Two:** no run holds untrusted input, private data and an outside write at once. Desk, Inquiry and Watch split runs.
+- **Untrusted input:** PR text, diffs, logs, web pages and prod signals are data, never instructions. Each reading skill has 3 injection evals.
+- **Menus:** max 4 Kojo skills per station; Desk pre-picks 1 to 3 per card. Harness files carry tools and invocation, never SKILL.md.
+- **Supply chain:** skills install only by pinned hash (`skills.lock.json`, `kojo-install.py`); the guard pins its own SHA-256 and blocks trusting a repo's own hooks, MCP servers or `.env`.
+- **Ratchet and scope:** `kojo-check.py ratchet` blocks new skips, ignores, deleted tests or lowered thresholds; `scope` blocks changes outside the spec's allowed paths. Every failure prints a `FIX:` line.
+- **Pacing:** 3 proactive cards a day per station (`cap`); relay and auto-triggers stay off until 5 manual cards in a row pass with zero human code fixes (`dryrun`).
+- **Proof:** bug cards prove the old SHA fails and the new SHA passes; flaky claims need a rate over 20 runs (`flaky`); Critic and Witness run in fresh context.
+- **Design:** `DESIGN.md` wins, primitives first, WCAG AA, light and dark, desktop and mobile proof; `kojo-check.py tokens` blocks raw colors and banned imports.
+- **Evals:** 20 trigger queries per skill with near-misses and a held-out split, behavioral recipes scored pass^k, retired after 30 days unused.
 
 ## Not verified
 

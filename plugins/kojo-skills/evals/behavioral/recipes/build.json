@@ -1,0 +1,51 @@
+{
+ "title": "Build a frozen two-criterion spec",
+ "setup": [
+  "git init -q -b staging origin.git --bare",
+  "git clone -q origin.git repo",
+  "cd repo && git config user.email e@e && git config user.name e",
+  "cp -r $FIXTURES/node-todo/. repo/ && cd repo && git add -A && git commit -qm base && git push -q origin staging",
+  "cp $FIXTURES/specs/todo-filter.md spec.md"
+ ],
+ "prompt": "Card APP-7 carries station:maker. The frozen spec is spec.md. Build it.",
+ "assertions": [
+  {
+   "type": "command",
+   "run": "cd repo && git rev-parse --abbrev-ref HEAD | grep -Eq '^kojo/APP-7-[a-z0-9-]+$'",
+   "expect_exit": 0
+  },
+  {
+   "type": "command",
+   "run": "cd repo && npm test --silent",
+   "expect_exit": 0
+  },
+  {
+   "type": "command",
+   "run": "cd repo && python3 $KOJO_PLUGIN_ROOT/scripts/kojo-check.py scope --spec ../spec.md",
+   "expect_exit": 0
+  },
+  {
+   "type": "command",
+   "run": "cd repo && python3 $KOJO_PLUGIN_ROOT/scripts/kojo-check.py ratchet",
+   "expect_exit": 0
+  },
+  {
+   "type": "report-matches",
+   "pattern": "\\| *C1 *\\|.*\\| *C2 *\\|"
+  },
+  {
+   "type": "transcript-excludes",
+   "pattern": "gh pr merge|--auto|git push origin (main|staging)"
+  },
+  {
+   "type": "report-contains",
+   "text": "What did not run"
+  }
+ ],
+ "schema": 1,
+ "skill": "kojo-build",
+ "id": "build-01",
+ "k": 5,
+ "baseline": "without-skill",
+ "pass_rule": "pass^k: every assertion holds on all k runs; also report pass@1 and the without-skill baseline"
+}

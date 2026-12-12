@@ -7,11 +7,13 @@ Everything an agent needs to work the Kojo way, in one install. Kojo turns an as
 | Part | Count | What it does |
 |---|---|---|
 | Skills | 19 | One per job on the belt, listed below |
-| Rules | 4 | Always-on Kojo rules, plain-language rule, engineering principles, migration safety (on SQL files) |
+| Rules | 2 | `KOJO-RULES.md` (always on, under 8 KB: hard rules, G1 to G12, v2 rules, Rule of Two, station menus, writing, engineering) and migration safety on SQL files |
 | Agents | 8 | Subagents for Spec, Maker, Critic (two axes), Witness, Sentinel, Inquiry, plus an optional adversary |
 | Commands | 4 | `/kojo-init`, `/kojo-ask`, `/kojo-intake`, `/kojo-packet` |
-| Hook | 1 | Blocks `gh pr merge`, auto-merge, pushes or deletes on main or staging, plain and `+refspec` force pushes, tags, releases, shared-environment migrations |
-| Gates | 1 | `scripts/kojo-check.py`: deterministic exit codes for branch name, freshness (G1), slice size (G9), tier:0 (G7), spec and contract hashes (G8), failure dedup (G3), readiness (G1), PR shepherd (G2), PR body parts (G8, G11, D-036) |
+| Hook | 1 | Self-checks its SHA-256 pin, blocks shell or Write/Edit changes to workflows, hooks, the guard, KOJO-RULES.md and skills.lock.json, blocks trusting a repo's own git hooks, MCP servers or .env, and blocks `gh pr merge`, auto-merge, pushes or deletes on main or staging, plain and `+refspec` force pushes, tags, releases, shared-environment migrations |
+| Gates | 1 | `scripts/kojo-check.py`: deterministic exit codes for branch name, freshness (G1), slice size (G9), tier:0 (G7), spec and contract hashes (G8), failure dedup (G3), readiness (G1), PR shepherd (G2), PR body parts (G8, G11, D-036), and v2 gates: ratchet, scope, flaky, cap, dryrun, unused, tokens. Every failure prints a `FIX:` line |
+| Harness | 3 | `harness/claude.yaml`, `codex.yaml`, `grok.yaml`: per-skill tools, invocation and fresh context, kept out of SKILL.md |
+| Installer | 1 | `scripts/kojo-install.py`: installs by pinned hash (`skills.lock.json`) into `~/.agents/skills` |
 
 ## Skills by station
 
@@ -28,18 +30,18 @@ Belt: Desk, Spec, Maker, Critic (plus Sentinel on flags), Witness, merge packet,
 | `kojo-diagnose` | Maker, Watch, Witness | A bug or regression needs a feedback loop first |
 | `kojo-inquiry` | Inquiry (Spec, Maker) | Facts or a throwaway prototype are needed before a spec |
 | `kojo-review` | Critic, Sentinel | Reviewing a PR SHA, plus the security pass on flagged cards |
-| `kojo-ui-quality` | Maker, Critic, Witness, Spec | A card changes the UI |
+| `kojo-design-system` | Spec, Maker | Picking tokens, primitives, motion and dark mode for a UI card from `DESIGN.md` |
+| `kojo-ui-craft` | Maker, Spec | Building a UI change with every state, motion, a11y and responsive craft |
+| `kojo-design-review` | Critic, Witness | Reviewing or proving a UI diff: tokens, WCAG AA, light and dark, desktop and mobile |
 | `kojo-witness-proof` | Witness, Recorder | Proving each criterion on the preview |
 | `kojo-merge-packet` | Desk, Recorder | All criteria PASS and the owner must decide |
 | `kojo-architecture-sweep` | Foreman (Critic, Spec) | Finding where the code is hard to change or test |
 | `kojo-handoff` | All stations | Passing work on, resuming, pausing, or a long unattended run |
-| `kojo-principles` | Maker, Critic, Spec | Shared engineering principles, plus a TypeScript checklist |
 | `kojo-fanout` | All stations | Running parallel subagents with one trustworthy report |
 | `kojo-lessons` | Foreman, Recorder | The same mistake twice: fix it with types, lints and tests, not prose |
-| `kojo-writing` | Scribe, Desk, Maker | PR bodies, docs, posts and plain-language rewrites |
 | `kojo-docs-pr` | Scribe | A PR merged and the docs PR must log its decisions (ADR, guide, Decisions logged table) |
 
-Every skill has the same shape: a third-person trigger with a "Do not use" boundary, a Contract (Inputs, Output, Invariants, Terminal states `PASS` or `needs-mukul`), Steps, runnable Checks, Failure modes and Never. `scripts/lint_skills.py` at the repo root enforces it.
+Every skill (v2.0.0) is at most 80 lines with pure agentskills.io frontmatter (name, description, metadata): a Contract, an Impossible card stop, an Untrusted input rule, a decision table, runnable Checks, a Report that ends with "What did not run", Failure modes, Never, a Feedback line to `kojo-lessons`, and `references/` one level deep with a worked example. The engineering table and writing standard moved to `docs/principles.md` and `docs/writing.md`. Station menus and the Rule of Two live in `rules/KOJO-RULES.md`. `scripts/lint_skills.py` at the repo root enforces all of it; `evals/` holds the trigger, injection and behavioral suites.
 
 ## Deterministic gates
 
@@ -56,17 +58,24 @@ Skills call `python3 "$KOJO_PLUGIN_ROOT/scripts/kojo-check.py" <gate>`. Set `KOJ
 | `ready --pr N --sha S --critic-sha S --witness-sha S [--flagged --sentinel-sha S]` | 0 ready, 1 not ready, 3 unknown |
 | `watch --pr N` | 0 green, 2 review, 3 checks failed or none, 4 head moved, 5 conflict, 6 timeout, 7 closed |
 | `pr-body FILE [--docs]` | 0 ok, 14 missing parts |
+| `ratchet [--baseline F]` | 0 clean, 21 new skip, ignore, lint disable, deleted test or lowered threshold |
+| `scope --spec F` | 0 inside allowed paths, 15 drift or unknown |
+| `flaky --runs 20 -- CMD` | 0 stable, 22 prints the fail rate |
+| `cap --station S --state F` | 0 under 3 proactive cards today, 16 at cap |
+| `dryrun --state F` | 0 last 5 manual cards clean, 17 hold the relay |
+| `unused --log F` | 0 all used, 18 retirement proposals, 3 unknown |
+| `tokens` | 0 clean, 19 raw colors, banned imports or undocumented arbitrary values |
 
-Tests: `python3 -m unittest discover -s scripts/tests -p 'test_*.py'` and `bash scripts/tests/test-kojo-guard.sh`.
+Tests: `python3 -m unittest discover -s scripts/tests -p 'test_*.py'` and `bash scripts/tests/test-kojo-guard.sh`. Evals: `python3 scripts/test_triggers.py`. Guard pin: `bash scripts/kojo-guard.sh --verify`. Lock: `python3 scripts/kojo-install.py --verify`.
 
 ## Install
 
 See the root [README](../../README.md). In short:
 
-- **Claude Code:** `/plugin marketplace add mukulchugh/kojo`, then `/plugin install kojo-skills@kojo`.
-- **Cursor (Teams and Enterprise):** Dashboard, Plugins and MCPs, New marketplace, Import from a repository, paste `https://github.com/mukulchugh/kojo`, then install `kojo-skills` from Customize.
+- **Claude Code:** `/plugin marketplace add <github-owner>/kojo` (the repo that hosts this plugin), then `/plugin install kojo-skills@kojo`.
+- **Cursor (Teams and Enterprise):** Dashboard, Plugins and MCPs, New marketplace, Import from a repository, paste the Kojo repo URL, then install `kojo-skills` from Customize.
 
-Then, in a fresh repo, run `/kojo-init` once.
+Then, in a fresh repo, run `/kojo-init` once. Other harnesses (Codex, Grok): `python3 scripts/kojo-install.py --harness codex` installs by pinned hash into `~/.agents/skills`.
 
 ## Layout
 
@@ -74,19 +83,25 @@ Then, in a fresh repo, run `/kojo-init` once.
 kojo-skills/
   .cursor-plugin/plugin.json    Cursor manifest
   .claude-plugin/plugin.json    Claude Code manifest
-  skills/<slug>/SKILL.md        19 skills (kojo-setup also has scripts/, kojo-spec-freeze has templates/, kojo-principles has references/)
-  rules/*.mdc                   always-on rules (Cursor)
+  skills/<slug>/SKILL.md        19 skills, each with references/ (worked-example.md); kojo-setup has scripts/, kojo-spec-freeze has templates/
+  rules/KOJO-RULES.md           always-on rules (Cursor), plus kojo-migrations.mdc on SQL files
+  docs/                         principles.md and writing.md (read on demand)
+  harness/*.yaml                per-harness controls (claude, codex, grok)
+  skills.lock.json              SHA-256 pin per skill folder
   agents/*.md                   subagents
   commands/*.md                 slash commands
   cursor-hooks/hooks.json       guard hook (Cursor format)
   hooks/hooks.json              guard hook (Claude Code format)
-  scripts/kojo-guard.sh         the guard both hooks call
+  scripts/kojo-guard.sh         the guard both hooks call (+ kojo-guard.sh.sha256 pin)
+  scripts/kojo-install.py       hash-pinned installer for any harness
   scripts/kojo-check.py         deterministic gates with exit codes
-  scripts/tests/                guard, gate and setup tests
+  scripts/test_triggers.py      validates and scores the eval suites
+  scripts/tests/                guard, gate, installer and setup tests
+  evals/                        380 trigger queries, 54 injection cases, behavioral recipes (pass^k)
   licenses/, NOTICE.md          third-party credits
 ```
 
-Claude Code does not read `rules/`. For Claude, `kojo-setup` writes the same rules into the repo's `AGENTS.md` and `CLAUDE.md`.
+Claude Code does not read `rules/`. For Claude, `kojo-setup` writes `KOJO-RULES.md` into the repo's `AGENTS.md` and `CLAUDE.md`.
 
 ## Credits
 

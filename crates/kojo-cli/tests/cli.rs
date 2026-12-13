@@ -1302,3 +1302,100 @@ fn install_every_harness() {
     );
     assert_eq!(bad.code, 2);
 }
+
+#[test]
+fn guard_cli_round3_newline_repros_are_denied() {
+    let d = repo_with_config(None);
+    for c in [
+        "gh pr \\\nmerge 5",
+        "git push origin HEAD:\\\nmain",
+        "true\nrm -rf .github/workflows",
+        "cd .github\nrm -rf workflows",
+    ] {
+        let input = serde_json::json!({"tool_input": {"command": c}}).to_string();
+        let r = kojo_in(d.path(), &["guard"], Some(&input));
+        assert_eq!(r.code, 2, "{c:?}: {}", r.out);
+        assert_eq!(r.json()["permission"], "deny", "{c:?}");
+    }
+}
+
+#[test]
+fn guard_cli_unreadable_stdin_is_denied() {
+    let d = repo_with_config(None);
+    let mut child = Command::new(bin())
+        .arg("guard")
+        .current_dir(d.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"{\"tool_input\":{\"command\":\"gh pr merge 5 \xff\xfe\"}}")
+        .unwrap();
+    let o = child.wait_with_output().unwrap();
+    assert_eq!(o.status.code(), Some(2));
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v["permission"], "deny");
+}
+
+#[test]
+fn gate_ready_needs_matching_station_and_distinct_sessions() {
+    let d = tempfile::tempdir().unwrap();
+    let sha = "b".repeat(40);
+    let snap = serde_json::json!({
+        "state": "open", "headSha": sha, "baseBranch": "staging", "behindBy": 0, "mergeable": "clean",
+        "checks": [{"name": "ci", "state": "pass"}], "unresolvedThreads": 0, "labels": []
+    });
+    write(d.path(), "snap.json", &snap.to_string());
+    let verdict = |gate: &str, station: &str, session: &str| {
+        serde_json::json!({"gate": gate, "sha": sha, "status": "pass", "exitCode": 0,
+            "actor": {"station": station, "session": session}})
+    };
+    let ready = |name: &str, v: Vec<Value>| {
+        write(d.path(), name, &Value::Array(v).to_string());
+        kojo(
+            d.path(),
+            &[
+                "check",
+                "ready",
+                "--snapshot",
+                "snap.json",
+                "--sha",
+                &sha,
+                "--base",
+                "staging",
+                "--verdicts",
+                name,
+            ],
+        )
+    };
+    let r = ready(
+        "ok.json",
+        vec![
+            verdict("critic", "critic", "s1"),
+            verdict("witness", "witness", "s2"),
+        ],
+    );
+    assert_eq!(r.code, 0, "{}", r.out);
+    let r = ready(
+        "mismatch.json",
+        vec![
+            verdict("critic", "maker", "s1"),
+            verdict("witness", "witness", "s2"),
+        ],
+    );
+    assert_eq!(r.code, 1, "gate critic with actor.station maker: {}", r.out);
+    let r = ready(
+        "shared.json",
+        vec![
+            verdict("critic", "critic", "s1"),
+            verdict("witness", "witness", "s1"),
+        ],
+    );
+    assert_eq!(r.code, 1, "one session for two gates: {}", r.out);
+    assert!(r.out.contains("share one session"), "{}", r.out);
+}

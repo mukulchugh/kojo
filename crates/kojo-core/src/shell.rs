@@ -447,12 +447,17 @@ fn expand(mut c: SimpleCmd, depth: usize, out: &mut Vec<SimpleCmd>) {
             continue;
         }
         if name == "env" {
-            if let Some(pos) = c
-                .argv
-                .iter()
-                .position(|w| w == "-S" || w == "--split-string")
-            {
-                if let Some(s) = c.argv.get(pos + 1).cloned() {
+            for (pos, w) in c.argv.iter().enumerate() {
+                let s = if w == "-S" || w == "--split-string" {
+                    c.argv.get(pos + 1).cloned()
+                } else if let Some(v) = w.strip_prefix("--split-string=") {
+                    Some(v.to_string())
+                } else if w.starts_with("-S") && w.len() > 2 {
+                    Some(w[2..].to_string())
+                } else {
+                    None
+                };
+                if let Some(s) = s {
                     parse_into(&s, depth + 1, out);
                 }
             }
@@ -480,11 +485,92 @@ fn expand(mut c: SimpleCmd, depth: usize, out: &mut Vec<SimpleCmd>) {
             }
         }
     }
+    nested_commands(&c, depth, out);
     if name == "eval" && c.argv.len() > 1 {
         parse_into(&c.argv[1..].join(" "), depth + 1, out);
     }
     if !c.argv.is_empty() || !c.redirects.is_empty() || !c.assigns.is_empty() {
         out.push(c);
+    }
+}
+
+/// Commands that another command runs: ssh's remote command, su/script -c, git rebase -x and
+/// --exec, git bisect run and git submodule foreach. Each is checked like a top-level command.
+fn nested_commands(c: &SimpleCmd, depth: usize, out: &mut Vec<SimpleCmd>) {
+    let rest: &[String] = c.argv.get(1..).unwrap_or(&[]);
+    match c.name() {
+        "ssh" => {
+            let takes = [
+                "-p", "-i", "-l", "-o", "-F", "-J", "-L", "-R", "-D", "-b", "-c", "-e", "-m", "-O",
+                "-Q", "-S", "-w", "-W", "-E", "-B", "-I",
+            ];
+            let mut i = 0;
+            while i < rest.len() && rest[i].starts_with('-') {
+                i += if takes.contains(&rest[i].as_str()) {
+                    2
+                } else {
+                    1
+                };
+            }
+            if i + 1 < rest.len() {
+                parse_into(&rest[i + 1..].join(" "), depth + 1, out);
+            }
+        }
+        "su" | "runuser" | "script" => {
+            for (i, w) in rest.iter().enumerate() {
+                if w == "-c" || w == "--command" {
+                    if let Some(s) = rest.get(i + 1) {
+                        parse_into(s, depth + 1, out);
+                    }
+                } else if let Some(s) = w.strip_prefix("--command=") {
+                    parse_into(s, depth + 1, out);
+                }
+            }
+        }
+        "git" => {
+            let g = git_call(&c.argv);
+            match g.sub.as_deref() {
+                Some("rebase") => {
+                    for (i, w) in g.args.iter().enumerate() {
+                        let v = if w == "-x" || w == "--exec" {
+                            g.args.get(i + 1).cloned()
+                        } else if let Some(v) = w.strip_prefix("--exec=") {
+                            Some(v.to_string())
+                        } else if w.starts_with("-x") && w.len() > 2 {
+                            Some(w[2..].to_string())
+                        } else {
+                            None
+                        };
+                        if let Some(v) = v {
+                            parse_into(&v, depth + 1, out);
+                        }
+                    }
+                }
+                Some("bisect") if g.args.first().map(String::as_str) == Some("run") => {
+                    if depth + 1 > MAX_DEPTH {
+                        out.push(marker("<too-deep>"));
+                    } else if g.args.len() > 1 {
+                        let inner = SimpleCmd {
+                            argv: g.args[1..].to_vec(),
+                            ..SimpleCmd::default()
+                        };
+                        expand(inner, depth + 1, out);
+                    }
+                }
+                Some("submodule") => {
+                    if let Some(p) = g.args.iter().position(|w| w == "foreach") {
+                        let cmd: Vec<&str> = g.args[p + 1..]
+                            .iter()
+                            .map(String::as_str)
+                            .filter(|w| *w != "--recursive")
+                            .collect();
+                        parse_into(&cmd.join(" "), depth + 1, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
     }
 }
 
@@ -597,49 +683,103 @@ pub fn merge_problem(c: &SimpleCmd) -> Option<&'static str> {
         {
             return Some("a CLI PR merge");
         }
-        if pos.contains(&"api") {
-            if rest.iter().any(|w| merge_endpoint(w) || merge_mutation(w)) {
-                return Some("an API merge");
-            }
-            if pos.contains(&"graphql")
-                && rest.iter().any(|w| {
-                    w.starts_with('@')
-                        || w.contains("=@")
-                        || *w == "--input"
-                        || w.starts_with("--input=")
-                })
-            {
-                return Some("a GraphQL call whose query comes from a file (it cannot be checked)");
-            }
+        // A GraphQL body from a file is an ask in host_write_problem.
+        if pos.contains(&"api") && rest.iter().any(|w| merge_endpoint(w) || merge_mutation(w)) {
+            return Some("an API merge");
         }
     }
-    if HTTP_CLIS.contains(&name) {
-        if rest.iter().any(|w| merge_endpoint(w) || merge_mutation(w)) {
-            return Some("an HTTP merge call");
-        }
-        if rest.iter().any(|w| w.contains("graphql"))
-            && rest.iter().any(|w| w.starts_with('@') || w.contains("=@"))
-        {
-            return Some("a GraphQL call whose body comes from a file (it cannot be checked)");
-        }
+    if HTTP_CLIS.contains(&name) && rest.iter().any(|w| merge_endpoint(w) || merge_mutation(w)) {
+        return Some("an HTTP merge call");
     }
     None
 }
 
-const INTERPRETERS: [&str; 7] = ["python", "python3", "node", "perl", "ruby", "bun", "deno"];
+/// A structural guard verdict that is not a plain deny.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Check {
+    Ask(&'static str),
+    Deny(&'static str),
+}
+
+/// Interpreters whose inline code the guard reads (for VCS calls and runtime-built names).
+const ANALYZED: [&str; 6] = ["python", "node", "perl", "ruby", "bun", "deno"];
+/// Interpreters the guard does not read: any inline code is an ask.
+const OPAQUE: [&str; 21] = [
+    "php",
+    "lua",
+    "luajit",
+    "osascript",
+    "rscript",
+    "r",
+    "pwsh",
+    "powershell",
+    "tclsh",
+    "wish",
+    "julia",
+    "swift",
+    "groovy",
+    "jshell",
+    "kotlin",
+    "expect",
+    "guile",
+    "racket",
+    "elixir",
+    "erl",
+    "scala",
+];
+const AWKS: [&str; 4] = ["awk", "gawk", "mawk", "nawk"];
+const CODE_FLAGS: [&str; 14] = [
+    "-c",
+    "-e",
+    "-E",
+    "-p",
+    "-pe",
+    "-ne",
+    "-le",
+    "-r",
+    "--eval",
+    "--print",
+    "-Command",
+    "-command",
+    "-EncodedCommand",
+    "-enc",
+];
+
+fn rx(cell: &'static std::sync::OnceLock<regex::Regex>, p: &str) -> &'static regex::Regex {
+    cell.get_or_init(|| regex::Regex::new(p).expect("static regex"))
+}
 
 fn code_rx() -> &'static regex::Regex {
     static R: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    R.get_or_init(|| {
-        regex::Regex::new(r"(?i)(\bgh\b|\bglab\b|git.{0,24}push|/merge|auto-?merge)")
-            .expect("static regex")
-    })
+    rx(
+        &R,
+        r"(?i)(\bgh\b|\bglab\b|\bhub\b|git.{0,24}(push|send-pack)|/merge|merge-upstream|/merges\b|auto-?merge|graphql)",
+    )
 }
 
-/// A shell that takes its commands from stdin (a pipe, `-s`, a here-string), so the guard
-/// cannot read them; or an interpreter whose inline code names a VCS CLI, a push or a merge.
+fn exec_rx() -> &'static regex::Regex {
+    static R: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    rx(
+        &R,
+        r"(?i)(system|popen|subprocess|child_process|\bexec|spawn|shell_exec|passthru|proc_open|\bos\.|runtime|do shell script|\x60)",
+    )
+}
+
+/// Signs that code builds a command or name at runtime (concatenation, hex, char codes, base64).
+fn obfuscation_rx() -> &'static regex::Regex {
+    static R: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    rx(
+        &R,
+        r#"(?i)(\\x[0-9a-f]{2}|\\u00[0-9a-f]{2}|chr\(|fromcharcode|fromhex|unhexlify|b64|base64|decode\(|\[::-1\]|reverse|['"]\s*\+\s*['"]|['"]\s*\.\s*['"]|['"]\s*\.\.\s*['"]|join\(|%c|sprintf|\.format\()"#,
+    )
+}
+
+/// Code the guard cannot read: a shell or at reading stdin, an opaque interpreter running
+/// inline code, awk calling system(), alias expansion, su -c or script -c, or analyzed
+/// inline code that names a VCS call or builds names at runtime.
 pub fn hidden_code_problem(c: &SimpleCmd) -> Option<&'static str> {
-    let name = c.name();
+    let name = c.name().to_ascii_lowercase();
+    let name = name.as_str();
     let rest: Vec<&str> = c.argv.iter().skip(1).map(String::as_str).collect();
     let here = |ops: &[&str]| c.redirects.iter().any(|r| ops.contains(&r.op.as_str()));
     if SHELLS.contains(&name) {
@@ -658,14 +798,54 @@ pub fn hidden_code_problem(c: &SimpleCmd) -> Option<&'static str> {
         }
         return None;
     }
-    if INTERPRETERS.iter().any(|i| name.starts_with(i)) {
-        let code_flags = [
-            "-c", "-e", "-E", "-p", "-pe", "-ne", "-le", "--eval", "--print",
-        ];
-        let mut text = String::new();
-        if let Some(pos) = rest.iter().position(|w| code_flags.contains(w)) {
-            text = rest[pos + 1..].join(" ");
+    match name {
+        "at" | "batch"
+            if !rest
+                .iter()
+                .any(|w| matches!(*w, "-l" | "-r" | "-d" | "-c" | "-q")) =>
+        {
+            return Some("at runs commands read from stdin later, so they cannot be checked")
         }
+        "crontab" if !rest.contains(&"-l") => {
+            return Some("crontab installs commands that run later, so they cannot be checked")
+        }
+        "shopt" if rest.contains(&"expand_aliases") => {
+            return Some("alias expansion hides what a command name runs")
+        }
+        "su" | "runuser" | "script"
+            if rest
+                .iter()
+                .any(|w| *w == "-c" || w.starts_with("--command")) =>
+        {
+            return Some("su -c and script -c run a command string through another shell")
+        }
+        _ => {}
+    }
+    let code_after_flag = || -> Option<String> {
+        rest.iter()
+            .position(|w| CODE_FLAGS.contains(w))
+            .map(|p| rest[p + 1..].join(" "))
+    };
+    if OPAQUE.contains(&name) || name.starts_with("php") || name.starts_with("lua") {
+        if code_after_flag().is_some() || here(&["<<<"]) {
+            return Some("an interpreter the guard does not read runs inline code");
+        }
+        return None;
+    }
+    if AWKS.contains(&name) {
+        let prog = rest
+            .iter()
+            .find(|w| !w.starts_with('-'))
+            .copied()
+            .unwrap_or("");
+        let l = prog.to_ascii_lowercase();
+        if l.contains("system") || l.contains("getline") || awk_pipe(prog) {
+            return Some("awk runs a command (system, getline or a pipe), so it cannot be checked");
+        }
+        return None;
+    }
+    if ANALYZED.iter().any(|i| name.starts_with(i)) {
+        let mut text = code_after_flag().unwrap_or_default();
         for r in c.redirects.iter().filter(|r| r.op == "<<<") {
             text.push(' ');
             text.push_str(&r.target);
@@ -675,33 +855,89 @@ pub fn hidden_code_problem(c: &SimpleCmd) -> Option<&'static str> {
                 "inline code mentions a VCS CLI, a push or a merge, so it cannot be checked",
             );
         }
+        if exec_rx().is_match(&text) && obfuscation_rx().is_match(&text) {
+            return Some("inline code runs a command whose name is built at runtime, so it cannot be checked");
+        }
     }
     None
+}
+
+fn awk_pipe(prog: &str) -> bool {
+    static R: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    rx(&R, r#"(print|printf)[^|]*\|\s*""#).is_match(prog)
+}
+
+/// gh alias set or import, and gh extension, add commands the guard cannot see.
+pub fn vcs_meta_problem(c: &SimpleCmd) -> Option<&'static str> {
+    if c.name() != "gh" {
+        return None;
+    }
+    let rest: Vec<&str> = c.argv.iter().skip(1).map(String::as_str).collect();
+    let pos = vcs_positionals(&rest);
+    match (pos.first().copied(), pos.get(1).copied()) {
+        (Some("alias"), Some("set" | "import")) => {
+            Some("gh alias set or import defines commands the guard cannot see. Ask the owner.")
+        }
+        (Some("extension" | "extensions" | "ext"), sub)
+            if !matches!(sub, Some("list" | "ls" | "search" | "browse")) =>
+        {
+            Some("gh extensions run code the guard cannot see. Ask the owner.")
+        }
+        _ => None,
+    }
 }
 
 fn is_branch_flag(w: &str) -> bool {
     matches!(w, "--base" | "-B" | "--target-branch" | "-b")
 }
 
-/// A PR create or edit whose base is main or master (or is not a plain branch name).
-/// The base is read from the split argv, so quotes, `--base=x`, `-Bx`, case and an
-/// `origin/` prefix do not hide it.
-pub fn base_problem(c: &SimpleCmd) -> Option<&'static str> {
-    if !VCS_CLIS.contains(&c.name()) {
+fn base_value(v: &str) -> Option<Check> {
+    if v.contains('$') {
+        return Some(Check::Ask(
+            "the PR base is a variable, so the guard cannot see it. Pass --base staging.",
+        ));
+    }
+    let mut v = v
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'')
+        .to_ascii_lowercase();
+    for p in ["refs/heads/", "remotes/", "origin/"] {
+        if let Some(s) = v.strip_prefix(p) {
+            v = s.to_string();
+        }
+    }
+    (v == "main" || v == "master").then_some(Check::Deny("PRs target staging, never main."))
+}
+
+/// A PR create or edit whose base is main or master, is not a plain branch name, is a variable,
+/// or (on create) is missing. Covers gh, glab (create, update), tea and hub pull-request.
+pub fn base_problem(c: &SimpleCmd) -> Option<Check> {
+    let name = c.name();
+    if !VCS_CLIS.contains(&name) {
         return None;
     }
     let rest: Vec<&str> = c.argv.iter().skip(1).map(String::as_str).collect();
     let pos = vcs_positionals(&rest);
-    if !pos
+    let hub_pr = name == "hub" && pos.first() == Some(&"pull-request");
+    let create = hub_pr
+        || pos
+            .windows(2)
+            .any(|w| matches!(w[0], "pr" | "mr" | "pulls") && w[1] == "create");
+    let edit = pos
         .windows(2)
-        .any(|w| matches!(w[0], "pr" | "mr") && matches!(w[1], "create" | "edit"))
-    {
+        .any(|w| matches!(w[0], "pr" | "mr" | "pulls") && matches!(w[1], "edit" | "update"));
+    if !create && !edit {
         return None;
     }
+    let strict_b = hub_pr || name == "glab";
+    let mut saw_base = false;
     for (i, w) in rest.iter().enumerate() {
         // (value, strict): strict flags are always the base, so a leading '-' is refused.
         let found: Option<(&str, bool)> = if is_branch_flag(w) {
-            Some((rest.get(i + 1).copied().unwrap_or(""), *w != "-b"))
+            Some((
+                rest.get(i + 1).copied().unwrap_or(""),
+                *w != "-b" || strict_b,
+            ))
         } else if let Some(v) = w
             .strip_prefix("--base=")
             .or_else(|| w.strip_prefix("--target-branch="))
@@ -711,109 +947,386 @@ pub fn base_problem(c: &SimpleCmd) -> Option<&'static str> {
             && !w.starts_with("--")
             && (w.starts_with("-B") || w.starts_with("-b"))
         {
-            Some((&w[2..], w.starts_with("-B")))
+            Some((&w[2..], w.starts_with("-B") || strict_b))
         } else {
             None
         };
         let Some((val, strict)) = found else { continue };
-        let mut v = val
-            .trim()
-            .trim_matches(|c| c == '"' || c == '\'')
-            .to_ascii_lowercase();
-        if strict && (v.is_empty() || v.starts_with('-')) {
-            return Some("the PR base value is not a plain branch name. Pass --base staging.");
+        if strict {
+            saw_base = true;
         }
-        for p in ["refs/heads/", "remotes/", "origin/"] {
-            if let Some(s) = v.strip_prefix(p) {
-                v = s.to_string();
+        let tv = val.trim().trim_matches(|c| c == '"' || c == '\'');
+        if strict && (tv.is_empty() || tv.starts_with('-')) {
+            return Some(Check::Deny(
+                "the PR base value is not a plain branch name. Pass --base staging.",
+            ));
+        }
+        if let Some(chk) = base_value(val) {
+            if strict || matches!(chk, Check::Deny(_)) {
+                return Some(chk);
             }
         }
-        if v == "main" || v == "master" {
-            return Some("PRs target staging, never main.");
+    }
+    if create && !saw_base {
+        return Some(Check::Ask(
+            "a PR without --base goes to the repo default branch. Pass --base staging.",
+        ));
+    }
+    None
+}
+
+fn git_host(w: &str) -> bool {
+    // API path shapes shared by the common git hosts; no host names in code.
+    let l = w.to_ascii_lowercase();
+    [
+        "/repos/",
+        "/orgs/",
+        "/user/",
+        "/api/v1/",
+        "/api/v3",
+        "/api/v4",
+        "/graphql",
+        "/projects/",
+        "/rest/api/",
+    ]
+    .iter()
+    .any(|p| l.contains(p))
+        || l.starts_with("repos/")
+        || l.starts_with("graphql")
+}
+
+/// API path of a URL or endpoint word: host and api/v3 or api/v4 prefixes dropped.
+fn api_path(w: &str) -> String {
+    let mut p = w.split(['?', '#']).next().unwrap_or(w).to_string();
+    if let Some(i) = p.find("://") {
+        p = p[i + 3..]
+            .split_once('/')
+            .map(|(_, r)| r)
+            .unwrap_or("")
+            .to_string();
+    }
+    let mut p = p.trim_matches('/').to_ascii_lowercase();
+    for pre in ["api/v3/", "api/v4/", "api/"] {
+        if let Some(s) = p.strip_prefix(pre) {
+            p = s.to_string();
+        }
+    }
+    p
+}
+
+const DENY_MUTATIONS: [&str; 12] = [
+    "createcommitonbranch",
+    "updateref",
+    "createref",
+    "deleteref",
+    "mergebranch",
+    "mergepullrequest",
+    "enablepullrequestautomerge",
+    "updatepullrequestbranch",
+    "createbranchprotectionrule",
+    "updatebranchprotectionrule",
+    "deletebranchprotectionrule",
+    "updaterepository",
+];
+const ALLOW_MUTATIONS: [&str; 6] = [
+    "addcomment",
+    "createissue",
+    "createpullrequest",
+    "addpullrequestreview",
+    "addpullrequestreviewcomment",
+    "addreaction",
+];
+
+fn graphql_check(body: &str) -> Option<Check> {
+    let l = body.to_ascii_lowercase();
+    if DENY_MUTATIONS.iter().any(|m| l.contains(m)) {
+        return Some(Check::Deny(
+            "this GraphQL mutation can move a branch or merge. Only the owner does this.",
+        ));
+    }
+    let at = l.find("mutation")?;
+    static R: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let names = rx(&R, r"([a-z_][a-z0-9_]*)\s*\(");
+    let tail = &l[at + "mutation".len()..];
+    let op_name = tail
+        .trim_start()
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .next()
+        .unwrap_or("");
+    let unknown = names
+        .captures_iter(tail)
+        .filter_map(|c| c.get(1).map(|m| m.as_str()))
+        .filter(|n| *n != op_name && *n != "mutation")
+        .any(|n| !ALLOW_MUTATIONS.contains(&n));
+    let any_allowed = ALLOW_MUTATIONS.iter().any(|m| tail.contains(m));
+    (unknown || !any_allowed).then_some(Check::Deny(
+        "GraphQL mutations are owner-only except comments, issues, reviews and creating a PR.",
+    ))
+}
+
+fn field_base(fields: &[String], keys: &[&str]) -> Option<Check> {
+    for f in fields {
+        for k in keys {
+            for key in [
+                format!("{k}="),
+                format!("\"{k}\":\""),
+                format!("\"{k}\": \""),
+            ] {
+                if let Some(i) = f.find(&key) {
+                    let v = f[i + key.len()..]
+                        .split(['"', '&', ' ', ','])
+                        .next()
+                        .unwrap_or("");
+                    if let Some(c) = base_value(v) {
+                        return Some(c);
+                    }
+                }
+            }
         }
     }
     None
 }
 
-fn aims_at_repo_state(w: &str) -> bool {
-    let l = w.to_ascii_lowercase();
-    l.contains("git/refs")
-        || l.contains("/contents")
-        || l.contains("/branches")
-        || l.contains("/releases")
+/// REST writes the guard allows: open a PR, open an issue, comment, review. A PR base of main
+/// or master is denied; a variable base is an ask.
+fn rest_allowed(path: &str, method: &str, fields: &[String]) -> Option<Check> {
+    let s: Vec<&str> = path.split('/').collect();
+    let num = |x: &str| !x.is_empty() && x.chars().all(|c| c.is_ascii_digit());
+    let deny = Some(Check::Deny(
+        "writes to the git host API are owner-only, except opening a PR or an issue and commenting.",
+    ));
+    if method != "POST" {
+        return deny;
+    }
+    match s.as_slice() {
+        ["repos", _, _, "pulls"] => field_base(fields, &["base"]),
+        ["projects", _, "merge_requests"] => field_base(fields, &["target_branch"]),
+        ["repos", _, _, "issues"] | ["projects", _, "issues"] => None,
+        ["repos", _, _, "issues" | "pulls", n, "comments" | "reviews"] if num(n) => None,
+        ["projects", _, "issues" | "merge_requests", n, "notes"] if num(n) => None,
+        _ => deny,
+    }
 }
 
-/// A write call (non-GET method, or body fields) through a VCS CLI `api` or an HTTP client,
-/// aimed at refs, contents, branches or releases: it can move or protect main without a push.
-pub fn api_write_problem(c: &SimpleCmd) -> Option<&'static str> {
+/// Default-deny for writes to a git host API through a VCS CLI api call or an HTTP client.
+/// A write is a POST, PUT, PATCH or DELETE method, or body fields. Allowed: open a PR (base not
+/// main), open an issue, comment, review, and the matching GraphQL mutations. An unknown
+/// target, method or GraphQL body is an ask.
+pub fn host_write_problem(c: &SimpleCmd) -> Option<Check> {
     let name = c.name();
     let vcs = VCS_CLIS.contains(&name);
-    if !vcs && !HTTP_CLIS.contains(&name) {
+    let http = HTTP_CLIS.contains(&name);
+    if !vcs && !http {
         return None;
     }
     let rest: Vec<&str> = c.argv.iter().skip(1).map(String::as_str).collect();
-    if vcs && !rest.contains(&"api") {
-        return None;
-    }
-    if !rest.iter().any(|w| aims_at_repo_state(w)) {
-        return None;
-    }
-    let mut write = false;
-    let mut i = 0;
-    while i < rest.len() {
-        let w = rest[i];
-        let l = w.to_ascii_lowercase();
-        let method: Option<&str> = if w == "-X" || l == "--method" || l == "--request" {
-            rest.get(i + 1).copied()
-        } else if let Some(v) = l
-            .strip_prefix("--method=")
-            .or_else(|| l.strip_prefix("--request="))
-        {
-            Some(&w[w.len() - v.len()..])
-        } else if w.starts_with("-X") && w.len() > 2 {
-            Some(&w[2..])
-        } else {
-            None
-        };
-        if let Some(m) = method {
-            if matches!(
-                m.to_ascii_uppercase().as_str(),
-                "POST" | "PUT" | "PATCH" | "DELETE"
-            ) {
-                write = true;
-            }
-        }
-        let body_flag = |f: &str| w == f || l.starts_with(&format!("{f}="));
-        if [
-            "--field",
-            "--raw-field",
-            "--input",
+    let mut method: Option<String> = None;
+    let mut fields: Vec<String> = Vec::new();
+    let mut from_file = false;
+    let mut target: Option<&str> = None;
+    let mut is_api = !vcs;
+    let value_flags: &[&str] = if vcs {
+        &[
+            "-H",
+            "--header",
+            "-q",
+            "--jq",
+            "-t",
+            "--template",
+            "--hostname",
+            "--cache",
+            "-p",
+            "--preview",
+            "-R",
+            "--repo",
+        ]
+    } else {
+        &[
+            "-H",
+            "--header",
+            "-o",
+            "--output",
+            "-u",
+            "--user",
+            "-A",
+            "--user-agent",
+            "-e",
+            "--referer",
+            "-b",
+            "--cookie",
+            "-c",
+            "--cookie-jar",
+            "-m",
+            "--max-time",
+            "-w",
+            "--write-out",
+            "-x",
+            "--proxy",
+            "--connect-timeout",
+            "-K",
+            "--config",
+        ]
+    };
+    let field_flags: &[&str] = if vcs {
+        &["-f", "-F", "--field", "--raw-field"]
+    } else {
+        &[
+            "-d",
             "--data",
             "--data-raw",
             "--data-binary",
             "--data-urlencode",
+            "--data-ascii",
             "--json",
-            "--upload-file",
+            "-F",
+            "--form",
+            "--form-string",
+            "--post-data",
+            "--body-data",
         ]
-        .iter()
-        .any(|f| body_flag(f))
-        {
-            write = true;
-        }
-        if w.starts_with('-') && !w.starts_with("--") && w.len() >= 2 {
-            let f = &w[1..2];
-            let field_flag = if vcs {
-                f == "f" || f == "F"
-            } else {
-                f == "d" || f == "F" || f == "T"
-            };
-            if field_flag {
-                write = true;
+    };
+    let file_flags: &[&str] = &[
+        "--input",
+        "-T",
+        "--upload-file",
+        "--post-file",
+        "--body-file",
+    ];
+    let mut i = 0;
+    while i < rest.len() {
+        let w = rest[i];
+        let l = w.to_ascii_lowercase();
+        let next = rest.get(i + 1).copied();
+        if vcs && !is_api {
+            if w == "api" {
+                is_api = true;
+            } else if matches!(w, "-R" | "--repo" | "--hostname") {
+                i += 1;
             }
+            i += 1;
+            continue;
+        }
+        if w == "-X" || l == "--method" || l == "--request" {
+            method = next.map(str::to_ascii_uppercase);
+            i += 2;
+            continue;
+        }
+        if let Some(v) = l
+            .strip_prefix("--method=")
+            .or_else(|| l.strip_prefix("--request="))
+        {
+            method = Some(v.to_ascii_uppercase());
+            i += 1;
+            continue;
+        }
+        if w.starts_with("-X") && w.len() > 2 {
+            method = Some(w[2..].to_ascii_uppercase());
+            i += 1;
+            continue;
+        }
+        let mut push_field = |v: &str| {
+            if v.starts_with('@') || v.contains("=@") {
+                from_file = true;
+            }
+            fields.push(v.to_string());
+        };
+        if field_flags.contains(&w) {
+            if let Some(v) = next {
+                push_field(v);
+            }
+            i += 2;
+            continue;
+        }
+        if file_flags.contains(&w) {
+            from_file = true;
+            i += 2;
+            continue;
+        }
+        if let Some((k, v)) = w.split_once('=') {
+            if field_flags.contains(&k) {
+                push_field(v);
+                i += 1;
+                continue;
+            }
+            if file_flags.contains(&k) {
+                from_file = true;
+                i += 1;
+                continue;
+            }
+            if k == "--url" {
+                target = Some(&w[k.len() + 1..]);
+                i += 1;
+                continue;
+            }
+        }
+        if w.starts_with('-')
+            && !w.starts_with("--")
+            && w.len() > 2
+            && field_flags.contains(&&w[..2])
+        {
+            push_field(&w[2..]);
+            i += 1;
+            continue;
+        }
+        if value_flags.contains(&w) || w == "--url" {
+            if w == "--url" {
+                target = next;
+            }
+            i += 2;
+            continue;
+        }
+        if !w.starts_with('-') && target.is_none() && (vcs || w.contains("://") || git_host(w)) {
+            target = Some(w);
         }
         i += 1;
     }
-    write.then_some("a write through the VCS API to refs, contents, branches or releases can change main without a push. Only the owner does this")
+    if !is_api {
+        return None;
+    }
+    let write = match method.as_deref() {
+        Some(m) if m.contains('$') => {
+            return Some(Check::Ask(
+                "the HTTP method is a variable, so the guard cannot see the write",
+            ))
+        }
+        Some("GET" | "HEAD" | "OPTIONS") => false,
+        Some(_) => true,
+        None => !fields.is_empty() || from_file,
+    };
+    if !write {
+        return None;
+    }
+    let target = match target {
+        Some(t) if !t.contains('$') => t,
+        _ if vcs => {
+            return Some(Check::Ask(
+                "the API endpoint is a variable or missing, so the guard cannot see the write",
+            ))
+        }
+        _ => {
+            return Some(Check::Ask(
+                "an HTTP write to a target the guard cannot see (a variable or no URL)",
+            ))
+        }
+    };
+    if http && !git_host(target) {
+        return None;
+    }
+    let path = api_path(target);
+    let m = method.unwrap_or_else(|| "POST".into());
+    if path == "graphql" || path.ends_with("/graphql") {
+        let query_var = fields.iter().any(|f| {
+            let v = f.strip_prefix("query=").unwrap_or(f);
+            v.starts_with('$') || v.contains("$SUBST")
+        });
+        if from_file || query_var {
+            return Some(Check::Ask(
+                "the GraphQL query comes from a file or a variable, so it cannot be checked",
+            ));
+        }
+        return graphql_check(&fields.join(" "));
+    }
+    rest_allowed(&path, &m, &fields)
 }
 
 const PROTECTED_BRANCHES: [&str; 3] = ["main", "master", "staging"];

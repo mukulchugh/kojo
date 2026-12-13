@@ -398,7 +398,11 @@ fn run_guard(verify: bool) -> i32 {
     }
     guard::install_panic_hook();
     let mut raw = String::new();
-    let _ = std::io::stdin().read_to_string(&mut raw);
+    if std::io::stdin().read_to_string(&mut raw).is_err() {
+        let d = guard::unreadable_input();
+        println!("{}", d.to_json());
+        return d.exit_code();
+    }
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let root = kojo_core::git::toplevel(&cwd);
     let d = guard::decide(&raw, root.as_deref(), tamper);

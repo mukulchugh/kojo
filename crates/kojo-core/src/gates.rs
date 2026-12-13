@@ -777,15 +777,34 @@ pub struct ReadyArgs<'a> {
     pub verdicts: &'a [GateVerdict],
 }
 
-/// The verdicts named `station` on `sha` are all PASS, and there is at least one. Matched on the
-/// gate name only (an actor can claim any station). One FAIL on the same SHA blocks, even when
-/// a PASS was recorded as well.
-fn has_pass(verdicts: &[GateVerdict], station: &str, sha: &str) -> bool {
+/// The session behind the PASS for `station` on `sha`, when the verdicts allow it. Every verdict
+/// for that gate on that SHA must PASS, name the same station as its actor, and come from one
+/// session. One FAIL, or a verdict whose gate and actor.station disagree, blocks.
+fn pass_session(verdicts: &[GateVerdict], station: &str, sha: &str) -> Result<String, String> {
     let mine: Vec<&GateVerdict> = verdicts
         .iter()
-        .filter(|v| v.sha == sha && v.gate.eq_ignore_ascii_case(station))
+        .filter(|v| {
+            v.sha == sha
+                && (v.gate.eq_ignore_ascii_case(station)
+                    || v.actor.station.eq_ignore_ascii_case(station))
+        })
         .collect();
-    !mine.is_empty() && mine.iter().all(|v| v.passes_on(sha))
+    if mine.is_empty() {
+        return Err("no structured PASS verdict".into());
+    }
+    if mine.iter().any(|v| {
+        !v.gate.eq_ignore_ascii_case(station) || !v.actor.station.eq_ignore_ascii_case(station)
+    }) {
+        return Err("a verdict's gate and actor.station disagree".into());
+    }
+    if !mine.iter().all(|v| v.passes_on(sha)) {
+        return Err("a verdict on this SHA is not PASS".into());
+    }
+    let s = &mine[0].actor.session;
+    if s.trim().is_empty() || mine.iter().any(|v| &v.actor.session != s) {
+        return Err("its verdicts do not come from one named session".into());
+    }
+    Ok(s.clone())
 }
 
 /// Ready for the owner: head, base, fresh, green, no threads, no conflict, no stop flag,
@@ -885,6 +904,7 @@ pub fn ready(snapshot: Result<PrSnapshot, String>, a: &ReadyArgs) -> Report {
             .labels
             .iter()
             .any(|l| l.to_ascii_lowercase().starts_with("flag:"));
+    let mut sessions: Vec<(&str, String)> = Vec::new();
     for (gate, station, val, required, fix) in [
         (
             "Critic proceed",
@@ -916,14 +936,22 @@ pub fn ready(snapshot: Result<PrSnapshot, String>, a: &ReadyArgs) -> Report {
                 format!("{gate} is on {}, not the head", short(v)),
                 fix.into(),
             ));
-        } else if !has_pass(a.verdicts, station, a.sha) {
-            why.push((
-                format!(
-                    "{gate}: no structured PASS verdict on the head {}",
-                    short(a.sha)
-                ),
-                fix.into(),
-            ));
+        } else {
+            match pass_session(a.verdicts, station, a.sha) {
+                Ok(s) => {
+                    if let Some((other, _)) = sessions.iter().find(|(_, x)| *x == s) {
+                        why.push((
+                            format!("{gate} and {other} share one session; each gate needs its own fresh context"),
+                            fix.into(),
+                        ));
+                    }
+                    sessions.push((gate, s));
+                }
+                Err(e) => why.push((
+                    format!("{gate}: {e} on the head {}", short(a.sha)),
+                    fix.into(),
+                )),
+            }
         }
     }
     if why.is_empty() {

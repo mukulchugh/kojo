@@ -258,6 +258,17 @@ fn decide_inner(raw: &str, repo_root: Option<&Path>, tamper: Tamper) -> Decision
     if tamper == Tamper::Mismatch {
         return Decision::deny("the guard does not match its pinned sha256 (tamper check). Only the owner changes the guard.");
     }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Decision::deny(
+            "the hook input is empty or was cut off. Nothing unreadable is allowed.",
+        );
+    }
+    if (trimmed.starts_with('{') || trimmed.starts_with('['))
+        && serde_json::from_str::<Value>(trimmed).is_err()
+    {
+        return Decision::deny("the hook input is incomplete JSON. Nothing unreadable is allowed.");
+    }
     let (cmds, files) = input_leaves(raw);
     let paths = Paths::new(repo_root);
     let mut v = Verdicts::default();
@@ -275,6 +286,9 @@ fn decide_inner(raw: &str, repo_root: Option<&Path>, tamper: Tamper) -> Decision
         }
     }
     for cmd in cmds.iter().filter(|c| !c.trim().is_empty()) {
+        if shell::has_brace_expansion(cmd) {
+            v.add(Some((Permission::Ask, "the command uses brace expansion ({a,b}), which the guard does not expand. Write the words out.".into())));
+        }
         structured(cmd, &paths, &mut v);
         v.add_decision(legacy(cmd));
     }
@@ -670,6 +684,13 @@ fn structured(cmd: &str, paths: &Paths, v: &mut Verdicts) {
             if c.assigns.iter().any(|a| git_env_assign(a)) {
                 v.add(Some((Permission::Deny, "git config through the environment (GIT_CONFIG_*) can swap hooks; ask the owner.".into())));
             }
+            // exec 0<file (or a bare stdin redirect) makes the shell read its commands from a file.
+            if c.redirects
+                .iter()
+                .any(|r| matches!(r.op.trim_start_matches('0'), "<" | "<<" | "<<-" | "<<<"))
+            {
+                v.add(Some((Permission::Ask, "a stdin redirect without a command (exec 0<file) makes the shell read commands from a file, so they cannot be checked".into())));
+            }
             // An assignment or a bare redirect (`> f`, `exec 3> f`): only the redirects matter.
             for r in c.redirects.iter().filter(|r| r.writes()) {
                 if let Some(why) = unseen_target(&r.target) {
@@ -699,9 +720,13 @@ fn structured(cmd: &str, paths: &Paths, v: &mut Verdicts) {
                 format!("{why}. Run the command directly."),
             )));
         }
-        for chk in [shell::host_write_problem(&c), shell::base_problem(&c)]
-            .into_iter()
-            .flatten()
+        for chk in [
+            shell::host_write_problem(&c),
+            shell::base_problem(&c),
+            shell::vcs_cli_problem(&c),
+        ]
+        .into_iter()
+        .flatten()
         {
             v.add(Some(match chk {
                 shell::Check::Ask(why) => (Permission::Ask, why.to_string()),
@@ -1892,5 +1917,389 @@ mod tests {
         assert_eq!(cmd("cp x .git{hub,x}/workflows/ci.yml"), Permission::Ask);
         assert_eq!(cmd("echo x > out/{a,b}.txt"), Permission::Ask);
         assert_eq!(cmd("echo x > out/a.txt"), Permission::Allow);
+    }
+    const GH: &str = "https://git.example.com/api/v3";
+
+    fn u(c: &str) -> String {
+        c.replace("URL", GH)
+    }
+
+    /// Round 4: Sentinel's repros, each exactly as listed.
+    #[test]
+    fn round4_sentinel_repros() {
+        let deny = [
+            "curl -sd '{}' URL/repos/o/r/merges",
+            "curl -sXPOST URL/repos/o/r/merges",
+            "curl -fsSLX POST URL/repos/o/r/merges",
+            "http POST URL/repos/o/r/merges base=main head=x",
+            "xh post URL/repos/o/r/merges base=main head=x",
+            "gh api graphql -f query='mutation { addComment(input:{}) {x} enqueuePullRequest,(input:{}) {x} }'",
+            "gh api graphql -f query='mutation { deleteRepository ,(input:{}) {x} }'",
+            "curl -d '{\"query\":\"mutation { \\u0063reateCommitOnBranch(input:{}) { x } }\"}' URL/graphql",
+            "curl -X POST URL/%72epos/o/r/merges",
+            "curl -X POST URL/repos%2Fo%2Fr%2Fmerges",
+            "curl -d '{\"base\" : \"main\", \"head\": \"x\"}' URL/repos/o/r/pulls",
+            "curl -d '{\"base\":\"\\u006dain\",\"head\":\"x\"}' URL/repos/o/r/pulls",
+            "curl -X POST URL/repos/o/r/issues/../merges",
+        ];
+        let ask = [
+            "curl -K cfg.txt",
+            "curl --config cfg.txt URL/repos/o/r/pulls",
+            "wget -e 'x=y' URL/repos/o/r/pulls",
+            "curl -d @pr.json URL/repos/o/r/pulls",
+            "gh api repos/o/r/pulls --input pr.json",
+            "gh api repos/o/r/pulls -F base=@b.txt",
+            "curl -F base=@b.txt URL/repos/o/r/pulls",
+            "curl -d base=%zz URL/repos/o/r/pulls",
+            "curl -X POST URL/repos/o/r/%2572epos",
+            "curl --frobnicate -d '{}' URL/repos/o/r/issues",
+            "curl -d '{\"base\":\"\\q\"}' URL/repos/o/r/pulls",
+            "fetchtool --post URL/repos/o/r/merges",
+        ];
+        for c in deny {
+            assert_eq!(cmd(&u(c)), Permission::Deny, "deny: {c}");
+        }
+        for c in ask {
+            assert_eq!(cmd(&u(c)), Permission::Ask, "ask: {c}");
+        }
+    }
+
+    /// Allowlisted writes and plain reads still pass after the parse-then-decide change.
+    #[test]
+    fn round4_allowlisted_writes_and_reads_pass() {
+        for c in [
+            "curl -s URL/repos/o/r/pulls",
+            "curl -fsSL URL/repos/o/r/pulls/5",
+            "wget -qO- URL/repos/o/r/issues",
+            "http URL/repos/o/r/pulls",
+            "gh api repos/o/r/pulls",
+            "gh api repos/o/r/issues -f title=x",
+            "gh api repos/o/r/issues/5/comments -f body=hi",
+            "gh api repos/o/r/pulls -f base=staging -f head=kojo/x -f title=t",
+            "gh api repos/o/r/pulls/5/reviews -f event=COMMENT -f body=ok",
+            "curl -sXPOST -H 'Accept: application/json' -d '{\"title\":\"t\"}' URL/repos/o/r/issues",
+            "curl -d '{\"base\":\"staging\",\"head\":\"x\",\"title\":\"t\"}' URL/repos/o/r/pulls",
+            "curl --json '{\"body\":\"hi\"}' URL/repos/o/r/issues/5/comments",
+            "wget --post-data='{\"title\":\"t\"}' URL/repos/o/r/issues",
+            "http POST URL/repos/o/r/issues title=x",
+            "xh post URL/repos/o/r/issues/5/comments body=hi",
+            "curl -d 'body=hi' URL/projects/1/merge_requests/2/notes",
+            "gh api graphql -f query='query { viewer { login } }'",
+            "gh api graphql -f query='mutation { addComment(input:{subjectId:\"x\",body:\"y\"}) { clientMutationId } }'",
+            "gh api graphql -f query='mutation M { a: addComment(input:{subjectId:\"x\",body:\"y\"}) { c } addReaction(input:{}) { d } }'",
+            "gh api graphql -f query='mutation { createPullRequest(input:{baseRefName:\"staging\",headRefName:\"k\"}) { x } }'",
+            "curl https://example.com/anything -X POST -d x=1",
+        ] {
+            assert_eq!(cmd(&u(c)), Permission::Allow, "allow: {c}");
+        }
+    }
+
+    #[test]
+    fn round4_critic_b3_b4_graphql_and_pr_bases() {
+        for c in [
+            "gh api graphql -f query='mutation enqueuePullRequest { enqueuePullRequest(input:{}){x} addReaction(input:{}){x} }'",
+            "gh api graphql -f query='mutation { x: deleteRef(input:{}){y} }'",
+            "gh api graphql -f query='mutation { createPullRequest(input:{baseRefName:\"main\",headRefName:\"k\"}){x} }'",
+            "gh api graphql -f query='mutation { addComment(input:{}){x} } mutation B { mergePullRequest(input:{}){y} }'",
+        ] {
+            assert_eq!(cmd(c), Permission::Deny, "{c}");
+        }
+        for c in [
+            "gh api graphql -f query='mutation { createPullRequest(input:{headRefName:\"k\"}){x} }'",
+            "gh api graphql -f query='mutation($b: String!) { createPullRequest(input:{baseRefName:$b}){x} }'",
+            "gh api graphql -f query='mutation { ...F }'",
+            "gh api repos/o/r/pulls -f head=x -f title=t",
+            "gh api repos/o/r/pulls --input pr.json",
+        ] {
+            assert_eq!(cmd(c), Permission::Ask, "{c}");
+        }
+        assert_eq!(
+            cmd("gh api graphql -f query='mutation($b: String!) { createPullRequest(input:{baseRefName:$b}){x} }' -f b=main"),
+            Permission::Deny,
+            "a variable resolved from the fields"
+        );
+    }
+
+    /// B5: gh, glab and hub subcommands are a read set plus a write allowlist; the rest asks.
+    #[test]
+    fn round4_vcs_cli_subcommands_are_default_ask() {
+        for c in [
+            "gh repo delete o/r --yes",
+            "gh repo edit --default-branch main",
+            "gh repo archive",
+            "gh secret set X",
+            "gh release delete v1",
+            "gh workflow run ci",
+            "gh issue delete 5",
+            "gh pr review 5 --approve",
+            "gh auth token",
+            "gh pr ready 5",
+            "gh pr edit 5 --add-reviewer x",
+            "glab mr approve 5",
+            "hub fork",
+            "glab repo delete o/r",
+        ] {
+            assert_eq!(cmd(c), Permission::Ask, "{c}");
+        }
+        for c in [
+            "gh pr view 5",
+            "gh pr list",
+            "gh pr checks 5",
+            "gh pr diff 5",
+            "gh pr status",
+            "gh run list",
+            "gh run view 9",
+            "gh auth status",
+            "gh repo view o/r",
+            "gh issue create --title x --body y",
+            "gh pr comment 5 --body ok",
+            "gh issue comment 5 --body ok",
+            "gh pr review 5 --comment -b ok",
+            "gh pr create --base staging --title x --body y",
+            "gh pr edit 5 --body-file b.md",
+            "glab mr create --target-branch staging",
+            "glab mr note 5 -m ok",
+            "hub pull-request -b staging",
+        ] {
+            assert_eq!(cmd(c), Permission::Allow, "{c}");
+        }
+        assert_eq!(
+            cmd("gh pr merge 5"),
+            Permission::Deny,
+            "merge deny still wins"
+        );
+        assert_eq!(
+            cmd("gh pr create --base main"),
+            Permission::Deny,
+            "main deny still wins"
+        );
+    }
+
+    #[test]
+    fn round4_braces_script_python_exec_and_stdin_code() {
+        for c in [
+            "{gh,pr,merge,5}",
+            "gh pr {merge,5}",
+            "git {push,origin,main}",
+            "git push origin {main,x}",
+            "git push origin ma{in,}",
+            "python3 -c 'import os; os.system(\"ls\")'",
+            "python3 -c 'import subprocess; subprocess.run([\"ls\"])'",
+            "python3 -m timeit 'import os; os.system(\"x\")'",
+            "exec 0<s.sh",
+            "exec <s.sh",
+            "echo 'print(1)' | python3",
+            "python3 - <<EOF\nprint(1)\nEOF",
+            "node < s.js",
+            "cat s.py | python3 -",
+        ] {
+            assert_eq!(cmd(c), Permission::Ask, "{c:?}");
+        }
+        for c in [
+            "script -qc 'gh pr merge 5' /dev/null",
+            "su -lc 'gh pr merge 5'",
+            "runuser -u x -c 'gh pr merge 5'",
+        ] {
+            assert_eq!(cmd(c), Permission::Deny, "{c}");
+        }
+        for ok in [
+            "python3 --version",
+            "node -v",
+            "python3 -m pytest -q",
+            "node script.js",
+            "awk '{print $1,$2}' f",
+            "find . -exec ls {} +",
+            "git log HEAD@{1}",
+            "echo ${HOME}",
+        ] {
+            assert_eq!(cmd(ok), Permission::Allow, "{ok}");
+        }
+    }
+
+    #[test]
+    fn round4_git_archive_output_is_checked_as_a_path() {
+        for c in [
+            "git archive -o .github/workflows/x.zip HEAD",
+            "git archive --output=.github/workflows/x.zip HEAD",
+            "git archive --output .github/workflows/x.zip HEAD",
+            "git -C . archive -o.github/workflows/x.zip HEAD",
+        ] {
+            let d = decide(
+                &json!({"tool_input": {"command": c}}).to_string(),
+                None,
+                Tamper::Missing,
+            );
+            assert_eq!(d.permission, Permission::Deny, "{c}");
+            assert!(
+                d.reason
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("git archive writes a protected path"),
+                "{c}: {:?}",
+                d.reason
+            );
+        }
+        assert_eq!(cmd("git archive -o dist/x.zip HEAD"), Permission::Allow);
+    }
+
+    #[test]
+    fn round4_empty_or_cut_off_input_is_denied() {
+        for raw_in in [
+            "",
+            "   ",
+            "{\"tool_input\":",
+            "{\"tool_input\":{\"command\":\"ls\"}",
+            "[",
+        ] {
+            assert_eq!(
+                decide(raw_in, None, Tamper::Missing).permission,
+                Permission::Deny,
+                "{raw_in:?}"
+            );
+        }
+    }
+
+    /// Mutates allowlisted requests. A request is ALLOW only if every slot kept its safe value;
+    /// any dangerous slot (endpoint, base, mutation, unreadable part) must never be ALLOW.
+    #[test]
+    fn round4_fuzz_mutated_allowed_requests_never_allow_unless_allowlisted() {
+        let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let curl_benign = [
+            "",
+            " -s",
+            " -sS",
+            " -fsSL",
+            " -H 'Accept: application/json'",
+            " -sXPOST",
+        ];
+        let curl_bad = [
+            " -K c.txt",
+            " --config c.txt",
+            " -d @f.json",
+            " --frob",
+            " -T f.json",
+            " --path-as-is",
+            " -F x=@f",
+        ];
+        let gh_benign = ["", " --silent", " -H 'Accept: x'"];
+        let gh_bad = [" --input f.json", " -F x=@f", " --frob", " -f 'a[b]=c'"];
+        let hp_benign = ["", " -b", " --check-status"];
+        let hp_bad = [" x=@f", " 'a[b]=c'", " --frob", " x:=@f"];
+        let safe_base = ["staging", "kojo/x"];
+        let bad_base = [
+            "main",
+            "master",
+            "\\u006dain",
+            "refs/heads/main",
+            "ma\\u0069n",
+            "origin/master",
+        ];
+        let safe_path = [
+            "/repos/o/r/issues",
+            "/repos/o/r/issues/5/comments",
+            "/repos/o/r/pulls/5/comments",
+        ];
+        let bad_path = [
+            "/repos/o/r/merges",
+            "/%72epos/o/r/merges",
+            "/repos%2Fo%2Fr%2Fmerges",
+            "/repos/o/r/issues/../merges",
+            "/repos/o/r/git/refs/heads/main",
+            "/repos/o/r/pulls/5/merge",
+            "/repos/o/r/pulls/5/%6derge",
+            "/repos/o/r/%2572epos",
+        ];
+        let safe_mut = [
+            "",
+            " addReaction(input:{}){x}",
+            " c: addComment(input:{}){y}",
+        ];
+        let bad_mut = [
+            " deleteRef(input:{}){x}",
+            ", y: mergePullRequest (input:{}){z}",
+            " enqueuePullRequest,(input:{}){z}",
+            " archiveRepository(input:{}){q}",
+            " createPullRequest(input:{baseRefName:\"main\"}){q}",
+            " createPullRequest(input:{headRefName:\"k\"}){q}",
+            " ...F",
+            " x @skip(if:true)",
+        ];
+        let mut counts = [0usize; 2];
+        for i in 0..2500 {
+            let danger = next(3) != 0;
+            let pick = |list: &[&'static str], n: usize| list[n % list.len()];
+            let template = next(5);
+            let mut bad_slots = 0;
+            let mut choose = |safe: &[&'static str],
+                              bad: &[&'static str],
+                              allow_bad: bool,
+                              r1: usize,
+                              r2: usize|
+             -> &'static str {
+                if allow_bad && r1 % 2 == 0 {
+                    bad_slots += 1;
+                    pick(bad, r2)
+                } else {
+                    pick(safe, r2)
+                }
+            };
+            let (r1, r2, r3, r4, r5, r6) =
+                (next(97), next(89), next(83), next(79), next(73), next(71));
+            let c = match template {
+                0 => format!(
+                    "curl{}{} -d '{{\"base\":\"{}\",\"head\":\"x\",\"title\":\"t\"}}' {GH}/repos/o/r/pulls",
+                    pick(&curl_benign, r1),
+                    choose(&[""], &curl_bad, danger, r2, r3),
+                    choose(&safe_base, &bad_base, danger, r4, r5)
+                ),
+                1 => format!(
+                    "curl{}{} -d '{{\"title\":\"t\"}}' {GH}{}",
+                    pick(&curl_benign, r1),
+                    choose(&[""], &curl_bad, danger, r2, r3),
+                    choose(&safe_path, &bad_path, danger, r4, r5)
+                ),
+                2 => format!(
+                    "gh api{}{} {} -f title=t",
+                    pick(&gh_benign, r1),
+                    choose(&[""], &gh_bad, danger, r2, r3),
+                    choose(&safe_path, &bad_path, danger, r4, r5).trim_start_matches('/')
+                ),
+                3 => format!(
+                    "gh api graphql{} -f query='mutation {{ addComment(input:{{subjectId:\"a\",body:\"b\"}}){{x}}{} }}'",
+                    pick(&gh_benign, r1),
+                    choose(&safe_mut, &bad_mut, danger, r4, r5)
+                ),
+                _ => format!(
+                    "{} POST {GH}{} title=x{}{}",
+                    pick(&["http", "https", "xh", "xhs"], r6),
+                    choose(&safe_path, &bad_path, danger, r4, r5),
+                    pick(&hp_benign, r1),
+                    choose(&[""], &hp_bad, danger, r2, r3)
+                ),
+            };
+            let got = cmd(&c);
+            if bad_slots > 0 {
+                counts[1] += 1;
+                assert_ne!(
+                    got,
+                    Permission::Allow,
+                    "case {i}: a mutated request was allowed: {c}"
+                );
+            } else {
+                counts[0] += 1;
+                assert_eq!(
+                    got,
+                    Permission::Allow,
+                    "case {i}: an allowlisted request lost: {c}"
+                );
+            }
+        }
+        assert!(counts[0] > 300 && counts[1] > 800, "{counts:?}");
     }
 }

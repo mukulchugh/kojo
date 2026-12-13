@@ -16,6 +16,7 @@ pub mod gates;
 pub mod git;
 pub mod glob;
 pub mod guard;
+pub mod host_request;
 pub mod install;
 pub mod protocol;
 pub mod report;

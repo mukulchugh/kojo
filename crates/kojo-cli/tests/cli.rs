@@ -1399,3 +1399,13 @@ fn gate_ready_needs_matching_station_and_distinct_sessions() {
     assert_eq!(r.code, 1, "one session for two gates: {}", r.out);
     assert!(r.out.contains("share one session"), "{}", r.out);
 }
+
+#[test]
+fn guard_cli_empty_or_cut_off_stdin_is_denied() {
+    let d = repo_with_config(None);
+    for input in ["", "{\"tool_input\":{\"command\":\"ls"] {
+        let r = kojo_in(d.path(), &["guard"], Some(input));
+        assert_eq!(r.code, 2, "{input:?}: {}", r.out);
+        assert_eq!(r.json()["permission"], "deny", "{input:?}");
+    }
+}

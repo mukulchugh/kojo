@@ -630,6 +630,8 @@ fn race_pause() {}
 
 fn break_stale(lock: &Path, seen: Stamp) -> bool {
     let mut chain = vec![breaker_path(lock, &seen)];
+    let mut leftovers: Vec<PathBuf> = Vec::new();
+    let mut retried = false;
     loop {
         let b = chain.last().cloned().unwrap_or_default();
         match create_token_file(&b) {
@@ -639,7 +641,7 @@ fn break_stale(lock: &Path, seen: Stamp) -> bool {
                     let _ = fs::remove_file(lock);
                 }
                 // This lock instance is gone, so no one can need its breakers again.
-                for older in &chain[..chain.len() - 1] {
+                for older in chain[..chain.len() - 1].iter().chain(leftovers.iter()) {
                     let _ = fs::remove_file(older);
                 }
                 remove_if_token(&b, &token);
@@ -652,6 +654,17 @@ fn break_stale(lock: &Path, seen: Stamp) -> bool {
                 match stamp(&b) {
                     Some(bs) if older_than(&bs, LOCK_STALE_SECS) && chain.len() < BREAKER_CHAIN => {
                         chain.push(suffixed(&b, &format!(".next.{}", stamp_id(&bs))));
+                    }
+                    Some(bs) if older_than(&bs, LOCK_STALE_SECS) && !retried => {
+                        // Every link is stale: free the oldest under a token check, retry once.
+                        retried = true;
+                        let first = chain[0].clone();
+                        if let (Ok(tok), Some(fs0)) = (fs::read_to_string(&first), stamp(&first)) {
+                            if older_than(&fs0, LOCK_STALE_SECS) {
+                                remove_if_token(&first, tok.trim());
+                            }
+                        }
+                        leftovers.extend(chain.drain(1..));
                     }
                     Some(_) => return false, // a live breaker is at work
                     None => return true,     // released between create and stat
@@ -676,7 +689,19 @@ impl LeaseLock {
                 Ok(token) => return Ok(Self { path: p, token }),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     match stamp(&p) {
-                        None => continue, // released between create and stat
+                        // Released between create and stat, or a path that cannot be read (a
+                        // dangling link): retry, but never past the deadline.
+                        None if start.elapsed().as_millis() as u64 >= wait_ms => {
+                            return Err(AdapterError(format!(
+                                "lease lock {} exists but cannot be read",
+                                p.display()
+                            )));
+                        }
+                        None => {
+                            std::thread::sleep(std::time::Duration::from_millis(pause));
+                            pause = (pause * 2).min(50);
+                            continue;
+                        }
                         Some(s) if older_than(&s, LOCK_STALE_SECS) => {
                             if break_stale(&p, s) {
                                 continue;
@@ -1072,6 +1097,48 @@ mod tests {
         };
         assert_eq!(name("kojo/ABC-1-x"), "kojo_ABC-1-x-1f5b8e2c6872.json");
         assert_eq!(name("a b/c.d"), "a_b_c.d-a4d325b993b3.json");
+    }
+
+    #[test]
+    fn four_stale_breaker_links_do_not_wedge_the_lock() {
+        let d = tempfile::tempdir().unwrap();
+        let lease = d.path().join("b.json");
+        let lock_file = lease.with_extension("json.lock");
+        old_file(&lock_file, "dead\n", 120);
+        let seen = stamp(&lock_file).unwrap();
+        let mut link = breaker_path(&lock_file, &seen);
+        let mut links = Vec::new();
+        for n in 0..BREAKER_CHAIN {
+            old_file(&link, &format!("dead-link-{n}\n"), 120);
+            links.push(link.clone());
+            let s = stamp(&link).unwrap();
+            link = suffixed(&link, &format!(".next.{}", stamp_id(&s)));
+        }
+        let l = LeaseLock::take_within(&lease, 2_000).expect("all-stale chain is cleared");
+        drop(l);
+        assert!(!lock_file.exists());
+        for p in links {
+            assert!(!p.exists(), "stale link {} cleaned up", p.display());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_lock_path_errors_instead_of_spinning() {
+        let d = tempfile::tempdir().unwrap();
+        let lease = d.path().join("b.json");
+        let lock_file = lease.with_extension("json.lock");
+        std::os::unix::fs::symlink(d.path().join("missing-target"), &lock_file).unwrap();
+        let t = std::time::Instant::now();
+        let e = LeaseLock::take_within(&lease, 200)
+            .err()
+            .expect("errors out");
+        assert!(
+            e.0.contains("cannot be read") || e.0.contains("busy"),
+            "{}",
+            e.0
+        );
+        assert!(t.elapsed().as_millis() < 2_000);
     }
 
     #[test]

@@ -43,11 +43,16 @@ enum Cmd {
     },
     /// Run one deterministic gate. Fixed exit codes, FIX lines on failure.
     Check(CheckArgs),
-    /// PreToolUse hook: reads hook JSON on stdin, answers allow, ask or deny.
+    /// PreToolUse hook: reads hook JSON on stdin, answers allow, ask or deny, and snapshots
+    /// the protected paths. With --post (PostToolUse): restores any protected path the command
+    /// changed and blocks (exit 2).
     Guard {
         /// Check the binary against its pinned <exe>.sha256.
         #[arg(long)]
         verify: bool,
+        /// The after-command check (PostToolUse hook).
+        #[arg(long)]
+        post: bool,
     },
     /// Install hash-pinned skills for a runtime.
     Install {
@@ -110,6 +115,11 @@ enum Gate {
     },
     /// Design tokens and forbidden patterns in added lines. 0 ok, 19 findings.
     Tokens {
+        #[arg(long)]
+        base: Option<String>,
+    },
+    /// No file in the branch diff is a protected path (CI workflows, hooks, kojo.json...). 0 ok, 22 touched.
+    ProtectedPaths {
         #[arg(long)]
         base: Option<String>,
     },
@@ -260,6 +270,7 @@ fn run_check(a: CheckArgs) -> i32 {
         | Gate::Tier0 { base }
         | Gate::Ratchet { base }
         | Gate::Tokens { base }
+        | Gate::ProtectedPaths { base }
         | Gate::Scope { base, .. } => base.clone(),
         _ => None,
     };
@@ -270,6 +281,7 @@ fn run_check(a: CheckArgs) -> i32 {
         Gate::Tier0 { base } => gates::tier0(&ctx, base.as_deref()),
         Gate::Ratchet { base } => gates::ratchet(&ctx, base.as_deref()),
         Gate::Tokens { base } => gates::tokens(&ctx, base.as_deref()),
+        Gate::ProtectedPaths { base } => gates::protected_paths(&ctx, base.as_deref()),
         Gate::Scope {
             spec,
             allowed,
@@ -382,7 +394,7 @@ fn run_check(a: CheckArgs) -> i32 {
     emit(&r, a.json)
 }
 
-fn run_guard(verify: bool) -> i32 {
+fn run_guard(verify: bool, post: bool) -> i32 {
     let exe = std::env::current_exe().ok();
     let tamper = exe
         .as_deref()
@@ -405,7 +417,27 @@ fn run_guard(verify: bool) -> i32 {
     }
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let root = kojo_core::git::toplevel(&cwd);
+    if post {
+        let Some(root) = root else {
+            println!("{}", serde_json::json!({"continue": true}));
+            return 0;
+        };
+        let a = kojo_core::post_guard::check(&raw, &root);
+        if !a.clean() {
+            eprintln!("{}", a.message());
+        }
+        println!("{}", a.to_json());
+        return a.exit_code();
+    }
     let d = guard::decide(&raw, root.as_deref(), tamper);
+    if let Some(root) = root.as_deref() {
+        if d.permission != guard::Permission::Deny {
+            let asked = d.permission == guard::Permission::Ask;
+            if let Err(e) = kojo_core::post_guard::snapshot(&raw, root, asked) {
+                eprintln!("kojo guard: the before-command snapshot failed ({e}); the after-command check will fail closed");
+            }
+        }
+    }
     if let Some(reason) = &d.reason {
         eprintln!("{reason}");
     }
@@ -471,7 +503,7 @@ fn main() {
             emit(&config::run(&path, root.as_deref(), print_effective), false)
         }
         Cmd::Check(a) => run_check(a),
-        Cmd::Guard { verify } => run_guard(verify),
+        Cmd::Guard { verify, post } => run_guard(verify, post),
         Cmd::Install {
             harness,
             target,

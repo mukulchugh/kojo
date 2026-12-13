@@ -46,6 +46,7 @@ Six data contracts. Every station and adapter speaks only these (`kojo_core::pro
 - **Blind proof.** The proving session must differ from the reviewer session.
 - **`LIVE != PASS`.** `ProofStatus::Live` never counts as a pass.
 - **Tamper-proof guard.** `kojo guard` denies everything when the binary does not match its pinned `<exe>.sha256`.
+- **The after-command check.** Text cannot name every writer (an encoded patch name, an archive, a recursive copy, a build script). So `kojo guard` (PreToolUse) also snapshots every protected path, and `kojo guard --post` (PostToolUse, matcher `Bash|Write|Edit|MultiEdit|NotebookEdit`) compares after the command. A protected path the command changed is restored to its state before the command and the step fails closed (exit 2). Only the protected paths the command changed are restored; nothing outside the protected set is touched, and an owner edit made before the command is kept. Commands the owner approved (ask) are not restored. Wire both hooks: PreToolUse `kojo guard`, PostToolUse `kojo guard --post`. Without the before-snapshot, the after-check blocks and restores nothing.
 - **The guard is a guardrail, not the lock.** It splits commands shell-style (nested `sh -c`, `eval`, `$(...)`, wrappers, argv[0] basename), parses git argv and canonicalizes paths, but a determined process can still route around a hook. Branch protection on the VCS host (no direct push to the base, required reviews, no auto-merge) is the real lock; set it up on every repo.
 - **Gates trust only the base.** Gate rules come from `kojo.json` committed at the merge-base with the base branch (`git show <merge-base>:kojo.json`), never from the working tree. `kojo.json` itself is always protected in `scope` and always blocked in `tier0`. Diffs run with `--no-renames -z`, so a rename is checked at both paths.
 - **Ready needs verdicts, not SHAs.** `kojo check ready --verdicts <file>` needs a structured PASS verdict on the head SHA from Critic and Witness, and from Sentinel when `--flagged` or any `flag:*` label is set.
@@ -126,9 +127,11 @@ kojo init  ->  kojo init --baseline  ->  kojo doctor  ->  kojo install  ->  firs
 | `kojo check tokens` | 0 | 19 |
 | `kojo check failsig` | 0 new | 20 seen |
 | `kojo check ratchet` | 0 | 21 worse |
+| `kojo check protected-paths` | 0 | 22 protected path touched |
 | `kojo check hash spec\|contract` | 0 | 1 |
 | `kojo check ready --snapshot FILE` | 0 | 1 not ready, 3 unknown |
 | `kojo guard` | 0 allow or ask | 2 deny |
+| `kojo guard --post` | 0 no protected change | 2 restored and blocked |
 | `kojo install --harness NAME` | 0 | 4 lock drift, 5 foreign folder |
 
 - `kojo check ready` reads a normalized `PrSnapshot` from the vcs adapter. Gates never call a vendor API.

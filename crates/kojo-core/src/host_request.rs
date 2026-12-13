@@ -1493,43 +1493,14 @@ pub fn decide(req: &HostRequest) -> Option<Check> {
     // A planted config file can turn a git host read into a write (-X, -d, --next), and the
     // ways to plant one are endless. So any curl or wget that names a git host, reads too,
     // must switch the config file off.
-    if req.config_client && !req.no_config && names_git_host(req) {
+    // A planted config file can turn any read into a write (a local proxy, -X DELETE), so
+    // every curl or wget call must switch it off, whatever the host.
+    if req.config_client && !req.no_config {
         return Some(Check::Ask(
-            "a curl or wget call to a git host that does not switch off the default config file (curl -q first, wget --no-config first), which can turn it into a write",
+            "a curl or wget call that does not switch off the default config file (curl -q first, wget --no-config first), which can turn it into a write",
         ));
     }
     r
-}
-
-/// True when the request names a git host: a host API path, a host name with a label that
-/// starts with git or a known VCS remote host, or targets the guard cannot all see.
-fn names_git_host(req: &HostRequest) -> bool {
-    if req.vcs_api || req.extra_targets > 0 {
-        return true;
-    }
-    let Some(t) = req.target.as_deref() else {
-        return false;
-    };
-    if t.contains('$') || api_path(t).map_or(true, |p| is_host_path(&p)) {
-        return true;
-    }
-    let rest = t.split_once("://").map_or(t, |(_, r)| r);
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let hostname = authority
-        .rsplit('@')
-        .next()
-        .unwrap_or("")
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if !hostname.contains('.') {
-        return false;
-    }
-    hostname.split('.').any(|l| l.starts_with("git"))
-        || crate::adapters::catalog(crate::adapters::Slot::Vcs)
-            .flat_map(|s| s.remote_hosts.iter())
-            .any(|h| hostname.contains(h))
 }
 
 fn decide_core(req: &HostRequest) -> Option<Check> {
@@ -1548,7 +1519,13 @@ fn decide_core(req: &HostRequest) -> Option<Check> {
         }
         None => None,
     };
-    let host = req.vcs_api || path.as_deref().is_some_and(is_host_path);
+    // A write to a path ending in /query with a JSON query body is GraphQL (a host under a
+    // sub-path, /srht/query), decided by its mutations like any host GraphQL call.
+    let query_gql = path
+        .as_deref()
+        .is_some_and(|p| p == "query" || p.ends_with("/query"))
+        && req.fields.get("query").is_some_and(Value::is_string);
+    let host = req.vcs_api || query_gql || path.as_deref().is_some_and(is_host_path);
     let method = req.method.clone().unwrap_or_else(|| {
         if req.has_body {
             "POST".into()
@@ -1570,7 +1547,8 @@ fn decide_core(req: &HostRequest) -> Option<Check> {
             "a request to a target the guard cannot see (a variable or no URL)",
         ));
     };
-    let graphql_path = path == "graphql" || path.ends_with("/graphql") || path == "query";
+    let graphql_path =
+        path == "graphql" || path.ends_with("/graphql") || path == "query" || query_gql;
     if !read {
         // A write to a git host endpoint that is not on the allowlist is denied whatever its
         // body says.

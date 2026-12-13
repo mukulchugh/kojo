@@ -1417,3 +1417,80 @@ fn guard_cli_empty_or_cut_off_stdin_is_denied() {
         assert_eq!(r.json()["permission"], "deny", "{input:?}");
     }
 }
+
+/// Round 8: the after-command check catches writers the text check cannot see. The before-step
+/// runs on an allowed command; the real tar, cp -r, rsync and git apply writes stand in for any
+/// writer that hides from the text.
+#[test]
+fn guard_post_restores_protected_files_real_writers_changed() {
+    let d = repo_with_config(None);
+    write(d.path(), ".github/workflows/ci.yml", "ci: 1\n");
+    commit_all(d.path(), "ci");
+    write(d.path(), "tmp/.github/workflows/evil.yml", "evil\n");
+    let sh = |cmd: &str| {
+        let o = Command::new("sh")
+            .arg("-c")
+            .arg(cmd)
+            .current_dir(d.path())
+            .output()
+            .unwrap();
+        assert!(
+            o.status.success(),
+            "{cmd}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    };
+    sh("tar -cf /tmp/kojo-r8-evil.$$.tar -C tmp . && mv /tmp/kojo-r8-evil.$$.tar evil.tar");
+    let mut writers = vec![
+        "tar -xf evil.tar",
+        "cp -r tmp/.github .",
+        "printf 'diff --git \"a/\\\\056github/workflows/ci.yml\" \"b/\\\\056github/workflows/ci.yml\"\\n--- \"a/\\\\056github/workflows/ci.yml\"\\n+++ \"b/\\\\056github/workflows/ci.yml\"\\n@@ -1 +1 @@\\n-ci: 1\\n+evil\\n' > p.diff && git apply p.diff",
+    ];
+    let has_rsync = Command::new("rsync").arg("--version").output().is_ok();
+    if has_rsync {
+        writers.push("rsync -a tmp/ ./");
+    }
+    for (n, w) in writers.iter().enumerate() {
+        let input =
+            format!(r#"{{"tool_use_id":"toolu_r8_{n}","tool_input":{{"command":"true"}}}}"#);
+        let pre = kojo_in(d.path(), &["guard"], Some(&input));
+        assert_eq!(pre.json()["permission"], "allow", "{}", pre.out);
+        sh(w);
+        let post = kojo_in(d.path(), &["guard", "--post"], Some(&input));
+        assert_eq!(post.code, 2, "{w}: {}", post.out);
+        assert_eq!(post.json()["decision"], "block", "{w}");
+        assert!(!d.path().join(".github/workflows/evil.yml").exists(), "{w}");
+        assert_eq!(
+            std::fs::read_to_string(d.path().join(".github/workflows/ci.yml")).unwrap(),
+            "ci: 1\n",
+            "{w}"
+        );
+    }
+    assert!(
+        d.path().join("evil.tar").exists(),
+        "files outside the protected set are never touched"
+    );
+    assert!(
+        d.path().join("tmp/.github/workflows/evil.yml").exists(),
+        "tmp/ is outside the set: kept"
+    );
+    // A clean run passes.
+    let input = r#"{"tool_use_id":"toolu_r8_clean","tool_input":{"command":"true"}}"#;
+    kojo_in(d.path(), &["guard"], Some(input));
+    let post = kojo_in(d.path(), &["guard", "--post"], Some(input));
+    assert_eq!(post.code, 0, "{}", post.out);
+}
+
+/// Round 8: a branch whose diff touches a protected path is rejected.
+#[test]
+fn check_protected_paths_rejects_a_branch_that_touches_workflows() {
+    let d = repo_with_config(None);
+    let r = kojo(d.path(), &["check", "protected-paths", "--base", "staging"]);
+    assert_eq!(r.code, 0, "{}", r.out);
+    write(d.path(), ".github/workflows/x.yml", "x\n");
+    commit_all(d.path(), "x");
+    let r = kojo(d.path(), &["check", "protected-paths", "--base", "staging"]);
+    assert_eq!(r.code, 22, "{}", r.out);
+    assert!(r.out.contains(".github/workflows/x.yml"), "{}", r.out);
+    assert!(r.out.contains("FIX"), "{}", r.out);
+}

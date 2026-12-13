@@ -106,40 +106,67 @@ pub fn api_path(target: &str) -> Result<String, String> {
             s => segs.push(s.to_ascii_lowercase()),
         }
     }
-    // Find the API root anywhere in the path (a host under a sub-path, /gitlab/api/v4/...):
-    // api/<version>, _apis, or rest/<name>/<version>. Drop everything up to and including it.
-    let root = (0..segs.len()).find(|&i| {
-        (segs[i] == "api" && segs.get(i + 1).is_some_and(|s| is_version(s)))
-            || segs[i] == "_apis"
-            || (segs[i] == "rest" && segs.get(i + 2).is_some_and(|s| is_version(s)))
-    });
-    match root {
-        Some(i) if segs[i] == "rest" => {
-            segs.drain(..i + 3);
-        }
-        Some(i) if segs[i] == "_apis" => {
-            segs.drain(..=i);
-        }
-        Some(i) => {
-            segs.drain(..i + 2);
-        }
-        None => {
-            if segs.first().map(String::as_str) == Some("api") {
-                segs.remove(0);
+    // Every candidate API root anywhere in the path (a host under a sub-path, or a decoy root
+    // in front of the real one): api/<version>, api/graphql, _apis, rest/<name>/<version>,
+    // a/{changes,projects,accounts,groups}, changes, and projects when no earlier host segment
+    // owns it. Each candidate drops everything up to its root. The first candidate that is a
+    // host path wins, so a decoy root cannot hide the real one.
+    let mut cands: Vec<Vec<String>> = Vec::new();
+    for i in 0..segs.len() {
+        let next = segs.get(i + 1).map(String::as_str);
+        let cut = match segs[i].as_str() {
+            "api" if next.is_some_and(is_version) => Some(i + 2),
+            "api" if next == Some("graphql") => Some(i + 1),
+            "_apis" => Some(i + 1),
+            "rest" if segs.get(i + 2).is_some_and(|s| is_version(s)) => Some(i + 3),
+            "a" if matches!(next, Some("changes" | "projects" | "accounts" | "groups")) => {
+                Some(i + 1)
             }
+            "changes" => Some(i),
+            "projects" if !segs[..i].iter().any(|s| is_host_path(s)) => Some(i),
+            _ => None,
+        };
+        if let Some(c) = cut {
+            cands.push(segs[c..].to_vec());
         }
     }
-    // A leading auth prefix (a/changes/...) and API version segment (v3, 2.0, 1).
-    if segs.len() > 1 && segs[0] == "a" && matches!(segs[1].as_str(), "changes" | "projects") {
-        segs.remove(0);
+    let mut bare = segs.clone();
+    if bare.first().map(String::as_str) == Some("api") {
+        bare.remove(0);
     }
-    if segs.first().is_some_and(|s| is_version(s)) {
-        segs.remove(0);
-    }
-    Ok(segs.join("/"))
+    cands.push(bare);
+    let cands: Vec<String> = cands
+        .into_iter()
+        .map(|mut s| {
+            // A leading auth prefix (a/changes/...) and API version segment (v3, 2.0, latest).
+            if s.len() > 1
+                && s[0] == "a"
+                && matches!(
+                    s[1].as_str(),
+                    "changes" | "projects" | "accounts" | "groups"
+                )
+            {
+                s.remove(0);
+            }
+            if s.first().is_some_and(|x| is_version(x)) {
+                s.remove(0);
+            }
+            s.join("/")
+        })
+        .collect();
+    let pick = cands
+        .iter()
+        .find(|p| is_host_path(p))
+        .or(cands.first())
+        .cloned()
+        .unwrap_or_default();
+    Ok(pick)
 }
 
 fn is_version(s: &str) -> bool {
+    if s == "latest" {
+        return true;
+    }
     let d = s.strip_prefix('v').unwrap_or(s);
     !d.is_empty()
         && d.chars().next().is_some_and(|c| c.is_ascii_digit())
@@ -148,7 +175,15 @@ fn is_version(s: &str) -> bool {
 
 /// A path shaped like a git host API (the common REST and GraphQL path shapes).
 pub fn is_host_path(p: &str) -> bool {
-    let first = p.split('/').next().unwrap_or("");
+    let mut it = p.split('/');
+    let first = it.next().unwrap_or("");
+    let second = it.next().unwrap_or("");
+    // git and changes are common words: git/repositories (an _apis host) and changes/<id> only.
+    match first {
+        "git" => return second == "repositories",
+        "changes" => return !second.is_empty(),
+        _ => {}
+    }
     matches!(
         first,
         "repos"
@@ -156,6 +191,7 @@ pub fn is_host_path(p: &str) -> bool {
             | "user"
             | "users"
             | "graphql"
+            | "query"
             | "projects"
             | "groups"
             | "repositories"
@@ -166,8 +202,7 @@ pub fn is_host_path(p: &str) -> bool {
             | "app"
             | "admin"
             | "markdown"
-            | "git"
-            | "changes"
+            | "accounts"
     )
 }
 
@@ -1455,7 +1490,46 @@ pub fn decide(req: &HostRequest) -> Option<Check> {
             "a curl or wget write that does not switch off the default config file (curl -q first, wget --no-config first), which can change the request",
         ));
     }
+    // A planted config file can turn a git host read into a write (-X, -d, --next), and the
+    // ways to plant one are endless. So any curl or wget that names a git host, reads too,
+    // must switch the config file off.
+    if req.config_client && !req.no_config && names_git_host(req) {
+        return Some(Check::Ask(
+            "a curl or wget call to a git host that does not switch off the default config file (curl -q first, wget --no-config first), which can turn it into a write",
+        ));
+    }
     r
+}
+
+/// True when the request names a git host: a host API path, a host name with a label that
+/// starts with git or a known VCS remote host, or targets the guard cannot all see.
+fn names_git_host(req: &HostRequest) -> bool {
+    if req.vcs_api || req.extra_targets > 0 {
+        return true;
+    }
+    let Some(t) = req.target.as_deref() else {
+        return false;
+    };
+    if t.contains('$') || api_path(t).map_or(true, |p| is_host_path(&p)) {
+        return true;
+    }
+    let rest = t.split_once("://").map_or(t, |(_, r)| r);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let hostname = authority
+        .rsplit('@')
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !hostname.contains('.') {
+        return false;
+    }
+    hostname.split('.').any(|l| l.starts_with("git"))
+        || crate::adapters::catalog(crate::adapters::Slot::Vcs)
+            .flat_map(|s| s.remote_hosts.iter())
+            .any(|h| hostname.contains(h))
 }
 
 fn decide_core(req: &HostRequest) -> Option<Check> {
@@ -1496,7 +1570,7 @@ fn decide_core(req: &HostRequest) -> Option<Check> {
             "a request to a target the guard cannot see (a variable or no URL)",
         ));
     };
-    let graphql_path = path == "graphql" || path.ends_with("/graphql");
+    let graphql_path = path == "graphql" || path.ends_with("/graphql") || path == "query";
     if !read {
         // A write to a git host endpoint that is not on the allowlist is denied whatever its
         // body says.
@@ -1516,7 +1590,7 @@ fn decide_core(req: &HostRequest) -> Option<Check> {
     if !req.unknowns.is_empty() {
         return Some(Check::Ask("a git host request the guard cannot fully parse (a file body, an unknown flag or an escape)"));
     }
-    let graphql = path == "graphql" || path.ends_with("/graphql");
+    let graphql = graphql_path;
     if graphql {
         let q = req.fields.get("query");
         return match q {

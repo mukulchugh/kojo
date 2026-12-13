@@ -57,8 +57,8 @@ fn rx(cell: &'static OnceLock<Regex>, p: &str) -> &'static Regex {
 /// branch and HEAD, read with `git show`. A branch cannot loosen its own gates by editing
 /// `kojo.json`, because the working-tree copy is never read for gate rules. When it cannot be
 /// read, `cfg` is None and every gate that needs it fails closed.
-/// `local` is the working-tree copy, used only for names (branch prefix, team key, default
-/// base for the fresh and ready gates), never for a pass/fail rule.
+/// `local` is the working-tree copy, used only for names (branch prefix, team key), never for a
+/// pass/fail rule and never for the base branch name.
 pub struct Ctx {
     pub root: PathBuf,
     pub cfg: Option<KojoConfig>,

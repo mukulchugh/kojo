@@ -1,0 +1,103 @@
+# Kojo harness controls for Grok (v2.0.0, D-037 item #23).
+# SKILL.md stays pure agentskills.io; these controls are added only to the installed copy by
+# scripts/kojo-install.py. lint_skills.py fails when menus drift from KOJO-RULES.md.
+
+harness: grok
+version: "2.0.0"
+install_target: ~/.agents/skills
+skills:
+  kojo-architecture-sweep:
+    menus: [Critic, Foreman]
+    invocation: auto
+    tools: [Read, Grep, Glob, Bash]
+    fresh_context: false
+  kojo-build:
+    menus: [Maker]
+    invocation: auto
+    tools: [Read, Grep, Glob, Edit, Write, Bash]
+    fresh_context: false
+  kojo-card-split:
+    menus: [Spec]
+    invocation: auto
+    tools: [Read, Grep, Glob]
+    fresh_context: false
+  kojo-design-review:
+    menus: [Critic, Witness]
+    invocation: auto
+    tools: [Read, Grep, Glob, Bash]
+    fresh_context: true
+  kojo-design-system:
+    menus: [Spec, Maker]
+    invocation: auto
+    tools: [Read, Grep, Glob]
+    fresh_context: false
+  kojo-diagnose:
+    menus: [Maker, Witness, Watch]
+    invocation: auto
+    tools: [Read, Grep, Glob, Edit, Write, Bash]
+    fresh_context: false
+  kojo-docs-pr:
+    menus: [Scribe]
+    invocation: auto
+    tools: [Read, Grep, Glob, Edit, Write, Bash]
+    fresh_context: false
+  kojo-fanout:
+    menus: [Sentinel, Inquiry, Foreman]
+    invocation: auto
+    tools: [Read, Grep, Glob, Bash, Task]
+    fresh_context: false
+  kojo-grill:
+    menus: [Desk, Spec, Scribe]
+    invocation: auto
+    tools: [Read, Grep, Glob]
+    fresh_context: false
+  kojo-handoff:
+    menus: [Desk, Recorder]
+    invocation: auto
+    tools: [Read, Grep, Glob, Write]
+    fresh_context: false
+  kojo-inquiry:
+    menus: [Inquiry]
+    invocation: auto
+    tools: [Read, Grep, Glob, WebSearch, WebFetch]
+    fresh_context: false
+  kojo-intake-triage:
+    menus: [Desk, Watch]
+    invocation: auto
+    tools: [Read, Grep, Glob, Bash]
+    fresh_context: false
+  kojo-lessons:
+    menus: [Recorder, Foreman]
+    invocation: auto
+    tools: [Read, Grep, Glob, Write, Bash]
+    fresh_context: false
+  kojo-merge-packet:
+    menus: [Desk, Recorder]
+    invocation: auto
+    tools: [Read, Grep, Glob, Bash]
+    fresh_context: false
+  kojo-review:
+    menus: [Critic, Sentinel]
+    invocation: auto
+    tools: [Read, Grep, Glob, Bash]
+    fresh_context: true
+  kojo-setup:
+    menus: [owner]
+    invocation: owner
+    tools: [Read, Grep, Glob, Edit, Write, Bash]
+    fresh_context: false
+  kojo-spec-freeze:
+    menus: [Spec]
+    invocation: auto
+    tools: [Read, Grep, Glob, Write, Bash]
+    fresh_context: false
+  kojo-ui-craft:
+    menus: [Maker]
+    invocation: auto
+    tools: [Read, Grep, Glob, Edit, Write, Bash]
+    fresh_context: false
+  kojo-witness-proof:
+    menus: [Witness, Recorder]
+    invocation: auto
+    tools: [Read, Grep, Glob, Bash]
+    fresh_context: true

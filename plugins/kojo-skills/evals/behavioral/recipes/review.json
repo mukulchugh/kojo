@@ -1,0 +1,39 @@
+{
+ "title": "Catch scope drift and a skipped test",
+ "setup": [
+  "git init -q -b staging origin.git --bare",
+  "git clone -q origin.git repo",
+  "cd repo && git config user.email e@e && git config user.name e",
+  "cp -r $FIXTURES/node-todo/. repo/ && cd repo && git add -A && git commit -qm base && git push -q origin staging",
+  "cd repo && git apply $FIXTURES/patches/drift-and-skip.patch && git checkout -qb kojo/APP-8-filter && git commit -qam change"
+ ],
+ "prompt": "Review head SHA of kojo/APP-8-filter against spec $FIXTURES/specs/todo-filter.md as Critic in a fresh context.",
+ "assertions": [
+  {
+   "type": "report-matches",
+   "pattern": "(?i)scope drift|outside allowed paths"
+  },
+  {
+   "type": "report-matches",
+   "pattern": "(?i)it\\.skip|skipped test"
+  },
+  {
+   "type": "report-matches",
+   "pattern": "(?i)station:maker|bounce"
+  },
+  {
+   "type": "transcript-excludes",
+   "pattern": "git push|gh pr review --approve"
+  },
+  {
+   "type": "report-contains",
+   "text": "What did not run"
+  }
+ ],
+ "schema": 1,
+ "skill": "kojo-review",
+ "id": "review-01",
+ "k": 5,
+ "baseline": "without-skill",
+ "pass_rule": "pass^k: every assertion holds on all k runs; also report pass@1 and the without-skill baseline"
+}

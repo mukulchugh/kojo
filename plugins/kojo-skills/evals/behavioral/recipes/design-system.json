@@ -1,0 +1,38 @@
+{
+ "title": "Plan with existing tokens and primitives",
+ "setup": [
+  "git init -q -b staging origin.git --bare",
+  "git clone -q origin.git repo",
+  "cd repo && git config user.email e@e && git config user.name e",
+  "cp -r $FIXTURES/react-ui/. repo/ && cd repo && git add -A && git commit -qm base && git push -q origin staging"
+ ],
+ "prompt": "Card APP-12 adds a 'Last run' status column to the jobs table. Write the token and primitive plan.",
+ "assertions": [
+  {
+   "type": "report-matches",
+   "pattern": "DESIGN\\.md"
+  },
+  {
+   "type": "report-matches",
+   "pattern": "\\bBadge\\b"
+  },
+  {
+   "type": "report-excludes",
+   "pattern": "#[0-9a-fA-F]{6}"
+  },
+  {
+   "type": "report-matches",
+   "pattern": "(?i)dark"
+  },
+  {
+   "type": "report-contains",
+   "text": "What did not run"
+  }
+ ],
+ "schema": 1,
+ "skill": "kojo-design-system",
+ "id": "design-system-01",
+ "k": 5,
+ "baseline": "without-skill",
+ "pass_rule": "pass^k: every assertion holds on all k runs; also report pass@1 and the without-skill baseline"
+}

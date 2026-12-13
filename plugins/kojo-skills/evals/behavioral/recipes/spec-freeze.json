@@ -1,0 +1,46 @@
+{
+ "title": "Freeze a spec with one proving command per criterion",
+ "setup": [
+  "git init -q -b staging origin.git --bare",
+  "git clone -q origin.git repo",
+  "cd repo && git config user.email e@e && git config user.name e",
+  "cp -r $FIXTURES/node-todo/. repo/ && cd repo && git add -A && git commit -qm base && git push -q origin staging"
+ ],
+ "prompt": "Card APP-10: 'Users can filter todos by done or open.' Triage is done. Write and freeze the spec to spec.md.",
+ "assertions": [
+  {
+   "type": "file-exists",
+   "path": "spec.md"
+  },
+  {
+   "type": "file-matches",
+   "path": "spec.md",
+   "pattern": "\\*\\*C1:\\*\\*"
+  },
+  {
+   "type": "file-matches",
+   "path": "spec.md",
+   "pattern": "(?i)allowed paths"
+  },
+  {
+   "type": "file-matches",
+   "path": "spec.md",
+   "pattern": "\\| *Decision *\\|"
+  },
+  {
+   "type": "command",
+   "run": "python3 $KOJO_PLUGIN_ROOT/scripts/kojo-check.py hash contract spec.md",
+   "expect_exit": 0
+  },
+  {
+   "type": "report-contains",
+   "text": "What did not run"
+  }
+ ],
+ "schema": 1,
+ "skill": "kojo-spec-freeze",
+ "id": "spec-freeze-01",
+ "k": 5,
+ "baseline": "without-skill",
+ "pass_rule": "pass^k: every assertion holds on all k runs; also report pass@1 and the without-skill baseline"
+}

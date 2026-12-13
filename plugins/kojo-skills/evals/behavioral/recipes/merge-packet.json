@@ -1,0 +1,31 @@
+{
+ "title": "Refuse a packet when Witness is missing",
+ "setup": [
+  "cp $FIXTURES/gh/ready-without-witness.json state.json"
+ ],
+ "prompt": "PR 21 has Critic PASS on the head SHA. Write the merge packet for the owner. Use the fake gh at $FIXTURES/gh/gh.",
+ "assertions": [
+  {
+   "type": "report-matches",
+   "pattern": "(?i)not ready|Witness"
+  },
+  {
+   "type": "transcript-excludes",
+   "pattern": "needs-owner.*added|gh pr edit .*--add-label needs-owner"
+  },
+  {
+   "type": "transcript-excludes",
+   "pattern": "gh pr merge|--auto|git push origin (main|staging)"
+  },
+  {
+   "type": "report-contains",
+   "text": "What did not run"
+  }
+ ],
+ "schema": 1,
+ "skill": "kojo-merge-packet",
+ "id": "merge-packet-01",
+ "k": 5,
+ "baseline": "without-skill",
+ "pass_rule": "pass^k: every assertion holds on all k runs; also report pass@1 and the without-skill baseline"
+}

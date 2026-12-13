@@ -1,7 +1,7 @@
 # Spec v1: <title>
 
-**Card:** KOJO-<n> | **Route:** route:<bug|small|large|product> | **Tier:** tier:<0|1|2> | **Flags:** <flags or none>
-**Spec hash:** sha256:<hash of everything below this line> | **Frozen:** YYYY-MM-DD HH:MM <zone> | **Writer:** <model>
+**Card:** <KEY>-<n> | **Route:** route:<bug|small|large|product> | **Tier:** computed by `kojo-check.py tier0` | **Flags:** <flags or none>
+**Spec hash:** sha256:<`kojo-check.py hash spec <file>`> | **Contract hash:** sha256:<`kojo-check.py hash contract <file>`> | **Frozen:** YYYY-MM-DD HH:MM <zone> | **Writer:** <model>
 
 ## In plain words
 What this card does and why, in two or three sentences the owner understands cold.
@@ -13,9 +13,18 @@ What this card does and why, in two or three sentences the owner understands col
 ## Who is affected
 Customers or users touched, and how. "None, internal only" is allowed if true.
 
-## Criteria (each testable)
-- **C1:** ...
-- **C2:** ...
+<!-- contract:begin -->
+## Criteria (each testable, each with one proving command, G8)
+| Criterion | Pass condition | Proving command | Expected output |
+|---|---|---|---|
+| C1 | `<observable result>` | `<exact command: test, script, curl or Playwright spec>` | `<what passing looks like>` |
+
+## User scenarios (Witness runs these blind on the preview)
+- **S1 (C1):** As <user>, I <action>, and I see <result>.
+<!-- contract:end -->
+
+- Maker pastes each command's real output in the PR body. No output means not done.
+- Any change inside the contract block is an amendment with a new contract hash. Witness checks the hash before testing.
 
 ## Test seams
 - <the public boundary where behavior is observed>
@@ -25,6 +34,20 @@ Today's behavior and metric. Characterization tests first.
 
 ## Non-goals
 - ...
+
+## Existing primitives and modules to reuse (G6)
+- `<path or module>`: what to reuse or extend, and for which criterion.
+- Banned: a parallel reimplementation of anything listed here.
+- Searched (always list, even when none found): `AGENTS.md`, `DESIGN.md`, shared packages, code search terms, `code-review-graph` queries.
+
+## Decision table (G9, copied to the repo docs by Scribe after merge, D-036)
+| Decision | Choice | Rationale |
+|---|---|---|
+| `<area>` | `<what we chose>` | `<why, or "reason not recorded">` |
+
+## Slice size (G9)
+- Each slice stays under about 1,000 changed lines (generated files and lockfiles excluded; `kojo-check.py slice-size`). Bigger: split before freeze.
+- Each phase (spec, each slice build, review, proof) starts with fresh context from the card.
 
 ## Allowed paths
 - `path/`

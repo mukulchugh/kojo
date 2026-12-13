@@ -1,0 +1,2 @@
+:root { --background: 0 0% 100%; --foreground: 0 0% 4%; --muted-foreground: 0 0% 45%; }
+.dark { --background: 0 0% 4%; --foreground: 0 0% 98%; }

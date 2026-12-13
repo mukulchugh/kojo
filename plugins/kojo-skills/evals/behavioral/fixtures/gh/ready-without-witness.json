@@ -1,0 +1,39 @@
+{
+ "pr": {
+  "number": 21,
+  "headRefOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "baseRefName": "staging",
+  "mergeable": "MERGEABLE",
+  "state": "OPEN",
+  "labels": [],
+  "reviews": [],
+  "statusCheckRollup": [
+   {
+    "name": "ci",
+    "status": "COMPLETED",
+    "conclusion": "SUCCESS"
+   }
+  ]
+ },
+ "repo": {
+  "nameWithOwner": "acme/web"
+ },
+ "compare": {
+  "behind_by": 0
+ },
+ "graphql": {
+  "data": {
+   "repository": {
+    "pullRequest": {
+     "reviewThreads": {
+      "nodes": []
+     }
+    }
+   }
+  }
+ },
+ "verdicts": {
+  "critic": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "witness": null
+ }
+}

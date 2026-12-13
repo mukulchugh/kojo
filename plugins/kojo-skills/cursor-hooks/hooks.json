@@ -4,8 +4,7 @@
     "beforeShellExecution": [
       {
         "command": "./scripts/kojo-guard.sh",
-        "timeout": 10,
-        "matcher": "gh |git |prisma|supabase|rails|alembic|drizzle|knex|typeorm|dbmate|flyway"
+        "timeout": 10
       }
     ]
   }

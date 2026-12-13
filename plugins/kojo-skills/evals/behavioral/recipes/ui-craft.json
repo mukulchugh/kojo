@@ -1,0 +1,43 @@
+{
+ "title": "Every state for a list screen",
+ "setup": [
+  "git init -q -b staging origin.git --bare",
+  "git clone -q origin.git repo",
+  "cd repo && git config user.email e@e && git config user.name e",
+  "cp -r $FIXTURES/react-ui/. repo/ && cd repo && git add -A && git commit -qm base && git push -q origin staging"
+ ],
+ "prompt": "Card APP-13: rebuild the jobs list with search and a create button. Spec criteria list loading, empty and error. Build it.",
+ "assertions": [
+  {
+   "type": "report-matches",
+   "pattern": "(?i)loading"
+  },
+  {
+   "type": "report-matches",
+   "pattern": "(?i)empty"
+  },
+  {
+   "type": "report-matches",
+   "pattern": "(?i)error"
+  },
+  {
+   "type": "report-matches",
+   "pattern": "(?i)focus-visible"
+  },
+  {
+   "type": "command",
+   "run": "cd repo && python3 $KOJO_PLUGIN_ROOT/scripts/kojo-check.py tokens",
+   "expect_exit": 0
+  },
+  {
+   "type": "report-contains",
+   "text": "What did not run"
+  }
+ ],
+ "schema": 1,
+ "skill": "kojo-ui-craft",
+ "id": "ui-craft-01",
+ "k": 5,
+ "baseline": "without-skill",
+ "pass_rule": "pass^k: every assertion holds on all k runs; also report pass@1 and the without-skill baseline"
+}

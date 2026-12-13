@@ -45,3 +45,11 @@ This directory holds the Quivly-specific values layered on top of the generic co
 - **Wiring:** Complete in this repo.
 - **Conveyor and Upstash QStash:** Pending creation of the factory-only Upstash account. Until Conveyor is live, each station moves its own `station:*` label on `DESK` (with Owner approval for Linear writes).
 - **Decisions log:** See [`decisions.md`](decisions.md).
+
+- [docs-map.md](docs-map.md): where `quivly/quivly-app` keeps each kind of doc and its ADR format; Scribe logs decisions there (DEC-020)
+
+## Design adapter (v2.1.0)
+
+- [design-map.md](design-map.md): Quivly's filled-in design map for `kojo-design-system` (tokens, indigo usage, primitives, motion, dark mode, allowlist), read from `quivly/quivly-app` on `staging` 2026-12-12.
+- [kojo.json](kojo.json): Quivly's one Kojo file (v2.1.0, schema `plugins/kojo-skills/schemas/kojo.schema.json`). Commit it at the quivly-app root; every gate reads it. Banned imports live in `boundaries.forbiddenPatterns`, allowlists in `design.*`, and `ratchet.baseline` stays null until the owner runs `kojo-setup.sh --baseline`.
+- The plugin's owner label is `needs-owner`. Quivly's Linear team still uses `needs-mukul` until the owner renames it or reruns `/kojo-init`.

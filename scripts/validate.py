@@ -71,6 +71,12 @@ def parse_frontmatter(path):
                 data[key] = []
             else:
                 data[key] = unquote(path, key, val)
+        elif key is not None and line.startswith("  ") and re.match(r"^\s+[A-Za-z][A-Za-z0-9_-]*:\s*\S", line) \
+                and (data.get(key) == [] or isinstance(data.get(key), dict)):
+            if data.get(key) == []:
+                data[key] = {}
+            k2, v2 = line.strip().split(":", 1)
+            data[key][k2.strip()] = unquote(path, key + "." + k2.strip(), v2.strip())
         elif line.lstrip().startswith("- ") and key is not None and isinstance(data.get(key), list):
             data[key].append(unquote(path, key, line.lstrip()[2:].strip()))
         elif key is not None and line.startswith(" "):
@@ -113,8 +119,8 @@ def check_named(path, kind, expect_name, require_when=False):
     else:
         if len(desc) > 1024:
             err(path, "description is %d chars (max 1024)" % len(desc))
-        if require_when and not re.match(r"\s*Use (when|once|to|for)\b", desc):
-            err(path, "skill description must say WHEN to use it (start with 'Use when ...')")
+        if require_when and not re.search(r"\bUse (when|once|to|for)\b", desc):
+            err(path, "skill description must say WHEN to use it (a 'Use when ...' sentence; lint_skills.py checks the rest)")
     return fm, body
 
 
@@ -211,6 +217,12 @@ def check_plugin(name, root):
                 continue
             fm, body = check_named(sk, "skill", d, require_when=True)
             if fm is not None:
+                extra = sorted(set(fm) - {"name", "description", "metadata"})
+                if extra:
+                    err(sk, "frontmatter keys %s are not agentskills.io; put harness controls in harness/*.yaml" % extra)
+                meta = fm.get("metadata")
+                if not isinstance(meta, dict) or not meta.get("station") or not SEMVER.match(str(meta.get("version", ""))):
+                    err(sk, "metadata needs station and a semver version")
                 skills.append(d)
                 if "Credit:" not in body:
                     err(sk, "missing a 'Credit:' line (source skill or 'Kojo original')")

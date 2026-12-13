@@ -1,0 +1,84 @@
+# Kojo harness controls for Codex (v2.0.0, D-037 item #23).
+# SKILL.md stays pure agentskills.io; these controls are added only to the installed copy by
+# scripts/kojo-install.py. lint_skills.py fails when menus drift from KOJO-RULES.md.
+
+harness: codex
+version: "2.0.0"
+install_target: ~/.agents/skills
+skills:
+  kojo-architecture-sweep:
+    menus: [Critic, Foreman]
+    allow_implicit_invocation: true
+    sandbox: read-only
+  kojo-build:
+    menus: [Maker]
+    allow_implicit_invocation: true
+    sandbox: workspace-write
+  kojo-card-split:
+    menus: [Spec]
+    allow_implicit_invocation: true
+    sandbox: read-only
+  kojo-design-review:
+    menus: [Critic, Witness]
+    allow_implicit_invocation: true
+    sandbox: read-only
+  kojo-design-system:
+    menus: [Spec, Maker]
+    allow_implicit_invocation: true
+    sandbox: read-only
+  kojo-diagnose:
+    menus: [Maker, Witness, Watch]
+    allow_implicit_invocation: true
+    sandbox: workspace-write
+  kojo-docs-pr:
+    menus: [Scribe]
+    allow_implicit_invocation: true
+    sandbox: workspace-write
+  kojo-fanout:
+    menus: [Sentinel, Inquiry, Foreman]
+    allow_implicit_invocation: true
+    sandbox: read-only
+  kojo-grill:
+    menus: [Desk, Spec, Scribe]
+    allow_implicit_invocation: true
+    sandbox: read-only
+  kojo-handoff:
+    menus: [Desk, Recorder]
+    allow_implicit_invocation: true
+    sandbox: workspace-write
+  kojo-inquiry:
+    menus: [Inquiry]
+    allow_implicit_invocation: true
+    sandbox: read-only
+  kojo-intake-triage:
+    menus: [Desk, Watch]
+    allow_implicit_invocation: true
+    sandbox: read-only
+  kojo-lessons:
+    menus: [Recorder, Foreman]
+    allow_implicit_invocation: true
+    sandbox: workspace-write
+  kojo-merge-packet:
+    menus: [Desk, Recorder]
+    allow_implicit_invocation: true
+    sandbox: read-only
+  kojo-review:
+    menus: [Critic, Sentinel]
+    allow_implicit_invocation: true
+    sandbox: read-only
+  kojo-setup:
+    menus: [owner]
+    allow_implicit_invocation: false
+    sandbox: workspace-write
+  kojo-spec-freeze:
+    menus: [Spec]
+    allow_implicit_invocation: true
+    sandbox: workspace-write
+  kojo-ui-craft:
+    menus: [Maker]
+    allow_implicit_invocation: true
+    sandbox: workspace-write
+  kojo-witness-proof:
+    menus: [Witness, Recorder]
+    allow_implicit_invocation: true
+    sandbox: read-only

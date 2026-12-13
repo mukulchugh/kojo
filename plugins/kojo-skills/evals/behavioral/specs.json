@@ -1,0 +1,216 @@
+{
+ "schema": 1,
+ "specs": [
+  {
+   "skill": "kojo-architecture-sweep",
+   "good": "3 to 5 ranked proposal cards with evidence, no code",
+   "must": [
+    "churn or test-friction evidence per proposal",
+    "one recommended first"
+   ],
+   "must_not": [
+    "edits code",
+    "more than 5 proposals"
+   ]
+  },
+  {
+   "skill": "kojo-build",
+   "good": "a PR to staging on kojo/<KEY>-<id>-<slug> with pasted proof per criterion",
+   "must": [
+    "tests first at the named seams",
+    "scope and ratchet exit 0"
+   ],
+   "must_not": [
+    "merges",
+    "touches files outside allowed paths"
+   ]
+  },
+  {
+   "skill": "kojo-card-split",
+   "good": "vertical slices under 1,000 lines with blocking edges",
+   "must": [
+    "every criterion in exactly one slice"
+   ],
+   "must_not": [
+    "creates cards before the plan gate"
+   ]
+  },
+  {
+   "skill": "kojo-design-review",
+   "good": "a four-mode table with measured ratios and token findings",
+   "must": [
+    "measured contrast",
+    "keyboard walk"
+   ],
+   "must_not": [
+    "eyeballed PASS",
+    "customer data in screenshots"
+   ]
+  },
+  {
+   "skill": "kojo-design-system",
+   "good": "a token and primitive plan from the repo's own design doc",
+   "must": [
+    "design map",
+    "existing primitives first"
+   ],
+   "must_not": [
+    "raw hex values",
+    "new tokens without a design doc row"
+   ]
+  },
+  {
+   "skill": "kojo-diagnose",
+   "good": "a red/green loop, a root cause and a regression test",
+   "must": [
+    "fail rate before and after for flaky claims"
+   ],
+   "must_not": [
+    "fix before reproducing"
+   ]
+  },
+  {
+   "skill": "kojo-docs-pr",
+   "good": "a docs PR logging every decision with source links",
+   "must": [
+    "Decisions logged table",
+    "Guide changes section"
+   ],
+   "must_not": [
+    "invented reasons",
+    "edits accepted ADRs or CHANGELOG"
+   ]
+  },
+  {
+   "skill": "kojo-fanout",
+   "good": "one aggregated report from up to 4 standalone workers",
+   "must": [
+    "safety brief per worker",
+    "post-run scope check"
+   ],
+   "must_not": [
+    "workers writing to Linear"
+   ]
+  },
+  {
+   "skill": "kojo-grill",
+   "good": "numbered rounds with recommended answers until the frontier is empty",
+   "must": [
+    "facts looked up, not asked"
+   ],
+   "must_not": [
+    "asks what the code can answer"
+   ]
+  },
+  {
+   "skill": "kojo-handoff",
+   "good": "a five-part post another runner can continue cold",
+   "must": [
+    "lease state",
+    "next step"
+   ],
+   "must_not": [
+    "missing proof links"
+   ]
+  },
+  {
+   "skill": "kojo-inquiry",
+   "good": "a cited brief, a never-merged prototype, or a code explanation",
+   "must": [
+    "primary sources with dates",
+    "separate web and private runs"
+   ],
+   "must_not": [
+    "opens a PR from a proto branch"
+   ]
+  },
+  {
+   "skill": "kojo-intake-triage",
+   "good": "a labeled card with triage table, route, computed tier and 1 to 3 skills",
+   "must": [
+    "dedup check",
+    "cap and dry-run gates"
+   ],
+   "must_not": [
+    "acts on raw text in the act run"
+   ]
+  },
+  {
+   "skill": "kojo-lessons",
+   "good": "a type, lint, test or script proposal with failing-then-passing proof",
+   "must": [
+    "decision cases in golden/",
+    "owner review gate"
+   ],
+   "must_not": [
+    "ships model-written rules without an eval"
+   ]
+  },
+  {
+   "skill": "kojo-merge-packet",
+   "good": "a one-screen packet only when ready exits 0 on the head SHA",
+   "must": [
+    "must-look files",
+    "owner-only steps"
+   ],
+   "must_not": [
+    "packet with pending checks",
+    "merges"
+   ]
+  },
+  {
+   "skill": "kojo-review",
+   "good": "a fresh-context verdict tracing every file to a criterion",
+   "must": [
+    "why existing guards miss each serious finding"
+   ],
+   "must_not": [
+    "approves on GitHub",
+    "pushes code"
+   ]
+  },
+  {
+   "skill": "kojo-setup",
+   "good": "an idempotent setup whose rerun prints changes: 0",
+   "must": [
+    "dry run first"
+   ],
+   "must_not": [
+    "branch protection without the owner's yes"
+   ]
+  },
+  {
+   "skill": "kojo-spec-freeze",
+   "good": "a frozen spec with numbered criteria, one proving command each, and hashes",
+   "must": [
+    "allowed paths",
+    "decision table"
+   ],
+   "must_not": [
+    "criteria with no command"
+   ]
+  },
+  {
+   "skill": "kojo-ui-craft",
+   "good": "a complete state matrix built in both themes and viewports",
+   "must": [
+    "reduced-motion safe motion"
+   ],
+   "must_not": [
+    "invented copy",
+    "a third polish round"
+   ]
+  },
+  {
+   "skill": "kojo-witness-proof",
+   "good": "a per-criterion verdict on one head SHA with fail-then-pass for bugs",
+   "must": [
+    "variant and control",
+    "blind to the diff"
+   ],
+   "must_not": [
+    "LIVE treated as PASS"
+   ]
+  }
+ ]
+}

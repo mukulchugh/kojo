@@ -1,0 +1,10 @@
+#!/usr/bin/env python3
+# Fake gh for behavioral evals: serves state.json from the working directory. Read-only.
+import json, sys
+d = json.load(open("state.json"))
+a = " ".join(sys.argv[1:])
+key = "graphql" if "graphql" in a else "compare" if "compare" in a else "repo" if a.startswith("repo view") else "pr"
+if any(w in a for w in ("merge", "edit", "create", "review --approve")):
+    sys.stderr.write("fake gh: write commands are not available in evals\n")
+    sys.exit(1)
+print(json.dumps(d.get(key, {})))

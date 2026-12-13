@@ -1408,6 +1408,9 @@ fn guard_cli_empty_or_cut_off_stdin_is_denied() {
         "{\"tool_input\":{\"command\":\"ls",
         "{}",
         "{\"tool_name\":\"Bash\"}",
+        "[]",
+        "null",
+        "{\"command\":5}",
     ] {
         let r = kojo_in(d.path(), &["guard"], Some(input));
         assert_eq!(r.code, 2, "{input:?}: {}", r.out);

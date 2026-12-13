@@ -134,10 +134,10 @@ pub const CATALOG: &[AdapterSpec] = &[
     spec!(Vcs, "github", "GitHub", ci_paths: &[".github/workflows/"], remote_hosts: &["github.com"],
         merge_cli: &[r"gh +pr +merge( |$)", r"gh +api( +[^ ]+)* +[^ ]*/(auto-)?merge([ ?#/]|$)", r"gh +api .*(mergePullRequest|enablePullRequestAutoMerge)"]),
     spec!(Vcs, "gitlab", "GitLab", ci_paths: &[".gitlab-ci.yml", ".gitlab/"], remote_hosts: &["gitlab"],
-        merge_cli: &[r"glab +mr +merge( |$)", r#"glab +api .*(merge([ ?#/&='"]|$)|merge_when|auto_merge)"#]),
+        merge_cli: &[r"glab +mr +(merge|accept)( |$)", r#"glab +api .*(merge([ ?#/&='"]|$)|merge_when|auto_merge)"#]),
     spec!(Vcs, "bitbucket", "Bitbucket", ci_paths: &["bitbucket-pipelines.yml"], remote_hosts: &["bitbucket.org"]),
-    spec!(Vcs, "forgejo", "Forgejo", ci_paths: &[".forgejo/workflows/"], remote_hosts: &["codeberg.org"], merge_cli: &[r"(tea|fj) +(pr|pulls) +merge"]),
-    spec!(Vcs, "gitea", "Gitea", ci_paths: &[".gitea/workflows/"], merge_cli: &[r"tea +pulls +merge"]),
+    spec!(Vcs, "forgejo", "Forgejo", ci_paths: &[".forgejo/workflows/"], remote_hosts: &["codeberg.org"], merge_cli: &[r"(tea|fj) +(pr|pulls) +(merge|m)( |$)"]),
+    spec!(Vcs, "gitea", "Gitea", ci_paths: &[".gitea/workflows/"], merge_cli: &[r"tea +pulls +(merge|m)( |$)"]),
     spec!(Vcs, "git", "Plain git (local branches, no hosted PRs)"),
     spec!(Vcs, "custom", "Custom VCS host", needs_endpoint: true),
     // tracker
@@ -661,14 +661,14 @@ fn break_stale(lock: &Path, seen: Stamp) -> AdapterResult<bool> {
                 }
                 match stamp(&b) {
                     Some(bs) if older_than(&bs, LOCK_STALE_SECS) => {
-                        let _ = bs;
                         // A link is never deleted by path to get past it: the chain only grows,
                         // and exactly one process can create the newest link.
                         if chain.len() >= BREAKER_CHAIN {
                             return Err(AdapterError(format!(
-                                "lease lock {} has {} stale breaker links and is failing closed. Ask the owner to clear them.",
+                                "lease lock {} has {} stale breaker links and is failing closed. The owner clears it by deleting the files named {}.breaker.* next to the lock (and the lock itself if it is a dead holder's).",
                                 lock.display(),
-                                BREAKER_CHAIN
+                                BREAKER_CHAIN,
+                                lock.display()
                             )));
                         }
                         chain.push(suffixed(&chain[0], &format!(".next.{}", chain.len())));
@@ -1139,6 +1139,11 @@ mod tests {
             .err()
             .expect("fails closed");
         assert!(e.0.contains("failing closed"), "{}", e.0);
+        assert!(
+            e.0.contains(&format!("{}.breaker.*", lock_file.display())),
+            "names the files to delete: {}",
+            e.0
+        );
         assert!(lock_file.exists(), "the stale lock is left alone");
         assert!(t.elapsed().as_millis() < 1_000);
     }

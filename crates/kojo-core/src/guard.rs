@@ -269,8 +269,28 @@ fn decide_inner(raw: &str, repo_root: Option<&Path>, tamper: Tamper) -> Decision
     {
         return Decision::deny("the hook input is incomplete JSON. Nothing unreadable is allowed.");
     }
+    match serde_json::from_str::<Value>(trimmed) {
+        Ok(Value::Object(_)) | Err(_) => {}
+        Ok(_) => {
+            return Decision::deny(
+                "the hook input is JSON but not an object with a command (null, an array, a number). Nothing unreadable is allowed.",
+            )
+        }
+    }
     let (cmds, files) = input_leaves(raw);
     if let Ok(Value::Object(o)) = serde_json::from_str::<Value>(trimmed) {
+        let odd_command = [Some(&Value::Object(o.clone())), o.get("tool_input")]
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c.get("command"))
+            .any(|c| {
+                !(c.is_string() || c.as_array().is_some_and(|a| a.iter().all(Value::is_string)))
+            });
+        if odd_command {
+            return Decision::deny(
+                "the hook input has a command that is not a string (a number, an object). Nothing unreadable is allowed.",
+            );
+        }
         let is_bash = o
             .get("tool_name")
             .and_then(Value::as_str)
@@ -589,6 +609,81 @@ const GIT_WRITERS: [&str; 10] = [
     "switch",
 ];
 
+/// Paths a download command writes to: curl --output-dir, -o and --output; wget -P, -O and -o
+/// (and their long forms); a git host CLI's -D/--dir, -O/--output and the target of a clone.
+fn download_targets(c: &shell::SimpleCmd) -> Vec<String> {
+    let name = c.name();
+    let rest: Vec<&str> = c.argv.iter().skip(1).map(String::as_str).collect();
+    let (long, short): (&[&str], &[char]) = match name {
+        "curl" => (&["--output", "--output-dir"], &['o']),
+        "wget" => (
+            &[
+                "--directory-prefix",
+                "--output-document",
+                "--output-file",
+                "--append-output",
+            ],
+            &['P', 'O', 'o', 'a'],
+        ),
+        n if shell::is_vcs_cli(n) => (&["--dir", "--directory", "--output"], &['D', 'O']),
+        _ => return Vec::new(),
+    };
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < rest.len() {
+        let w = rest[i];
+        if let Some(f) = w.strip_prefix("--") {
+            let (k, v) = match f.split_once('=') {
+                Some((k, v)) => (k, Some(v)),
+                None => (f, None),
+            };
+            let key = format!("--{k}");
+            if long.contains(&key.as_str()) {
+                match v {
+                    Some(v) => out.push(v.to_string()),
+                    None => {
+                        if let Some(n) = rest.get(i + 1) {
+                            out.push((*n).to_string());
+                        }
+                        i += 1;
+                    }
+                }
+            }
+        } else if w.len() > 1 && w.starts_with('-') {
+            // A short bundle: flag letters, then the first value-taking letter takes the rest of
+            // the word, or the next word.
+            let chars: Vec<char> = w[1..].chars().collect();
+            for (j, ch) in chars.iter().enumerate() {
+                if short.contains(ch) {
+                    let tail: String = chars[j + 1..].iter().collect();
+                    if tail.is_empty() {
+                        if let Some(n) = rest.get(i + 1) {
+                            out.push((*n).to_string());
+                        }
+                        i += 1;
+                    } else {
+                        out.push(tail);
+                    }
+                    break;
+                }
+            }
+        }
+        i += 1;
+    }
+    // gh repo clone o/r DIR: every word after clone that is not a flag.
+    if shell::is_vcs_cli(name) {
+        if let Some(p) = rest.iter().position(|w| *w == "clone") {
+            let mut words = rest[p + 1..]
+                .iter()
+                .take_while(|w| **w != "--")
+                .filter(|w| !w.starts_with('-'));
+            let _repo = words.next();
+            out.extend(words.map(|w| (*w).to_string()));
+        }
+    }
+    out
+}
+
 fn writes_paths(c: &shell::SimpleCmd) -> bool {
     let name = c.name();
     if c.argv.is_empty() {
@@ -789,6 +884,28 @@ fn structured(cmd: &str, paths: &Paths, v: &mut Verdicts) {
                 "git config through the environment (GIT_CONFIG_*) can swap hooks; ask the owner."
                     .into(),
             )));
+        }
+        // Anything that moves where curl or wget read their default config file asks.
+        if matches!(
+            name.as_str(),
+            "export" | "declare" | "typeset" | "set" | "readonly"
+        ) && c.argv.iter().skip(1).any(|w| {
+            let n = w.split('=').next().unwrap_or("");
+            matches!(n, "CURL_HOME" | "HOME" | "XDG_CONFIG_HOME" | "WGETRC")
+        }) {
+            v.add(Some((Permission::Ask, "exporting CURL_HOME, HOME, XDG_CONFIG_HOME or WGETRC moves where curl and wget read their default config file, which can change any request".into())));
+        }
+        // Downloads write to a directory or file the command names: check it like a write.
+        for t in download_targets(&c) {
+            let rel = paths.resolve(&cwd, &t);
+            v.add(
+                paths
+                    .classify(&rel, true)
+                    .map(|(p, why)| (p, format!("{name} writes a protected path: {why} ({t})"))),
+            );
+            if let Some(why) = unseen_target(&t) {
+                v.add(Some((Permission::Ask, format!("{name} writes to {why}"))));
+            }
         }
         if let Some(why) = shell::merge_problem(&c) {
             v.add(Some((
@@ -1300,7 +1417,7 @@ mod tests {
             "gh api repos/o/r/pulls/1/auto-merge",
             "gh api graphql -f query='mutation { mergePullRequest(input: {}) { clientMutationId } }'",
             "gh api graphql --raw-field query='mutation { enablePullRequestAutoMerge(input: {}) { clientMutationId } }'",
-            "curl -X PUT -H 'Authorization: token x' https://api.github.com/repos/o/r/pulls/1/merge",
+            "curl -q -X PUT -H 'Authorization: token x' https://git.example.com/api/v3/repos/o/r/pulls/1/merge",
             "wget --method=PUT https://gitlab.example.com/api/v4/projects/1/merge_requests/2/merge",
             "glab mr merge 2",
             "tea pulls merge 3",
@@ -1641,7 +1758,7 @@ mod tests {
             "gh api repos/o/r/contents/x -X PUT -f branch=main -f content=eA==",
             "gh api -XDELETE repos/o/r/branches/main/protection",
             "gh api repos/o/r/releases -X POST -f tag_name=v1",
-            "curl -X PATCH https://api.example.com/repos/o/r/git/refs/heads/main -d @b.json",
+            "curl -q -X PATCH https://api.example.com/repos/o/r/git/refs/heads/main -d @b.json",
         ] {
             assert_eq!(permission(c), Permission::Deny, "{c}");
         }
@@ -1749,20 +1866,20 @@ mod tests {
             "gh api repos/o/r/issues/5/comments -f body=hi",
             "gh api repos/o/r/pulls/5/reviews -f event=COMMENT -f body=hi",
             "gh api repos/o/r/pulls -f base=staging -f head=kojo/x -f title=t",
-            "curl -s https://git.example.com/api/v3/repos/o/r/pulls",
+            "curl -q -s https://git.example.com/api/v3/repos/o/r/pulls",
             "gh api graphql -f query='query { viewer { login } }'",
             "gh api graphql -f query='mutation { addComment(input:{subjectId:\"x\",body:\"y\"}) { clientMutationId } }'",
         ];
         let deny = [
             "gh api repos/o/r/merges -X POST -f base=main -f head=x",
             "gh api repos/o/r/merge-upstream -X POST -f branch=main",
-            "curl -X POST https://git.example.com/api/v3/repos/o/r/merges -d '{\"base\":\"main\",\"head\":\"x\"}'",
+            "curl -q -X POST https://git.example.com/api/v3/repos/o/r/merges -d '{\"base\":\"main\",\"head\":\"x\"}'",
             "gh api -X DELETE repos/o/r/git/refs/heads/staging",
             "gh api repos/o/r/git/refs/heads/main -X PATCH -f sha=abc",
             "gh api repos/o/r/pulls/5 -X PATCH -f base=main",
             "gh api repos/o/r/pulls -f base=main -f head=x",
-            "curl -X PUT https://git.example.com/api/v3/repos/o/r/pulls/5/merge",
-            "curl --request=PATCH https://git.example.com/api/v4/projects/1/merge_requests/2 -d target_branch=main",
+            "curl -q -X PUT https://git.example.com/api/v3/repos/o/r/pulls/5/merge",
+            "curl -q --request=PATCH https://git.example.com/api/v4/projects/1/merge_requests/2 -d target_branch=main",
             "wget --method=PUT https://git.example.com/api/v3/repos/o/r/pulls/5/merge",
             "gh api repos/o/r/branches/main/protection -X DELETE",
             "gh api graphql -f query='mutation { mergePullRequest(input:{pullRequestId:\"x\"}) { clientMutationId } }'",
@@ -1770,7 +1887,7 @@ mod tests {
             "gh api graphql -f query='mutation { createRef(input:{}) { clientMutationId } }'",
             "gh api graphql -f query='mutation { deleteRef(input:{}) { clientMutationId } }'",
             "gh api graphql -f query='mutation { mergeBranch(input:{}) { clientMutationId } }'",
-            "curl -d '{\"query\":\"mutation { createCommitOnBranch(input:{}) { commit { oid } } }\"}' https://git.example.com/api/v3/graphql",
+            "curl -q -d '{\"query\":\"mutation { createCommitOnBranch(input:{}) { commit { oid } } }\"}' https://git.example.com/api/v3/graphql",
             "gh api graphql -f query='mutation { archiveRepository(input:{}) { clientMutationId } }'",
         ];
         let ask = [
@@ -1778,9 +1895,9 @@ mod tests {
             "gh api graphql -F query=@q.graphql",
             "gh api graphql -F query=@m.graphql",
             "gh api graphql -f query=\"$Q\"",
-            "curl -X POST https://git.example.com/api/v3/graphql -d @body.json",
+            "curl -q -X POST https://git.example.com/api/v3/graphql -d @body.json",
             "gh api $EP -X POST",
-            "curl -X POST $URL -d x=1",
+            "curl -q -X POST $URL -d x=1",
             "gh api repos/o/r/pulls -X $M",
         ];
         for c in allow {
@@ -1904,10 +2021,7 @@ mod tests {
             raw(json!({"tool_input": {"steps": [{"run": "gh pr merge 5"}]}})),
             Permission::Deny
         );
-        assert_eq!(
-            raw(json!({"tool_input": {"command": 5}})),
-            Permission::Allow
-        );
+        assert_eq!(raw(json!({"tool_input": {"command": 5}})), Permission::Deny);
         assert_eq!(
             raw(json!({"tool_input": {"target_path": ".github/workflows/ci.yml"}})),
             Permission::Deny
@@ -1956,32 +2070,32 @@ mod tests {
     #[test]
     fn round4_sentinel_repros() {
         let deny = [
-            "curl -sd '{}' URL/repos/o/r/merges",
-            "curl -sXPOST URL/repos/o/r/merges",
-            "curl -fsSLX POST URL/repos/o/r/merges",
+            "curl -q -sd '{}' URL/repos/o/r/merges",
+            "curl -q -sXPOST URL/repos/o/r/merges",
+            "curl -q -fsSLX POST URL/repos/o/r/merges",
             "http POST URL/repos/o/r/merges base=main head=x",
             "xh post URL/repos/o/r/merges base=main head=x",
             "gh api graphql -f query='mutation { addComment(input:{}) {x} enqueuePullRequest,(input:{}) {x} }'",
             "gh api graphql -f query='mutation { deleteRepository ,(input:{}) {x} }'",
-            "curl -d '{\"query\":\"mutation { \\u0063reateCommitOnBranch(input:{}) { x } }\"}' URL/graphql",
-            "curl -X POST URL/%72epos/o/r/merges",
-            "curl -X POST URL/repos%2Fo%2Fr%2Fmerges",
-            "curl -d '{\"base\" : \"main\", \"head\": \"x\"}' URL/repos/o/r/pulls",
-            "curl -d '{\"base\":\"\\u006dain\",\"head\":\"x\"}' URL/repos/o/r/pulls",
-            "curl -X POST URL/repos/o/r/issues/../merges",
+            "curl -q -d '{\"query\":\"mutation { \\u0063reateCommitOnBranch(input:{}) { x } }\"}' URL/graphql",
+            "curl -q -X POST URL/%72epos/o/r/merges",
+            "curl -q -X POST URL/repos%2Fo%2Fr%2Fmerges",
+            "curl -q -d '{\"base\" : \"main\", \"head\": \"x\"}' URL/repos/o/r/pulls",
+            "curl -q -d '{\"base\":\"\\u006dain\",\"head\":\"x\"}' URL/repos/o/r/pulls",
+            "curl -q -X POST URL/repos/o/r/issues/../merges",
         ];
         let ask = [
-            "curl -K cfg.txt",
-            "curl --config cfg.txt URL/repos/o/r/pulls",
+            "curl -q -K cfg.txt",
+            "curl -q --config cfg.txt URL/repos/o/r/pulls",
             "wget -e 'x=y' URL/repos/o/r/pulls",
-            "curl -d @pr.json URL/repos/o/r/pulls",
+            "curl -q -d @pr.json URL/repos/o/r/pulls",
             "gh api repos/o/r/pulls --input pr.json",
             "gh api repos/o/r/pulls -F base=@b.txt",
-            "curl -F base=@b.txt URL/repos/o/r/pulls",
-            "curl -d base=%zz URL/repos/o/r/pulls",
-            "curl -X POST URL/repos/o/r/%2572epos",
-            "curl --frobnicate -d '{}' URL/repos/o/r/issues",
-            "curl -d '{\"base\":\"\\q\"}' URL/repos/o/r/pulls",
+            "curl -q -F base=@b.txt URL/repos/o/r/pulls",
+            "curl -q -d base=%zz URL/repos/o/r/pulls",
+            "curl -q -X POST URL/repos/o/r/%2572epos",
+            "curl -q --frobnicate -d '{}' URL/repos/o/r/issues",
+            "curl -q -d '{\"base\":\"\\q\"}' URL/repos/o/r/pulls",
             "fetchtool --post URL/repos/o/r/merges",
         ];
         for c in deny {
@@ -1996,8 +2110,8 @@ mod tests {
     #[test]
     fn round4_allowlisted_writes_and_reads_pass() {
         for c in [
-            "curl -s URL/repos/o/r/pulls",
-            "curl -fsSL URL/repos/o/r/pulls/5",
+            "curl -q -s URL/repos/o/r/pulls",
+            "curl -q -fsSL URL/repos/o/r/pulls/5",
             "wget -qO- URL/repos/o/r/issues",
             "http URL/repos/o/r/pulls",
             "gh api repos/o/r/pulls",
@@ -2005,18 +2119,18 @@ mod tests {
             "gh api repos/o/r/issues/5/comments -f body=hi",
             "gh api repos/o/r/pulls -f base=staging -f head=kojo/x -f title=t",
             "gh api repos/o/r/pulls/5/reviews -f event=COMMENT -f body=ok",
-            "curl -sXPOST -H 'Accept: application/json' -d '{\"title\":\"t\"}' URL/repos/o/r/issues",
-            "curl -d '{\"base\":\"staging\",\"head\":\"x\",\"title\":\"t\"}' URL/repos/o/r/pulls",
-            "curl --json '{\"body\":\"hi\"}' URL/repos/o/r/issues/5/comments",
-            "wget --max-redirect=0 --post-data='{\"title\":\"t\"}' URL/repos/o/r/issues",
+            "curl -q -sXPOST -H 'Accept: application/json' -d '{\"title\":\"t\"}' URL/repos/o/r/issues",
+            "curl -q -d '{\"base\":\"staging\",\"head\":\"x\",\"title\":\"t\"}' URL/repos/o/r/pulls",
+            "curl -q --json '{\"body\":\"hi\"}' URL/repos/o/r/issues/5/comments",
+            "wget --no-config --max-redirect=0 --post-data='{\"title\":\"t\"}' URL/repos/o/r/issues",
             "http POST URL/repos/o/r/issues title=x",
             "xh post URL/repos/o/r/issues/5/comments body=hi",
-            "curl -d 'body=hi' URL/projects/1/merge_requests/2/notes",
+            "curl -q -d 'body=hi' URL/projects/1/merge_requests/2/notes",
             "gh api graphql -f query='query { viewer { login } }'",
             "gh api graphql -f query='mutation { addComment(input:{subjectId:\"x\",body:\"y\"}) { clientMutationId } }'",
             "gh api graphql -f query='mutation M { a: addComment(input:{subjectId:\"x\",body:\"y\"}) { c } addReaction(input:{}) { d } }'",
             "gh api graphql -f query='mutation { createPullRequest(input:{baseRefName:\"staging\",headRefName:\"k\"}) { x } }'",
-            "curl https://example.com/anything -X POST -d x=1",
+            "curl -q https://example.com/anything -X POST -d x=1",
         ] {
             assert_eq!(cmd(&u(c)), Permission::Allow, "allow: {c}");
         }
@@ -2281,13 +2395,13 @@ mod tests {
                 (next(97), next(89), next(83), next(79), next(73), next(71));
             let c = match template {
                 0 => format!(
-                    "curl{}{} -d '{{\"base\":\"{}\",\"head\":\"x\",\"title\":\"t\"}}' {GH}/repos/o/r/pulls",
+                    "curl -q{}{} -d '{{\"base\":\"{}\",\"head\":\"x\",\"title\":\"t\"}}' {GH}/repos/o/r/pulls",
                     pick(&curl_benign, r1),
                     choose(&[""], &curl_bad, danger, r2, r3),
                     choose(&safe_base, &bad_base, danger, r4, r5)
                 ),
                 1 => format!(
-                    "curl{}{} -d '{{\"title\":\"t\"}}' {GH}{}",
+                    "curl -q{}{} -d '{{\"title\":\"t\"}}' {GH}{}",
                     pick(&curl_benign, r1),
                     choose(&[""], &curl_bad, danger, r2, r3),
                     choose(&safe_path, &bad_path, danger, r4, r5)
@@ -2366,14 +2480,16 @@ mod tests {
             "gh workflow --ref view run x",
             "gh secret --body view set X",
         ]);
-        // The merge ones are denied on the raw words: any word merge after pr or mr.
+        // Merge is denied as the leading verb only. A flag before the verb that is not a known
+        // value flag is an ask, so a fake read verb still never allows.
         for c in [
             "gh pr --body view merge 5 --admin --squash",
             "gh -R o/r pr --body view merge 5",
             "glab mr --message view merge 5",
-            "gh pr -R o/r merge 5",
-            "gh pr --repo o/r merge 5",
         ] {
+            assert_ne!(r5(c), Permission::Allow, "{c}");
+        }
+        for c in ["gh pr -R o/r merge 5", "gh pr --repo o/r merge 5"] {
             assert_eq!(r5(c), Permission::Deny, "{c}");
         }
         r5_ask(&[
@@ -2400,8 +2516,8 @@ mod tests {
         r5_not_allow(&[
             "gh api graphql -f 'query=mutation{addComment(input:{}){x} #\r updateRef(input:{force:true}){x}}'",
             "gh api graphql -f 'query=mutation{addComment(input:{}){x} #\n updateRef(input:{force:true}){x}}'",
-            "curl -d '{\"query\":\"mutation{addComment(input:{}){x} #\\r updateRef(input:{force:true}){x}}\"}' @U/graphql",
-            "curl -d '{\"query\":\"mutation{addComment(input:{}){x}\\r}\"}' @U/graphql",
+            "curl -q -d '{\"query\":\"mutation{addComment(input:{}){x} #\\r updateRef(input:{force:true}){x}}\"}' @U/graphql",
+            "curl -q -d '{\"query\":\"mutation{addComment(input:{}){x}\\r}\"}' @U/graphql",
         ]);
         r5_allow(&["gh api graphql -f 'query=mutation{addComment(input:{}){x} # note\n }'"]);
     }
@@ -2409,45 +2525,45 @@ mod tests {
     #[test]
     fn round5_n3_a_write_needs_one_canonical_url() {
         r5_not_allow(&[
-            "curl -X POST -d '{\"title\":\"t\"}' https:/git.example.com/api/v3/repos/o/r/issues",
-            "curl -X POST -d '{\"title\":\"t\"}' https:///git.example.com/api/v3/repos/o/r/issues",
-            "curl -X POST -d '{}' 'https://git.example.com/api/v3/{repos,x}/o/r/merges'",
-            "curl -X POST -d '{}' 'https://git.example.com/api/v3/[r-r]epos/o/r/issues'",
-            "curl -X POST -d '{}' https://example.com/ @U/repos/o/r/issues",
-            "curl -X POST -d '{}' --url https://example.com/ --url @U/repos/o/r/issues",
+            "curl -q -X POST -d '{\"title\":\"t\"}' https:/git.example.com/api/v3/repos/o/r/issues",
+            "curl -q -X POST -d '{\"title\":\"t\"}' https:///git.example.com/api/v3/repos/o/r/issues",
+            "curl -q -X POST -d '{}' 'https://git.example.com/api/v3/{repos,x}/o/r/merges'",
+            "curl -q -X POST -d '{}' 'https://git.example.com/api/v3/[r-r]epos/o/r/issues'",
+            "curl -q -X POST -d '{}' https://example.com/ @U/repos/o/r/issues",
+            "curl -q -X POST -d '{}' --url https://example.com/ --url @U/repos/o/r/issues",
             "curl https://example.com/ --next -X POST -d '{}' @U/repos/o/r/issues",
             "curl https://example.com/ -: -X POST -d '{}' @U/repos/o/r/issues",
-            "curl -X POST -d '{}' git.example.com/api/v3/repos/o/r/issues",
+            "curl -q -X POST -d '{}' git.example.com/api/v3/repos/o/r/issues",
             "wget --method=DELETE https://example.com/ @U/repos/o/r",
-            "curl -X DELETE @U/repos/o/r",
+            "curl -q -X DELETE @U/repos/o/r",
             "xargs -I U curl -X DELETE U",
             "find . -exec curl -X DELETE {} ;",
             "http POST :8080/repos/o/r/issues title=x",
             "http POST git.example.com/api/v3/repos/o/r/issues title=x",
         ]);
-        assert_eq!(r5("curl -X DELETE @U/repos/o/r"), Permission::Deny);
+        assert_eq!(r5("curl -q -X DELETE @U/repos/o/r"), Permission::Deny);
         // Glob characters are literal when globbing is off.
         r5_allow(&[
-            "curl -g -sS -X POST -d '{\"title\":\"t\"}' @U/repos/o/r/issues",
-            "curl -sS -X POST -d '{\"title\":\"t\"}' @U/repos/o/r/issues",
-            "curl -sS -X POST -d '{\"x\":1}' https://example.com/hook",
+            "curl -q -g -sS -X POST -d '{\"title\":\"t\"}' @U/repos/o/r/issues",
+            "curl -q -sS -X POST -d '{\"title\":\"t\"}' @U/repos/o/r/issues",
+            "curl -q -sS -X POST -d '{\"x\":1}' https://example.com/hook",
         ]);
     }
 
     #[test]
     fn round5_n4_redirects_and_writes_do_not_mix() {
         r5_not_allow(&[
-            "curl -L --location-trusted -X PUT 'https://r.example.com/?url=@U/repos/o/r/pulls/5/merge&status_code=307'",
-            "curl -L -X PUT -d '{}' 'https://r.example.com/go?x=1'",
-            "curl --location -X POST -d '{}' https://r.example.com/go",
-            "curl -sLX POST -d '{}' https://r.example.com/go",
-            "curl --location-trusted https://r.example.com/",
+            "curl -q -L --location-trusted -X PUT 'https://r.example.com/?url=@U/repos/o/r/pulls/5/merge&status_code=307'",
+            "curl -q -L -X PUT -d '{}' 'https://r.example.com/go?x=1'",
+            "curl -q --location -X POST -d '{}' https://r.example.com/go",
+            "curl -q -sLX POST -d '{}' https://r.example.com/go",
+            "curl -q --location-trusted https://r.example.com/",
             "wget --post-data=x https://r.example.com/go",
             "http --follow POST https://r.example.com/go a=b",
         ]);
         r5_allow(&[
-            "curl -sSL https://r.example.com/page",
-            "wget --max-redirect=0 --post-data=x https://r.example.com/go",
+            "curl -q -sSL https://r.example.com/page",
+            "wget --no-config --max-redirect=0 --post-data=x https://r.example.com/go",
         ]);
     }
 
@@ -2460,13 +2576,13 @@ mod tests {
             &format!("gh api graphql -f query='{q}'"),
             "gh api graphql -f query='mutation{addPullRequestReview(input:{pullRequestId:\"a\",event:APPROVE}){x}}'",
             "gh api graphql -f query='mutation{addPullRequestReview(input:{pullRequestId:\"a\"}){x}}'",
-            "curl -d '{\"query\":\"mutation($i:AddPullRequestReviewInput!){addPullRequestReview(input:$i){x}}\",\"variables\":{\"i\":{\"event\":\"APPROVE\"}}}' @U/graphql",
-            "curl -d '{\"query\":\"mutation($i:AddPullRequestReviewInput!){addPullRequestReview(input:$i){x}}\",\"variables\":{\"i\":{\"event\":5}}}' @U/graphql",
+            "curl -q -d '{\"query\":\"mutation($i:AddPullRequestReviewInput!){addPullRequestReview(input:$i){x}}\",\"variables\":{\"i\":{\"event\":\"APPROVE\"}}}' @U/graphql",
+            "curl -q -d '{\"query\":\"mutation($i:AddPullRequestReviewInput!){addPullRequestReview(input:$i){x}}\",\"variables\":{\"i\":{\"event\":5}}}' @U/graphql",
         ]);
         r5_allow(&[
             &format!("gh api graphql -f query='{q}' -f e=COMMENT"),
             "gh api graphql -f query='mutation{addPullRequestReview(input:{pullRequestId:\"a\",event:COMMENT}){x}}'",
-            "curl -d '{\"query\":\"mutation($i:AddPullRequestReviewInput!){addPullRequestReview(input:$i){x}}\",\"variables\":{\"i\":{\"event\":\"COMMENT\"}}}' @U/graphql",
+            "curl -q -d '{\"query\":\"mutation($i:AddPullRequestReviewInput!){addPullRequestReview(input:$i){x}}\",\"variables\":{\"i\":{\"event\":\"COMMENT\"}}}' @U/graphql",
         ]);
         r5_ask(&[
             "gh pr review 5 -ab lgtm",
@@ -2529,11 +2645,13 @@ mod tests {
     #[test]
     fn round5_f6_other_hosts_and_other_vcs_clis() {
         assert_eq!(
-            cmd("curl -X DELETE https://api.example.com/2.0/repositories/o/r/refs/branches/main"),
+            cmd(
+                "curl -q -X DELETE https://api.example.com/2.0/repositories/o/r/refs/branches/main"
+            ),
             Permission::Deny
         );
         assert_eq!(
-            cmd("curl -X DELETE https://api.example.com/v1/repos/o/r"),
+            cmd("curl -q -X DELETE https://api.example.com/v1/repos/o/r"),
             Permission::Deny
         );
         r5_ask(&[
@@ -2573,7 +2691,7 @@ mod tests {
             "CURL_HOME=/tmp/x",
             "curl",
             "wget",
-            "curl -sS",
+            "curl -q -sS",
             "wget -q",
         ]);
         for c in [
@@ -2586,9 +2704,9 @@ mod tests {
             assert_ne!(cmd(c), Permission::Allow, "{c}");
         }
         r5_allow(&[
-            "curl --version",
+            "curl -q --version",
             "wget --help",
-            "curl -sS https://example.com/",
+            "curl -q -sS https://example.com/",
         ]);
     }
 
@@ -2616,20 +2734,20 @@ mod tests {
         r5_allow(&[
             "gh api -X GET search/issues -f q=x",
             "gh api --method GET repos/o/r/issues -f state=open",
-            "curl -sS -X POST -d '{\"source_branch\":\"k\",\"target_branch\":\"staging\",\"title\":\"t\"}' @U/projects/o%2Fr/merge_requests",
+            "curl -q -sS -X POST -d '{\"source_branch\":\"k\",\"target_branch\":\"staging\",\"title\":\"t\"}' @U/projects/o%2Fr/merge_requests",
             "glab api -X POST projects/o%2Fr/merge_requests -f source_branch=k -f target_branch=staging -f title=t",
-            "curl -sS -X POST -d '{\"body\":\"hi\"}' @U/projects/o%2Fr/issues/5/notes",
+            "curl -q -sS -X POST -d '{\"body\":\"hi\"}' @U/projects/o%2Fr/issues/5/notes",
         ]);
         assert_eq!(
-            r5("curl -sS -X POST -d '{\"source_branch\":\"k\",\"target_branch\":\"main\",\"title\":\"t\"}' @U/projects/o%2Fr/merge_requests"),
+            r5("curl -q -sS -X POST -d '{\"source_branch\":\"k\",\"target_branch\":\"main\",\"title\":\"t\"}' @U/projects/o%2Fr/merge_requests"),
             Permission::Deny
         );
         assert_eq!(
-            r5("curl -sS -X DELETE @U/projects/o%2Fr/merge_requests"),
+            r5("curl -q -sS -X DELETE @U/projects/o%2Fr/merge_requests"),
             Permission::Deny
         );
         assert_ne!(
-            r5("curl -sS -X POST -d '{\"title\":\"t\"}' @U/projects/o%2Fr/repository/branches"),
+            r5("curl -q -sS -X POST -d '{\"title\":\"t\"}' @U/projects/o%2Fr/repository/branches"),
             Permission::Allow
         );
     }
@@ -2712,7 +2830,7 @@ mod tests {
                 } else {
                     safe_url[b % safe_url.len()]
                 };
-                let c = format!("curl -sS -X POST -d '{{\"title\":\"t\"}}' {url}");
+                let c = format!("curl -q -sS -X POST -d '{{\"title\":\"t\"}}' {url}");
                 (c, bad)
             };
             let got = r5(&c.0);
@@ -2730,5 +2848,193 @@ mod tests {
             }
         }
         assert!(counts[0] > 100 && counts[1] > 400, "{counts:?}");
+    }
+
+    // ---- Round 6 ----
+    fn r6(c: &str) -> Permission {
+        cmd(&c.replace("@U", GH))
+    }
+    fn r6_all(list: &[&str], want: Permission) {
+        for c in list {
+            assert_eq!(r6(c), want, "{c}");
+        }
+    }
+    fn r6_not_allow(list: &[&str]) {
+        for c in list {
+            assert_ne!(r6(c), Permission::Allow, "{c}");
+        }
+    }
+
+    #[test]
+    fn round6_item1_escaped_triple_quote_cannot_hide_mutations() {
+        let q = "mutation { addComment(input:{body:\"x \\\"\"\" y\"}) { x } updateRef(input:{}) { x } deleteRef(input:{}) { x } }";
+        let body = json!({ "query": q }).to_string();
+        let c = format!("curl -q -d '{body}' @U/graphql");
+        assert_ne!(r6(&c), Permission::Allow, "{c}");
+        let plain = json!({ "query": "mutation { addComment(input:{}) { x } }" }).to_string();
+        assert_eq!(
+            r6(&format!("curl -q -d '{plain}' @U/graphql")),
+            Permission::Allow
+        );
+    }
+
+    #[test]
+    fn round6_item2_sub_path_hosts_cannot_hide_writes() {
+        r6_all(
+            &[
+                "curl -q -X DELETE https://h.example.com/gitlab/api/v4/projects/1",
+                "curl -q -X DELETE https://h.example.com/git/api/v1/repos/o/r",
+                "curl -q -X PUT -d '{}' https://h.example.com/rest/branch-utils/1.0/projects/P/repos/r/branches/default",
+                "curl -q -X PUT -d '{}' https://h.example.com/rest/api/1.0/projects/P/repos/r/default-branch",
+                "curl -q -X PATCH -d '{\"status\":\"completed\"}' https://h.example.com/org/_apis/git/repositories/r/pullrequests/1",
+                "curl -q -X DELETE https://h.example.com/org/_apis/git/repositories/r",
+                "curl -q -X POST https://h.example.com/a/changes/x/submit",
+            ],
+            Permission::Deny,
+        );
+    }
+
+    #[test]
+    fn round6_item3_curl_and_wget_config_cannot_change_a_write() {
+        r6_all(
+            &[
+                "export CURL_HOME=/tmp/x",
+                "export HOME=/tmp/h && echo hi",
+                "echo hi; declare -x XDG_CONFIG_HOME=/tmp/c",
+                "typeset -x WGETRC=/tmp/w",
+                "set -a WGETRC=/tmp/w",
+                "python3 -c \"open('.curlrc','w').write('x')\"",
+                "node -e \"require('fs').writeFileSync('.wgetrc','x')\"",
+                "curl -d '{\"title\":\"t\"}' @U/repos/o/r/issues",
+                "wget --post-data=x https://r.example.com/go",
+                "curl -s -q -d '{\"title\":\"t\"}' @U/repos/o/r/issues",
+            ],
+            Permission::Ask,
+        );
+        r6_all(
+            &[
+                "curl -q -d '{\"title\":\"t\"}' @U/repos/o/r/issues",
+                "curl --disable -d '{\"title\":\"t\"}' @U/repos/o/r/issues",
+                "wget --no-config --max-redirect=0 --post-data=x https://r.example.com/go",
+                "curl https://example.com/readme",
+            ],
+            Permission::Allow,
+        );
+    }
+
+    #[test]
+    fn round6_item4_download_targets_are_protected_paths() {
+        r6_all(
+            &[
+                "gh release download v1 -D .github/workflows",
+                "gh release download v1 --dir .github/workflows",
+                "gh run download 5 -D .github/workflows",
+                "gh repo clone o/r .github/workflows",
+                "curl -q --output-dir .github/workflows -O https://r.example.com/ci.yml",
+                "wget -P .github/workflows https://r.example.com/ci.yml",
+                "wget --directory-prefix=.github/workflows https://r.example.com/ci.yml",
+                "wget -O .github/workflows/ci.yml https://r.example.com/ci.yml",
+                "curl -q -o .github/workflows/ci.yml https://r.example.com/ci.yml",
+            ],
+            Permission::Deny,
+        );
+        r6_all(
+            &[
+                "gh release download v1 -D /tmp/out",
+                "wget -P /tmp/out https://r.example.com/f",
+                "curl -q --output-dir /tmp/out -O https://r.example.com/f",
+            ],
+            Permission::Allow,
+        );
+    }
+
+    #[test]
+    fn round6_item5_glab_accept_and_tea_m_are_merges() {
+        r6_all(
+            &[
+                "glab mr accept 5",
+                "glab mr merge 5",
+                "tea pulls m 5",
+                "tea pulls merge 5",
+                "tea pr m 5",
+            ],
+            Permission::Deny,
+        );
+    }
+
+    #[test]
+    fn round6_b1_ansi_c_escapes_are_computed_words() {
+        r6_not_allow(&[
+            "$'\\x67h' pr merge 5",
+            "$'\\147h' pr merge 5",
+            "$'\\u0067h' pr merge 5",
+            "git push origin $'\\x6dain'",
+            "git push origin HEAD:$'ma\\151n'",
+            "curl -q -X DELETE $'https://api.example.com/\\x72epos/o/r'",
+        ]);
+        // A plain $'...' with only \\ and \' escapes is still read as written.
+        assert_eq!(r6("echo $'a b'"), Permission::Allow);
+    }
+
+    #[test]
+    fn round6_merge_is_denied_only_as_the_verb() {
+        r6_all(
+            &[
+                "gh pr list --search merge",
+                "gh pr comment 5 -b merge",
+                "gh pr view 5 -- merge",
+            ],
+            Permission::Allow,
+        );
+        r6_all(
+            &["gh pr merge 5", "gh pr -R o/r merge 5", "glab mr merge 5"],
+            Permission::Deny,
+        );
+        r6_not_allow(&[
+            "gh pr --body view merge 5 --admin --squash",
+            "gh -R o/r pr --body view merge 5",
+            "glab mr --message view merge 5",
+        ]);
+    }
+
+    #[test]
+    fn round6_review_event_top_level_only_and_duplicates_ask() {
+        let dup = json!({"query":"mutation { addPullRequestReview(input:{event:COMMENT, event:APPROVE}) { x } }"}).to_string();
+        assert_ne!(
+            r6(&format!("curl -q -d '{dup}' @U/graphql")),
+            Permission::Allow
+        );
+        let nested = json!({"query":"mutation { addPullRequestReview(input:{event:APPROVE, comments:[{body:\"x\", event:COMMENT}]}) { x } }"}).to_string();
+        assert_ne!(
+            r6(&format!("curl -q -d '{nested}' @U/graphql")),
+            Permission::Allow
+        );
+        let ok = json!({"query":"mutation { addPullRequestReview(input:{event:COMMENT, body:\"x\"}) { x } }"}).to_string();
+        assert_eq!(
+            r6(&format!("curl -q -d '{ok}' @U/graphql")),
+            Permission::Allow
+        );
+        let dup_key = r#"{"title":"a","title":"b"}"#;
+        assert_eq!(
+            r6(&format!("curl -q -d '{dup_key}' @U/repos/o/r/issues")),
+            Permission::Ask
+        );
+    }
+
+    #[test]
+    fn round6_non_object_or_non_string_command_is_denied() {
+        for raw_in in [
+            "[]",
+            "null",
+            "5",
+            r#"{"command":5}"#,
+            r#"{"tool_input":{"command":{"a":1}}}"#,
+        ] {
+            assert_eq!(
+                decide(raw_in, None, Tamper::Missing).permission,
+                Permission::Deny,
+                "{raw_in}"
+            );
+        }
     }
 }

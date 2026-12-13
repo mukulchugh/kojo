@@ -36,6 +36,10 @@ pub struct HostRequest {
     pub follow: bool,
     /// True when the client does not expand {} and [] in URLs (curl -g).
     pub globoff: bool,
+    /// True for curl and wget, which read a default config file (curlrc, wgetrc).
+    pub config_client: bool,
+    /// True when that default config file is switched off (curl -q first, wget --no-config first).
+    pub no_config: bool,
 }
 
 const HTTP_CLIENTS: [&str; 6] = ["curl", "wget", "http", "https", "xh", "xhs"];
@@ -102,16 +106,33 @@ pub fn api_path(target: &str) -> Result<String, String> {
             s => segs.push(s.to_ascii_lowercase()),
         }
     }
-    for pre in [["api", "v3"], ["api", "v4"], ["api", "v1"]] {
-        if segs.len() >= 2 && segs[0] == pre[0] && segs[1] == pre[1] {
-            segs.drain(..2);
-            break;
+    // Find the API root anywhere in the path (a host under a sub-path, /gitlab/api/v4/...):
+    // api/<version>, _apis, or rest/<name>/<version>. Drop everything up to and including it.
+    let root = (0..segs.len()).find(|&i| {
+        (segs[i] == "api" && segs.get(i + 1).is_some_and(|s| is_version(s)))
+            || segs[i] == "_apis"
+            || (segs[i] == "rest" && segs.get(i + 2).is_some_and(|s| is_version(s)))
+    });
+    match root {
+        Some(i) if segs[i] == "rest" => {
+            segs.drain(..i + 3);
+        }
+        Some(i) if segs[i] == "_apis" => {
+            segs.drain(..=i);
+        }
+        Some(i) => {
+            segs.drain(..i + 2);
+        }
+        None => {
+            if segs.first().map(String::as_str) == Some("api") {
+                segs.remove(0);
+            }
         }
     }
-    if segs.first().map(String::as_str) == Some("api") {
+    // A leading auth prefix (a/changes/...) and API version segment (v3, 2.0, 1).
+    if segs.len() > 1 && segs[0] == "a" && matches!(segs[1].as_str(), "changes" | "projects") {
         segs.remove(0);
     }
-    // A leading API version segment: v3, 2.0, 1.
     if segs.first().is_some_and(|s| is_version(s)) {
         segs.remove(0);
     }
@@ -145,6 +166,8 @@ pub fn is_host_path(p: &str) -> bool {
             | "app"
             | "admin"
             | "markdown"
+            | "git"
+            | "changes"
     )
 }
 
@@ -157,6 +180,63 @@ fn looks_host(word: &str) -> bool {
         Ok(p) => is_host_path(&p),
         Err(_) => true,
     }
+}
+
+/// Insert a body or form field; a repeated name is ambiguous (which one wins differs by server).
+fn put_field(req: &mut HostRequest, k: String, v: Value) {
+    if req.fields.contains_key(&k) {
+        req.unknowns.push(format!("the field {k} is given twice"));
+    }
+    req.fields.insert(k, v);
+}
+
+/// True when any JSON object in the text repeats a key (keys compared after decoding escapes).
+fn has_duplicate_keys(s: &str) -> bool {
+    enum Level {
+        Obj(std::collections::HashSet<String>, bool),
+        Arr,
+    }
+    let b: Vec<char> = s.chars().collect();
+    let mut st: Vec<Level> = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            '"' => {
+                let start = i;
+                i += 1;
+                while i < b.len() && b[i] != '"' {
+                    if b[i] == '\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+                let end = i.min(b.len() - 1);
+                let lit: String = b[start..=end].iter().collect();
+                if let Some(Level::Obj(set, expect)) = st.last_mut() {
+                    if *expect {
+                        let key = serde_json::from_str::<String>(&lit).unwrap_or(lit);
+                        if !set.insert(key) {
+                            return true;
+                        }
+                        *expect = false;
+                    }
+                }
+            }
+            '{' => st.push(Level::Obj(Default::default(), true)),
+            '[' => st.push(Level::Arr),
+            '}' | ']' => {
+                st.pop();
+            }
+            ',' => {
+                if let Some(Level::Obj(_, expect)) = st.last_mut() {
+                    *expect = true;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
 }
 
 fn add_piece(req: &mut HostRequest, pieces: &mut Vec<String>, v: &str) {
@@ -177,6 +257,9 @@ fn decode_body(req: &mut HostRequest, pieces: &[String]) {
                 .push("several body pieces mixed with JSON".into());
             return;
         }
+        if has_duplicate_keys(t) {
+            req.unknowns.push("a JSON body that repeats a key".into());
+        }
         match serde_json::from_str::<Value>(t) {
             Ok(Value::Object(m)) => req.fields.extend(m),
             Ok(_) => req
@@ -193,7 +276,7 @@ fn decode_body(req: &mut HostRequest, pieces: &[String]) {
                 if k.contains('[') {
                     req.unknowns.push("a nested form field".into());
                 }
-                req.fields.insert(k, Value::String(v));
+                put_field(req, k, Value::String(v));
             }
             _ => req
                 .unknowns
@@ -306,6 +389,8 @@ fn parse_curl(rest: &[&str], req: &mut HostRequest) {
         "--range",
         "--url-query",
     ];
+    req.config_client = true;
+    req.no_config = matches!(rest.first(), Some(&"-q") | Some(&"--disable"));
     let mut pieces: Vec<String> = Vec::new();
     let mut i = 0;
     let apply = |req: &mut HostRequest, pieces: &mut Vec<String>, flag: &str, v: &str| match flag {
@@ -331,8 +416,7 @@ fn parse_curl(rest: &[&str], req: &mut HostRequest) {
                 add_piece(req, pieces, content);
             } else {
                 req.has_body = true;
-                req.fields
-                    .insert(name.to_string(), Value::String(content.to_string()));
+                put_field(req, name.to_string(), Value::String(content.to_string()));
             }
         }
         "-F" | "--form" | "--form-string" => {
@@ -341,8 +425,7 @@ fn parse_curl(rest: &[&str], req: &mut HostRequest) {
             if flag != "--form-string" && (val.starts_with('@') || val.starts_with('<')) {
                 req.unknowns.push("a form field read from a file".into());
             } else {
-                req.fields
-                    .insert(k.to_string(), Value::String(val.to_string()));
+                put_field(req, k.to_string(), Value::String(val.to_string()));
             }
         }
         "-T" | "--upload-file" => {
@@ -406,7 +489,7 @@ fn parse_curl(rest: &[&str], req: &mut HostRequest) {
                 continue;
             }
             if !LONG_NOVAL.contains(&flag.as_str())
-                && !matches!(flag.as_str(), "--next" | "--location-trusted")
+                && !matches!(flag.as_str(), "--next" | "--location-trusted" | "--disable")
             {
                 req.unknowns.push(format!("an unknown curl flag {flag}"));
             }
@@ -479,6 +562,7 @@ fn parse_wget(rest: &[&str], req: &mut HostRequest) {
         "--content-on-error",
         "--auth-no-challenge",
         "--no-cookies",
+        "--no-config",
         "-nv",
         "-nc",
         "-nH",
@@ -509,6 +593,8 @@ fn parse_wget(rest: &[&str], req: &mut HostRequest) {
     let mut pieces = Vec::new();
     // wget follows redirects unless told not to (--max-redirect=0).
     req.follow = true;
+    req.config_client = true;
+    req.no_config = rest.first() == Some(&"--no-config");
     let mut i = 0;
     while i < rest.len() {
         let w = rest[i];
@@ -713,7 +799,7 @@ fn parse_httpie(rest: &[&str], req: &mut HostRequest) {
             req.has_body = true;
             match serde_json::from_str::<Value>(v) {
                 Ok(j) => {
-                    req.fields.insert(name.to_string(), j);
+                    put_field(req, name.to_string(), j);
                 }
                 Err(_) => req
                     .unknowns
@@ -723,8 +809,7 @@ fn parse_httpie(rest: &[&str], req: &mut HostRequest) {
             // query parameter or header
         } else if let Some(v) = tail.strip_prefix('=') {
             req.has_body = true;
-            req.fields
-                .insert(name.to_string(), Value::String(v.to_string()));
+            put_field(req, name.to_string(), Value::String(v.to_string()));
         }
     }
     let write = req
@@ -807,7 +892,7 @@ fn parse_vcs_api(rest: &[&str], req: &mut HostRequest) {
                         } else {
                             Value::String(val.into())
                         };
-                        req.fields.insert(k.to_string(), typed);
+                        put_field(req, k.to_string(), typed);
                     }
                     i += step;
                 }
@@ -1127,6 +1212,27 @@ fn create_pr_base(f: &MutationField, vars: Option<&Value>) -> Option<Check> {
 /// The event of an addPullRequestReview field as a visible literal: written in the query, or a
 /// variable whose value is a string in the request's variables (also inside an input object
 /// variable). None when it is missing, hidden or not a string.
+/// Key and value-start index of every depth-0 `name: value` pair in a token list.
+fn top_pairs(t: &[Tok]) -> Vec<(&str, usize)> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    for (i, tok) in t.iter().enumerate() {
+        match tok {
+            Tok::P('{' | '[' | '(') => depth += 1,
+            Tok::P('}' | ']' | ')') => depth -= 1,
+            Tok::Name(k) if depth == 0 && t.get(i + 1) == Some(&Tok::P(':')) => {
+                out.push((k.as_str(), i + 2))
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The event of an addPullRequestReview field as a visible literal. Only the top-level `event`
+/// key counts: a field argument, or a key of the top-level input object. A nested key is
+/// ignored, and a repeated key is ambiguous. The value may be a literal, or a variable whose value
+/// is a string (also inside an input object variable). None when missing, hidden or ambiguous.
 fn review_event(f: &MutationField, vars: Option<&Value>) -> Option<String> {
     let lit = |t: Option<&Tok>| -> Option<String> {
         match t? {
@@ -1138,20 +1244,52 @@ fn review_event(f: &MutationField, vars: Option<&Value>) -> Option<String> {
             _ => None,
         }
     };
-    if let Some(p) = f
-        .args
-        .windows(2)
-        .position(|w| w[0] == Tok::Name("event".into()) && w[1] == Tok::P(':'))
-    {
-        return lit(f.args.get(p + 2));
+    let top = top_pairs(&f.args);
+    let mut events: Vec<usize> = top
+        .iter()
+        .filter(|(k, _)| *k == "event")
+        .map(|(_, v)| *v)
+        .collect();
+    let inputs: Vec<usize> = top
+        .iter()
+        .filter(|(k, _)| *k == "input")
+        .map(|(_, v)| *v)
+        .collect();
+    if inputs.len() != 1 {
+        return None;
     }
-    // No event in the query text: it may sit in an input variable.
-    let p = f
-        .args
-        .windows(2)
-        .position(|w| w[0] == Tok::Name("input".into()) && w[1] == Tok::P(':'))?;
-    match f.args.get(p + 2)? {
-        Tok::Var(v) => var_lookup(vars, v)?
+    let iv = inputs[0];
+    match f.args.get(iv)? {
+        Tok::P('{') => {
+            let mut depth = 0i32;
+            let mut end = iv;
+            for (j, tok) in f.args.iter().enumerate().skip(iv) {
+                match tok {
+                    Tok::P('{' | '[' | '(') => depth += 1,
+                    Tok::P('}' | ']' | ')') => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = j;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let inner = &f.args[iv + 1..end];
+            events.extend(
+                top_pairs(inner)
+                    .into_iter()
+                    .filter(|(k, _)| *k == "event")
+                    .map(|(_, v)| iv + 1 + v),
+            );
+            if events.len() == 1 {
+                lit(f.args.get(events[0]))
+            } else {
+                None
+            }
+        }
+        Tok::Var(v) if events.is_empty() => var_lookup(vars, v)?
             .get("event")?
             .as_str()
             .map(|s| s.to_ascii_uppercase()),
@@ -1160,6 +1298,11 @@ fn review_event(f: &MutationField, vars: Option<&Value>) -> Option<String> {
 }
 
 fn graphql_decide(query: &str, vars: Option<&Value>) -> Option<Check> {
+    if query.contains("\"\"\"") {
+        return Some(Check::Ask(
+            "a GraphQL block string (triple quotes), which can hide fields behind an escape. Use plain strings.",
+        ));
+    }
     if query.contains('\r') {
         return Some(Check::Ask(
             "a carriage return in a GraphQL query (a host may end a comment there). Use plain newlines.",
@@ -1295,6 +1438,27 @@ fn write_problem(req: &HostRequest) -> Option<&'static str> {
 
 /// Allow only a plain read or an allowlisted write; ask for anything not fully parsed.
 pub fn decide(req: &HostRequest) -> Option<Check> {
+    let r = decide_core(req);
+    if matches!(r, Some(Check::Deny(_))) {
+        return r;
+    }
+    // curl and wget read a default config file (curlrc, wgetrc) that can change any request.
+    // A write is only fully known when that file is switched off: curl -q as the first
+    // argument, wget --no-config as the first argument.
+    let method = req
+        .method
+        .as_deref()
+        .unwrap_or(if req.has_body { "POST" } else { "GET" });
+    let read = matches!(method, "GET" | "HEAD" | "OPTIONS") && !req.has_body;
+    if req.config_client && !req.no_config && !read {
+        return Some(Check::Ask(
+            "a curl or wget write that does not switch off the default config file (curl -q first, wget --no-config first), which can change the request",
+        ));
+    }
+    r
+}
+
+fn decide_core(req: &HostRequest) -> Option<Check> {
     if !req.hard.is_empty() {
         return Some(Check::Ask(
             "a config or command file can change this request, so it cannot be checked",

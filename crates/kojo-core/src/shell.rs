@@ -259,15 +259,31 @@ fn parse_into(src: &str, depth: usize, out: &mut Vec<SimpleCmd>) {
                 continue;
             }
             '$' if next == Some('\'') => {
-                // ANSI-C quoting: keep the body, minus simple escapes.
+                // ANSI-C quoting. Only \\ and \' are read; any other escape (\x67, \147, \u0067, \n)
+                // makes bash build a different word than the text shows, so the word is
+                // computed and the guard asks.
                 b.in_word = true;
                 i += 2;
+                let mut body = String::new();
+                let mut computed = false;
                 while i < chars.len() && chars[i] != '\'' {
                     if chars[i] == '\\' && i + 1 < chars.len() {
-                        i += 1;
+                        let e = chars[i + 1];
+                        if e == '\\' || e == '\'' {
+                            body.push(e);
+                        } else {
+                            computed = true;
+                        }
+                        i += 2;
+                        continue;
                     }
-                    b.word.push(chars[i]);
+                    body.push(chars[i]);
                     i += 1;
+                }
+                if computed {
+                    b.word.push_str("$SUBST");
+                } else {
+                    b.word.push_str(&body);
                 }
             }
             '`' => {
@@ -833,14 +849,14 @@ pub fn merge_problem(c: &SimpleCmd) -> Option<&'static str> {
     let name = c.name();
     let rest: Vec<&str> = c.argv.iter().skip(1).map(String::as_str).collect();
     if VCS_CLIS.contains(&name) {
-        // Raw words, not positions: a flag value cannot hide the verb from this check.
-        if let Some(p) = rest
-            .iter()
-            .position(|w| matches!(*w, "pr" | "mr" | "pulls" | "pull"))
+        // The group and verb are the leading words. A flag before the verb is an ask in
+        // vcs_cli_problem, so a word merge after the verb is just an argument.
+        let lead = vcs_lead(&rest);
+        if lead.pos.len() == 2
+            && matches!(lead.pos[0], "pr" | "mr" | "pulls" | "pull")
+            && matches!(lead.pos[1], "merge" | "accept" | "m")
         {
-            if rest[p + 1..].contains(&"merge") {
-                return Some("a CLI PR merge");
-            }
+            return Some("a CLI PR merge");
         }
         // A GraphQL body from a file is an ask in host_write_problem.
         if rest.contains(&"api") && rest.iter().any(|w| merge_endpoint(w) || merge_mutation(w)) {
@@ -935,7 +951,7 @@ fn code_rx() -> &'static regex::Regex {
     static R: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     rx(
         &R,
-        r"(?i)(\bgh\b|\bglab\b|\bhub\b|git.{0,24}(push|send-pack)|/merge|merge-upstream|/merges\b|auto-?merge|graphql|/repos/|api/v[34])",
+        r"(?i)(\bgh\b|\bglab\b|\bhub\b|git.{0,24}(push|send-pack)|/merge|merge-upstream|/merges\b|auto-?merge|graphql|/repos/|api/v[34]|curlrc|wgetrc|curl_home)",
     )
 }
 

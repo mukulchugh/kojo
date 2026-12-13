@@ -1,9 +1,9 @@
 # ctxr software factories: what Kojo should still adopt
 
-**Status:** all 18 items adopted by Mukul ("adopt all", 2026-12-11) as guardrails G7 to G12 (decisions D-030 to D-035). Nothing installed. Kojo is not live yet.
+**Status:** all 18 items adopted by the Owner ("adopt all", 2026-12-11) as guardrails G7 to G12 (decisions D-030 to D-035). Nothing installed. Kojo is not live yet.
 **Coverage:** 100%. 4,378/4,378 files hash-checked, 29/29 videos, 85/85 contact sheets, 56 key frames read at full size. Full table: `ctxr-software-factories-manifest.md`.
 **Rule used:** when transcript and screen disagree, the screen wins. Citations are `Video @ MM:SS` plus frame file.
-**Needed from Mukul:** nothing. Mapping of items to guardrails is in [`guardrails.md`](../../../guardrails.md) (G7 to G12).
+**Needed from the Owner:** nothing. Mapping of items to guardrails is in [`guardrails.md`](../../../guardrails.md) (G7 to G12).
 
 ## Top 5 (read this if nothing else)
 
@@ -11,7 +11,7 @@
 2. **Validation contract, hashed at spec freeze** (Spec, Witness). Witness never reads the source; it drives the preview like a user.
 3. **Proving command per criterion, pasted output or it did not happen** (Spec, Maker, Witness).
 4. **"Must look" file flags in the merge packet** (Desk, Sentinel). Code-run rules: new env var, contract change, new dependency, persisted shape, auth.
-5. **Every station run ends in a visible outcome** (all stations). Pass, or a `needs-mukul` note with what was tried. No silent stops.
+5. **Every station run ends in a visible outcome** (all stations). Pass, or a `needs-owner` note with what was tried. No silent stops.
 
 ## What the 29 videos agree on
 
@@ -65,7 +65,7 @@
 | G1 Ready on one head SHA | Finch blocks on missing evidence; Isenberg needs zero unresolved comments. | Ready does not yet require an objective risk tier or a hashed validation contract. |
 | G2 Shepherd exit codes | Ona PR Shepherd rebases stale PRs. | No exit for "needs a named human file review" (CodeTurtle style). |
 | G3 Send once, caps | Ona Day 10: fail loudly, label `needs-human`, comment what was tried. | Caps exist, but not every station is forced to end in a visible outcome. |
-| G4 Durable queue | Ona Emergency Stop; Ronacher durable waiting; Yegge stalls. | No pacing rule: cap open Kojo PRs waiting on Mukul. |
+| G4 Durable queue | Ona Emergency Stop; Ronacher durable waiting; Yegge stalls. | No pacing rule: cap open Kojo PRs waiting on the Owner. |
 | G5 Weekly eval-gated audit | Knox meta loop; Ona auditor; Boundary 1 repro-match eval. | Report counts output, not outcomes or human-touch. No "delete duplicate gate" proposals. |
 | G6 Primitives first | Cooke paved paths; Davis policy file; Ona design tokens. | No per-domain quality grade file; no agent-readiness score per repo. |
 
@@ -77,26 +77,26 @@
 | 2 | Spec, Witness | **Validation contract** written at spec freeze, SHA-256 in the card. Witness judges against it without reading the diff, by driving the preview. | Tížková @ 12:02, `0020_12m02s.jpg`; @ 13:37, `0022_13m37s.jpg` |
 | 3 | Spec, Maker, Witness | **One proving command per acceptance criterion.** PR body pastes the output. No output means not done. | Ayush @ 09:20, `0029_09m20s.jpg` |
 | 4 | Desk, Sentinel | **"Files you must look at"** in the merge packet, from code-run flags: new env read, API or contract change, new dependency, persisted shape, auth. | Boundary 2 @ 41:33, `0128_41m33s.jpg` |
-| 5 | All stations | **Visible outcome rule:** every run ends PASS, or a `needs-mukul` note with what was tried and the proof link. | Ona Day 10 LEARNINGS (Bug Fixer prompt); Day 9 @ 28:18, `0093_28m18s.jpg` |
+| 5 | All stations | **Visible outcome rule:** every run ends PASS, or a `needs-owner` note with what was tried and the proof link. | Ona Day 10 LEARNINGS (Bug Fixer prompt); Day 9 @ 28:18, `0093_28m18s.jpg` |
 | 6 | Maker | **Before/After evidence table** in every PR body: state before, state after, proof link. | Isenberg @ 17:40, `0122_17m40s.jpg`; @ 11:09, `0072_11m09s.jpg` |
 | 7 | Spec | **Slice cap of 1,000 lines** and tracer-bullet vertical slices; each phase starts with a fresh context. | Ona Day 4 @ 29:29; Pocock @ 43:49, `0254_43m49s.jpg`; @ 29:44, `0141_29m44s.jpg` |
 | 8 | Desk | **Triage table** on each new card: Type, Route, Severity, Confidence, Effort, Impact, Next step. | Mastra @ 23:16, `0066_23m16s.jpg` |
-| 9 | Recorder | **Outcome and human-touch metrics** weekly: Mukul corrections per card, human PR comments per PR, cards started with no human input, delivery time, defect rate. | Knox @ 03:06, `0012_03m06s.jpg`; Cooke @ 15:55, `0051_15m55s.jpg` |
+| 9 | Recorder | **Outcome and human-touch metrics** weekly: the Owner corrections per card, human PR comments per PR, cards started with no human input, delivery time, defect rate. | Knox @ 03:06, `0012_03m06s.jpg`; Cooke @ 15:55, `0051_15m55s.jpg` |
 | 10 | Foreman | **Meta loop:** mine PR review comments and run logs for repeats; propose rules and also propose deleting duplicate gates. | Knox @ 17:37, `0058_17m37s.jpg`; Ona Day 4 auditor (transcript @ 12:31) |
 | 11 | Watch, Desk | **Feedback triage:** dedup against open issues, append new repros, rerun the repro on staging, and score repro-match in `golden/`. | Boundary 1 @ 16:55, `0088_16m55s.jpg`; @ 20:18, `0107_20m18s.jpg` |
 | 12 | Recorder, Foreman | **`quality.md` graded per domain** (A to D), regraded weekly from code, drift opens a card. | Ona Day 5 @ 11:46, `0045_11m46s.jpg` |
-| 13 | Desk | **Pacing cap:** at most N Kojo PRs waiting on Mukul (start at 5). New dispatch waits when full. | Yegge @ 08:58, `0014_08m58s.jpg`; Ronacher @ 15:00, `0050_15m00s.jpg` |
+| 13 | Desk | **Pacing cap:** at most N Kojo PRs waiting on the Owner (start at 5). New dispatch waits when full. | Yegge @ 08:58, `0014_08m58s.jpg`; Ronacher @ 15:00, `0050_15m00s.jpg` |
 | 14 | Critic | **Hook-point checks:** gate tool calls before use, check results after, guard the stop. Map to Kojo hooks. | Coyle @ 11:39, `0043_11m39s.jpg` |
 | 15 | Spec, Scribe | **Decision table in every frozen spec** (Decision, Choice, Rationale), and the spec run updates the docs it touches. | Ona Day 3 @ 06:47, `0024_06m47s.jpg`; Day 8 @ 04:21, `0017_04m21s.jpg` |
 | 16 | Scribe, Critic | **Design token rule:** no new color or style outside the token file without editing the file first. | Ona Day 6 @ 03:08, `0021_03m08s.jpg` |
 | 17 | Foreman | **Agent-readiness scorecard** per repo, 8 categories (style, build, tests, docs, dev env, observability, security, task discovery). | Tížková @ 18:17, `0032_18m17s.jpg` |
 | 18 | Maker, Scribe | **Agent-written label:** anything Kojo writes that leaves the box says so. | Horthy @ 17:54, `x_17m54s.jpg` |
 
-**Not adopted on purpose:** Finch stage 4 auto-merge and Mastra auto-approve toggles. Kojo rule: no auto-merge, Mukul alone merges, releases and runs migrations, LIVE is never PASS.
+**Not adopted on purpose:** Finch stage 4 auto-merge and Mastra auto-approve toggles. Kojo rule: no auto-merge, the Owner alone merges, releases and runs migrations, LIVE is never PASS.
 
 ## ctxr note
 
 ctxr contact sheets made 100% visual coverage possible, but sheet labels break past one hour (filenames are right) and sheets are too small to read slide text, so key frames still need full-size reads.
-Fix to ask for later (needs Mukul's yes): correct the hour label and add a per-video OCR text file.
+Fix to ask for later (needs the Owner's yes): correct the hour label and add a per-video OCR text file.
 
-Sources: ctxr corpus on the Grok box (29 videos: README, LEARNINGS, transcripts, 85 contact sheets, 56 full-res frames); `/workspace/factory-config/guardrails.md` (G1 to G6); `ctxr-software-factories-manifest.md`. Mukul's Mac not touched. Pulse, Slack, PostHog, Langfuse and trigger.dev not used: this pass covered a local video corpus only.
+Sources: ctxr corpus on the Grok box (29 videos: README, LEARNINGS, transcripts, 85 contact sheets, 56 full-res frames); `/workspace/factory-config/guardrails.md` (G1 to G6); `ctxr-software-factories-manifest.md`. the Owner's Mac not touched. Pulse, Slack, PostHog, Langfuse and trigger.dev not used: this pass covered a local video corpus only.

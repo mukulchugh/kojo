@@ -1,7 +1,7 @@
 # ctxr-software-factories: coverage manifest
 
 **Result:** 100% covered. Every file hash-checked, every README and LEARNINGS read, every contact sheet looked at.
-**Where:** `/workspace/ctxr-sf-import/full/ctxr-software-factories/` on the Grok box. Mukul's Mac was not touched in this pass.
+**Where:** `/workspace/ctxr-sf-import/full/ctxr-software-factories/` on the Grok box. the Owner's Mac was not touched in this pass.
 **Date:** 11 Dec 2026 (IST).
 
 ## Stats

@@ -4,14 +4,14 @@ A distributable blueprint for Kojo, an AI-assisted software factory with strict 
 
 This repository is structured in two layers:
 - **Generic core (repo root):** reusable station prompts, conventions, Linear label taxonomy, Upstash QStash queue plan, and an end-to-end setup checklist.
-- **Concrete examples (`examples/`):** organization-specific wiring. See [`examples/quivly/`](examples/quivly/README.md) for a complete reference configuration.
+- **Concrete examples (`examples/`):** organization-specific wiring. See [`examples/sample-app/`](examples/sample-app/README.md) for a complete reference configuration.
 
 ---
 
 ## Quickstart
 
 1. **Fork or clone** this repository for your team's factory configuration.
-2. **Copy `examples/quivly/`** to `examples/<your-org>/` and fill in your target app repo, Linear team key, Owner, and connectors.
+2. **Copy `examples/sample-app/`** to `examples/<your-org>/` and fill in your target app repo, Linear team key, Owner, and connectors.
 3. **Follow [`SETUP.md`](SETUP.md)** step by step to create your Linear labels, GitHub branch protections, Upstash QStash account, bots, and connectors.
 4. **Paste [`shared-template.md`](shared-template.md)** at the top of every station bot's system prompt, followed by its card from [`stations/`](stations/).
 5. **Run the first 20 cards manually** (each station moves its own `station:*` label) before enabling automated Conveyor routing and Foreman retros.
@@ -58,4 +58,4 @@ Desk -> Spec -> Maker -> Critic (+ Sentinel on flags) -> Witness -> Merge packet
 | [`guardrails.md`](guardrails.md) | 12 guardrails: SHA-pinned readiness, PR shepherd exit codes, fix caps, queue guards, eval-gated audit, primitives first, objective risk gate and must-look files, proof contract, small slices, visible outcomes and WIP cap, enforced checks, outcome learning |
 | [`stations/`](stations/) | 11 station cards (`desk`, `spec`, `maker`, `critic`, `sentinel`, `witness`, `recorder`, `foreman`, `inquiry`, `watch`, `scribe`) |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | How changes to this factory configuration are proposed, reviewed, and merged |
-| [`examples/quivly/`](examples/quivly/README.md) | Quivly-specific wiring (`quivly/quivly-app`, Linear team `DESK`, decisions log) |
+| [`examples/sample-app/`](examples/sample-app/README.md) | sample-org wiring (`your-org/sample-app`, Linear team `KEY`, decisions log) |

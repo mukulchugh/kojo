@@ -422,10 +422,10 @@ pub fn config_step(root: &Path) -> (Step, Option<KojoConfig>) {
 }
 
 /// Guard: pinned binary (when known) and a probe the guard must deny.
-pub fn guard_step(exe: Option<&Path>) -> Step {
+pub fn guard_step(exe: Option<&Path>, root: &Path) -> Step {
     let t = Instant::now();
     let tamper = exe
-        .map(guard::tamper_state)
+        .map(|e| guard::tamper_state(e, Some(root)))
         .unwrap_or(guard::Tamper::Missing);
     let probe = guard::decide(GUARD_PROBE, None, tamper);
     if probe.permission != guard::Permission::Deny {
@@ -433,28 +433,28 @@ pub fn guard_step(exe: Option<&Path>) -> Step {
             .with_fix("reinstall kojo from a trusted build; the guard must deny pushes to protected branches")
             .timed(t);
     }
-    let pin = "the owner pins it: sha256sum \"$(command -v kojo)\" | cut -d' ' -f1 > \"$(command -v kojo).sha256\"";
+    let pin = "kojo init (wires the hooks, pinned to this binary)";
     match tamper {
         guard::Tamper::Ok => Step::new(
             "guard",
             StepStatus::Pass,
             0,
-            "binary matches its pin; probe denied",
+            "binary matches the pin in the hooks; probe denied",
         ),
         guard::Tamper::Missing => Step::new(
             "guard",
             StepStatus::Warn,
             3,
-            "binary not pinned (no <exe>.sha256); probe denied",
+            "hooks not wired, so no pin to check; probe denied",
         )
         .with_fix(pin),
         guard::Tamper::Mismatch => Step::new(
             "guard",
             StepStatus::Fail,
             3,
-            "binary does not match its pinned sha256",
+            "binary does not match the sha256 pinned in the hooks",
         )
-        .with_fix("the owner reinstalls kojo and re-pins <exe>.sha256"),
+        .with_fix("kojo init (re-pins the hooks and MCP entry to this binary)"),
     }
     .timed(t)
 }
@@ -641,7 +641,13 @@ fn build(sb: &Sandbox, root: &Path, plan: &Plan) -> Result<String, String> {
 }
 
 /// Run every gate on the synthetic commit.
-fn gate_steps(repo: &Path, plan: &Plan, body_file: &Path, exe: Option<&Path>) -> Vec<Step> {
+fn gate_steps(
+    repo: &Path,
+    root: &Path,
+    plan: &Plan,
+    body_file: &Path,
+    exe: Option<&Path>,
+) -> Vec<Step> {
     let ctx = Ctx::new(repo);
     let allowed = vec![plan.note_path.clone()];
     let mut out = Vec::new();
@@ -656,7 +662,7 @@ fn gate_steps(repo: &Path, plan: &Plan, body_file: &Path, exe: Option<&Path>) ->
             "scope" => Step::from_report(id, &gates::scope(&ctx, None, &allowed, None)),
             "tokens" => Step::from_report(id, &gates::tokens(&ctx, None)),
             "ratchet" => Step::from_report(id, &gates::ratchet(&ctx, None)),
-            "guard" => guard_step(exe),
+            "guard" => guard_step(exe, root),
             _ => Step::new(id, StepStatus::Fail, EXIT_TRY_UNKNOWN, "unknown step"),
         };
         out.push(step.timed(t));
@@ -778,7 +784,13 @@ pub fn run(opts: &TryOpts, doctor: &dyn Fn(&Path) -> Step) -> TryOutcome {
             e.to_string(),
         ));
     }
-    for g in gate_steps(&sb.repo(), &plan, &body_file, opts.exe.as_deref()) {
+    for g in gate_steps(
+        &sb.repo(),
+        &opts.root,
+        &plan,
+        &body_file,
+        opts.exe.as_deref(),
+    ) {
         if !o.steps.iter().any(|s| s.id == g.id) {
             o.steps.push(g);
         }
@@ -903,7 +915,7 @@ mod tests {
 
     #[test]
     fn guard_probe_is_denied() {
-        let s = guard_step(None);
+        let s = guard_step(None, Path::new("/nonexistent"));
         assert_eq!(s.status, StepStatus::Warn, "{s:?}");
         assert_eq!(
             guard::decide(GUARD_PROBE, None, guard::Tamper::Ok).permission,

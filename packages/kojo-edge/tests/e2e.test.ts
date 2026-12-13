@@ -4,7 +4,6 @@
  */
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
 import { copyFile, readFile, writeFile } from "node:fs/promises";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
@@ -31,8 +30,6 @@ before(async () => {
   const d = await tmp("kojo-edge-bin-");
   pinned = join(d, "kojo");
   await copyFile(bin, pinned);
-  const hex = createHash("sha256").update(await readFile(pinned)).digest("hex");
-  await writeFile(pinned + ".sha256", hex + "\n");
 });
 
 test("kojo-bin: version, config, doctor", async () => {
@@ -40,8 +37,7 @@ test("kojo-bin: version, config, doctor", async () => {
   assert.match(await k.version(), /^kojo \d+\.\d+\.\d+/);
   assert.equal((await k.config(repo)).code, 0);
   const strict = await k.config(repo, true);
-  assert.equal(strict.code, 1, "path mode also wants ratchet.baseline");
-  assert.match(strict.stdout, /kojo init --baseline/);
+  assert.equal(strict.code, 0, "kojo init already captured ratchet.baseline");
   const missing = await k.config(await tmp());
   assert.notEqual(missing.code, 0);
   assert.match(missing.stdout + missing.stderr, /FIX:/);
@@ -66,8 +62,9 @@ test("kojo-bin: guard denies owner-only actions and verifies the pin", async () 
   assert.equal((await k.guard({ tool_input: { command: "git push origin HEAD:main" } })).permission, "deny");
   assert.equal((await k.guard({ tool_input: { command: "git push --force origin kojo/ABC-1-x" } })).permission, "deny");
   assert.equal((await k.guard({ tool_input: { command: "ls -la" } })).permission, "allow");
-  assert.equal((await k.guardVerify()).code, 3, "unpinned copy");
-  assert.equal((await new KojoBin({ bin: pinned }).guardVerify()).code, 0, "pinned copy");
+  const bare = await tmp("kojo-edge-bare-");
+  assert.equal((await new KojoBin({ bin, cwd: bare }).guardVerify()).code, 3, "no pin in this repo");
+  assert.equal((await new KojoBin({ bin: pinned, cwd: repo }).guardVerify()).code, 0, "the sha kojo init pinned");
   const gone = new KojoBin({ bin: join(here, "no-such-kojo") });
   assert.equal((await gone.guard({ tool_input: { command: "ls" } })).permission, "deny", "no binary is a deny");
   const r = await gone.check("branch-name", ["kojo/ABC-1-x"]);

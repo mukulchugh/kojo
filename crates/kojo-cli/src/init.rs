@@ -173,31 +173,18 @@ fn reach_checks(
         out.push((true, "tracker: none (PR-only)".into(), String::new()));
         return out;
     }
-    if team.is_none() && interactive {
-        let t = ask_text("Tracker team key (cards look like ABC-123)", "");
-        if !t.is_empty() {
-            *team = Some(t.to_uppercase());
-        }
-    }
+    // The team key was asked once, in run(); here it is only checked.
     match team.as_deref() {
         None => out.push((
             false,
             format!("tracker {tracker}: no team key"),
             "pass --team <KEY> (cards look like KEY-123)".into(),
         )),
-        Some(k)
-            if !(2..=10).contains(&k.len())
-                || !k.chars().next().is_some_and(|c| c.is_ascii_uppercase())
-                || !k
-                    .chars()
-                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()) =>
-        {
-            out.push((
-                false,
-                format!("tracker team key {k} is not like ABC (2 to 10 capitals or digits)"),
-                "pass --team <KEY>".into(),
-            ))
-        }
+        Some(k) if !team_key_ok(k) => out.push((
+            false,
+            format!("tracker team key {k} is not like ABC (2 to 10 capitals or digits)"),
+            "pass --team <KEY>".into(),
+        )),
         Some(_) => {}
     }
     let cmd = proposed["adapters"]["tracker"]["command"]
@@ -215,6 +202,11 @@ fn reach_checks(
         }
     }
     match (url, cmd) {
+        (Some(u), _) if url_has_credentials(&u) => out.push((
+            false,
+            format!("tracker {tracker}: the URL carries credentials ({})", redact(&u)),
+            "pass a URL without user:password or a token in it; keep credentials in the tracker's env vars".into(),
+        )),
         (Some(u), _) => match preflight::reachable(&u, Duration::from_secs(8)) {
             Ok(d) => {
                 proposed["adapters"]["tracker"]["options"]["url"] = json!(u);
@@ -246,6 +238,44 @@ fn reach_checks(
         )),
     }
     out
+}
+
+/// A tracker team key: 2 to 10 capitals or digits, starting with a capital.
+pub fn team_key_ok(k: &str) -> bool {
+    (2..=10).contains(&k.len())
+        && k.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+        && k.chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+}
+
+/// user:password in the authority, or a token-like query parameter.
+pub fn url_has_credentials(u: &str) -> bool {
+    let after = u.split_once("://").map(|x| x.1).unwrap_or(u);
+    let authority = after.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.contains('@') {
+        return true;
+    }
+    let q = u
+        .split_once('?')
+        .map(|x| x.1)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    q.split('&').any(|kv| {
+        let k = kv.split('=').next().unwrap_or("");
+        [
+            "token",
+            "access_token",
+            "api_key",
+            "apikey",
+            "key",
+            "secret",
+            "password",
+            "auth",
+            "sig",
+            "signature",
+        ]
+        .contains(&k)
+    })
 }
 
 /// Hides user:password in a URL.
@@ -394,9 +424,17 @@ pub fn run(a: InitArgs) -> i32 {
                 options: vec![],
                 default: String::new(),
             };
-            let t = ask(&q);
-            if !t.is_empty() {
-                ch.team = Some(t.to_uppercase());
+            // Asked once; re-asked only while the answer is not a valid key.
+            for _ in 0..3 {
+                let t = ask(&q).to_uppercase();
+                if t.is_empty() {
+                    break;
+                }
+                if team_key_ok(&t) {
+                    ch.team = Some(t);
+                    break;
+                }
+                eprintln!("  {t} is not a team key (2 to 10 capitals or digits, like ABC)");
             }
         }
     }
@@ -503,7 +541,6 @@ pub fn run(a: InitArgs) -> i32 {
     }
 
     let next = vec![
-        "kojo init --baseline   (capture ratchet.baseline; the owner approves)".to_string(),
         "kojo doctor            (every check prints one FIX line)".to_string(),
         format!(
             "kojo install --harness {}   (pinned skills for your runtime)",
@@ -556,6 +593,7 @@ pub fn run(a: InitArgs) -> i32 {
         out.line("FIX: rerun kojo init with flags that fix the errors above; nothing was written");
         return out.finish(1, json!({"status": "error", "errors": err_lines, "detected": detected, "questions": answers}));
     }
+    write_stubs(&root, &mut proposed, &mut out);
     if let Err(e) = std::fs::write(&path, pretty(&proposed)) {
         out.line(format!("ERROR cannot write {}: {e}", path.display()));
         out.line("FIX: make the repo root writable, then rerun kojo init");
@@ -566,6 +604,7 @@ pub fn run(a: InitArgs) -> i32 {
         path.display(),
         kojo_core::SCHEMA_VERSION
     ));
+    fold_baseline(&root, &path, &mut proposed, &mut out);
     wire_hooks(&root, &mut out);
     wire_mcp(&root, &mut out);
     let routines_choice = choose_routines(
@@ -605,14 +644,15 @@ fn choose_routines(a: &InitArgs, interactive: bool, runtime: &str) -> Option<Str
     if let Some(r) = &a.routines {
         return Some(r.clone());
     }
-    if !interactive {
-        return None;
-    }
     let default = match runtime {
         "claude-code" => "claude-code",
         "grok" => "grok-bot",
         _ => "cron",
     };
+    // Non-interactive: install the forms for this runtime (files only; --routines none skips).
+    if !interactive {
+        return Some(default.to_string());
+    }
     let mut options: Vec<String> = kojo_core::routines::RUNTIMES
         .iter()
         .map(|s| s.to_string())
@@ -648,6 +688,10 @@ fn install_routines(root: &Path, choice: Option<&str>, out: &mut Out) {
     }
 }
 
+fn runtimes(root: &Path) -> kojo_core::hooks::Runtimes {
+    kojo_core::hooks::Runtimes::for_repo(root)
+}
+
 fn wire_mcp(root: &Path, out: &mut Out) {
     let exe = match std::env::current_exe() {
         Ok(e) => e.to_string_lossy().to_string(),
@@ -656,7 +700,8 @@ fn wire_mcp(root: &Path, out: &mut Out) {
             return;
         }
     };
-    match kojo_core::hooks::wire_mcp(root, &exe) {
+    let files = runtimes(root).mcp_files(root);
+    match kojo_core::hooks::wire_mcp(root, &exe, &files) {
         Ok(c) if c.is_empty() => out.line("MCP   kojo mcp already wired"),
         Ok(c) => out.line(format!("WIRED kojo mcp (stdio) in {}", c.join(", "))),
         Err(e) => {
@@ -673,6 +718,68 @@ fn harness_for(kind: &str) -> &str {
         "manual" => "custom --target <dir>",
         "custom" => "custom --target <dir>",
         k => k,
+    }
+}
+
+/// Stubs for the agent guide and the decisions folder kojo.json points at, when missing, so a
+/// fresh init reaches doctor READY with no hand steps. Never overwrites.
+fn write_stubs(root: &Path, proposed: &mut Value, out: &mut Out) {
+    const GUIDE: &str = "# Agent guide\n\nRead this first. Kojo stations read it before every card.\n\n## Commands\n\n- Test: (fill in)\n- Lint: (fill in)\n\n## Rules\n\n- Branches come from the base branch in kojo.json; PRs target it.\n- Only the owner merges.\n";
+    const DECISIONS: &str = "# Decisions\n\nOne file per hard-to-reverse decision: what, why, alternatives rejected, source PR or card.\n";
+    let mut made = Vec::new();
+    if let Some(g) = proposed
+        .pointer("/docs/agentsGuide")
+        .and_then(Value::as_str)
+    {
+        let p = root.join(g);
+        if !p.exists() && std::fs::write(&p, GUIDE).is_ok() {
+            made.push(g.to_string());
+        }
+    }
+    if let Some(d) = proposed
+        .pointer("/docs/decisionsDir")
+        .and_then(Value::as_str)
+    {
+        let p = root.join(d);
+        if !p.exists()
+            && std::fs::create_dir_all(&p).is_ok()
+            && std::fs::write(p.join("README.md"), DECISIONS).is_ok()
+        {
+            made.push(format!("{d}/README.md"));
+        }
+    }
+    if made.is_empty() {
+        return;
+    }
+    if let Some(n) = proposed["notes"].as_array_mut() {
+        n.retain(|x| {
+            !x.as_str().is_some_and(|s| {
+                s.starts_with("No AGENTS.md") || s.starts_with("No decisions folder")
+            })
+        });
+    }
+    out.line(format!(
+        "STUB  {} (fill in and commit with kojo.json)",
+        made.join(", ")
+    ));
+}
+
+/// Captures ratchet.baseline right after kojo.json is created (what kojo init --baseline does).
+fn fold_baseline(root: &Path, path: &Path, proposed: &mut Value, out: &mut Out) {
+    match baseline::capture(root, proposed) {
+        Ok((bl, _)) => {
+            proposed["ratchet"]["baseline"] = bl;
+            match std::fs::write(path, pretty(proposed)) {
+                Ok(()) => out
+                    .line("BASELINE captured ratchet.baseline (kojo init --baseline refreshes it)"),
+                Err(e) => out.line(format!(
+                    "note  baseline not saved ({e}); run kojo init --baseline"
+                )),
+            }
+        }
+        Err(e) => out.line(format!(
+            "note  baseline not captured ({e}); commit once, then run kojo init --baseline"
+        )),
     }
 }
 
@@ -751,7 +858,7 @@ fn run_baseline(root: &Path, a: &InitArgs, mut out: Out) -> i32 {
 /// Wires kojo guard (before each tool call) and kojo guard --post (after) into the repo's
 /// agent runtime files. Only adds entries.
 fn wire_hooks(root: &std::path::Path, out: &mut Out) {
-    match kojo_core::hooks::wire(root) {
+    match kojo_core::hooks::wire(root, &runtimes(root)) {
         Ok(c) if c.is_empty() => out.line("HOOKS kojo guard and kojo guard --post already wired"),
         Ok(c) => out.line(format!(
             "WIRED kojo guard (before) and kojo guard --post (after) in {}",

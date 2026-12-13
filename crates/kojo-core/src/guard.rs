@@ -147,7 +147,7 @@ impl ProtectedSet {
     }
 }
 
-/// Integrity of the guard binary against its pinned `<exe>.sha256`.
+/// Integrity of the guard binary against the sha256 pinned in the repo's hooks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tamper {
     Ok,
@@ -165,20 +165,15 @@ impl Tamper {
     }
 }
 
-/// Compare a file's SHA-256 with the pin next to it.
-pub fn tamper_state(exe: &Path) -> Tamper {
-    let pin = exe.with_file_name(format!(
-        "{}.sha256",
-        exe.file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default()
-    ));
-    let Ok(want) = std::fs::read_to_string(&pin) else {
+/// Compare the binary's SHA-256 with the one pin kojo init writes into the repo's hook and
+/// MCP entries (see hooks::pinned_shas). No repo or no pinned entry: Missing.
+pub fn tamper_state(exe: &Path, repo_root: Option<&Path>) -> Tamper {
+    let pins = repo_root.map(crate::hooks::pinned_shas).unwrap_or_default();
+    if pins.is_empty() {
         return Tamper::Missing;
-    };
-    let want: String = want.split_whitespace().next().unwrap_or("").to_string();
+    }
     match std::fs::read(exe) {
-        Ok(b) if crate::gates::sha256_hex(&b) == want => Tamper::Ok,
+        Ok(b) if pins.contains(&crate::gates::sha256_hex(&b)) => Tamper::Ok,
         _ => Tamper::Mismatch,
     }
 }
@@ -3079,15 +3074,17 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let exe = d.path().join("kojo");
         std::fs::write(&exe, b"binary").unwrap();
-        assert_eq!(tamper_state(&exe), Tamper::Missing);
-        std::fs::write(
-            d.path().join("kojo.sha256"),
-            crate::gates::sha256_hex(b"binary"),
+        assert_eq!(tamper_state(&exe, Some(d.path())), Tamper::Missing);
+        crate::hooks::wire_with(
+            d.path(),
+            &exe.display().to_string(),
+            &crate::gates::sha256_hex(b"binary"),
         )
         .unwrap();
-        assert_eq!(tamper_state(&exe), Tamper::Ok);
+        assert_eq!(tamper_state(&exe, Some(d.path())), Tamper::Ok);
+        assert_eq!(tamper_state(&exe, None), Tamper::Missing);
         std::fs::write(&exe, b"changed").unwrap();
-        assert_eq!(tamper_state(&exe), Tamper::Mismatch);
+        assert_eq!(tamper_state(&exe, Some(d.path())), Tamper::Mismatch);
     }
 
     fn in_repo(root: &Path, raw: Value) -> Permission {

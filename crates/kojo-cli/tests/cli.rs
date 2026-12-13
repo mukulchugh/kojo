@@ -1494,22 +1494,27 @@ fn try_uses_origin_base_when_present() {
 
 #[test]
 fn try_pinned_binary_passes_guard() {
+    // One pin: the sha kojo init writes into the repo's hook commands.
     let d = try_repo();
     let bin_dir = tempfile::tempdir().unwrap();
     let exe = bin_dir.path().join("kojo");
     std::fs::copy(bin(), &exe).unwrap();
-    let sum = Command::new("sha256sum").arg(&exe).output().unwrap();
-    let hex = String::from_utf8_lossy(&sum.stdout)
-        .split_whitespace()
-        .next()
-        .unwrap()
-        .to_string();
-    std::fs::write(bin_dir.path().join("kojo.sha256"), format!("{hex}\n")).unwrap();
-    let o = Command::new(&exe)
-        .args(["try", "--json"])
-        .current_dir(d.path())
-        .output()
-        .unwrap();
+    let run = |args: &[&str]| {
+        Command::new(&exe)
+            .args(args)
+            .current_dir(d.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap()
+    };
+    let o = run(&["init", "--non-interactive"]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stdout)
+    );
+    let o = run(&["try", "--json"]);
     let v: Value = serde_json::from_slice(&o.stdout).unwrap();
     let g = v["steps"]
         .as_array()
@@ -1519,13 +1524,20 @@ fn try_pinned_binary_passes_guard() {
         .unwrap()
         .clone();
     assert_eq!(g["status"], "pass", "{g}");
-    std::fs::write(bin_dir.path().join("kojo.sha256"), "0".repeat(64)).unwrap();
-    let o = Command::new(&exe)
-        .args(["try", "--json"])
-        .current_dir(d.path())
-        .output()
-        .unwrap();
-    assert_ne!(o.status.code(), Some(0), "tampered binary never passes");
+    // Swap the pin for another sha: the same binary no longer matches.
+    let f = d.path().join(".claude/settings.local.json");
+    let text = std::fs::read_to_string(&f).unwrap();
+    let b = text.as_bytes();
+    let at = (0..b.len().saturating_sub(64))
+        .find(|&i| b[i..i + 64].iter().all(u8::is_ascii_hexdigit) && !b[i + 64].is_ascii_hexdigit())
+        .expect("a 64-hex pin in the hook command");
+    let sha = text[at..at + 64].to_string();
+    std::fs::write(&f, text.replace(&sha, &"0".repeat(64))).unwrap();
+    for m in [".cursor/hooks.json", ".mcp.json", ".cursor/mcp.json"] {
+        let _ = std::fs::remove_file(d.path().join(m));
+    }
+    let o = run(&["try", "--json"]);
+    assert_ne!(o.status.code(), Some(0), "tampered pin never passes");
 }
 
 #[test]
@@ -1784,7 +1796,7 @@ fn round9_hooks_wire_both_steps_and_doctor_fails_without_them() {
         ".claude/settings.json",
         r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"kojo guard"}]}]}}"#,
     );
-    std::fs::remove_file(d.path().join(".cursor/hooks.json")).unwrap();
+    let _ = std::fs::remove_file(d.path().join(".cursor/hooks.json"));
     let r = kojo(d.path(), &["doctor", "--json"]);
     let hooks = r.json()["checks"]
         .as_array()
@@ -1904,7 +1916,7 @@ fn walk(d: &Path) -> Vec<std::path::PathBuf> {
 fn round9_install_wires_both_steps() {
     let d = repo_with_config(None);
     std::fs::remove_file(d.path().join(".claude/settings.local.json")).unwrap();
-    std::fs::remove_file(d.path().join(".cursor/hooks.json")).unwrap();
+    let _ = std::fs::remove_file(d.path().join(".cursor/hooks.json"));
     let t = tempfile::tempdir().unwrap();
     let src = repo_root().join("plugins/kojo-skills");
     let r = kojo(
@@ -1961,7 +1973,7 @@ fn round10_hooks_are_pinned_and_doctor_checks_the_pin() {
         ".claude/settings.local.json",
         &text.replace(&sha, &bad),
     );
-    std::fs::remove_file(d.path().join(".cursor/hooks.json")).unwrap();
+    let _ = std::fs::remove_file(d.path().join(".cursor/hooks.json"));
     let r = kojo(d.path(), &["doctor", "--json"]);
     assert_eq!(ok(&r)["status"], "fail", "{}", r.out);
     // The hook command itself refuses to run a binary that does not match its pin.

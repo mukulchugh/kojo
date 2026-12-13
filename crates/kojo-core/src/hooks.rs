@@ -48,6 +48,28 @@ pub fn command(exe: &str, sha: &str, post: bool) -> String {
     format!("[ -x '{exe}' ] || {{ echo 'kojo hook: the pinned kojo binary {exe} is missing, so the guard cannot run. The owner reinstalls kojo and runs kojo init.' >&2; exit 2; }}; {CHECK_HEAD}{exe}{CHECK_MID}{exe}{CHECK_CUT}{sha}{CHECK_FAIL}{exe}' {step} || exit 2")
 }
 
+/// The MCP server command: the same sha256 check as the hooks, then `kojo mcp`.
+pub fn mcp_command(exe: &str, sha: &str) -> String {
+    format!("[ -x '{exe}' ] || {{ echo 'kojo mcp: the pinned kojo binary {exe} is missing. The owner reinstalls kojo and runs kojo init.' >&2; exit 2; }}; {CHECK_HEAD}{exe}{CHECK_MID}{exe}{CHECK_CUT}{sha}{CHECK_FAIL}{exe}' mcp")
+}
+
+/// (exe, sha) when an MCP entry is exactly the pinned form this module writes.
+fn parse_mcp(entry: &Value) -> Option<(String, String)> {
+    if entry["command"] != "/bin/sh"
+        || entry["args"].as_array().map(Vec::len) != Some(2)
+        || entry["args"][0] != "-c"
+    {
+        return None;
+    }
+    let cmd = entry["args"][1].as_str()?;
+    let rest = &cmd[cmd.find(CHECK_HEAD)? + CHECK_HEAD.len()..];
+    let (exe, _) = rest.split_once(CHECK_MID)?;
+    let (_, after) = rest.split_once(CHECK_CUT)?;
+    let (sha, _) = after.split_once(CHECK_FAIL)?;
+    (!exe.contains('\'') && mcp_command(exe, sha) == cmd)
+        .then(|| (exe.to_string(), sha.to_string()))
+}
+
 /// (post, exe, sha) when cmd is exactly a command this module writes.
 fn parse(cmd: &str) -> Option<(bool, String, String)> {
     let rest = &cmd[cmd.find(CHECK_HEAD)? + CHECK_HEAD.len()..];
@@ -61,6 +83,43 @@ fn parse(cmd: &str) -> Option<(bool, String, String)> {
         .into_iter()
         .find(|post| command(exe, sha, *post) == cmd)
         .map(|post| (post, exe.to_string(), sha.to_string()))
+}
+
+/// Every sha256 a pinned hook or MCP entry in this repo names. This is Kojo's one pin: kojo init
+/// writes it, the hook and MCP commands check it before they run the binary, and
+/// `kojo guard --verify`, doctor and try compare the running binary with it.
+pub fn pinned_shas(root: &Path) -> Vec<String> {
+    let mut v = Vec::new();
+    for file in [CLAUDE_SHARED, CLAUDE, CURSOR] {
+        let Ok(Some(j)) = read_json(&root.join(file)) else {
+            continue;
+        };
+        for ev in [
+            "PreToolUse",
+            "PostToolUse",
+            "beforeShellExecution",
+            "afterShellExecution",
+            "afterFileEdit",
+            "preToolUse",
+            "postToolUse",
+        ] {
+            for (c, _) in commands(&j, ev) {
+                if let Some((_, _, sha)) = parse(&c) {
+                    v.push(sha);
+                }
+            }
+        }
+    }
+    for file in [MCP_CLAUDE, MCP_CURSOR] {
+        if let Ok(Some(j)) = read_json(&root.join(file)) {
+            if let Some((_, sha)) = parse_mcp(&j["mcpServers"]["kojo"]) {
+                v.push(sha);
+            }
+        }
+    }
+    v.sort();
+    v.dedup();
+    v
 }
 
 /// Any hook command that looks like a kojo guard step (pinned, bare, or the older script).
@@ -275,12 +334,69 @@ fn push_event(v: &mut Value, event: &str, entry: Value) {
 
 /// Writes both steps, pinned to this binary, into .claude/settings.local.json and .cursor/hooks.json.
 /// Returns the files it changed.
-pub fn wire(root: &Path) -> Result<Vec<String>, String> {
+pub fn wire(root: &Path, rt: &Runtimes) -> Result<Vec<String>, String> {
     let (exe, sha) = exe_pin()?;
-    wire_with(root, &exe.to_string_lossy(), &sha)
+    wire_for(root, &exe.to_string_lossy(), &sha, rt)
 }
 
 pub fn wire_with(root: &Path, exe: &str, sha: &str) -> Result<Vec<String>, String> {
+    wire_for(root, exe, sha, &Runtimes::BOTH)
+}
+
+/// Which agent runtimes get files. A runtime's file is written when it is wanted, or updated
+/// when it already exists (so every pin stays current); no Cursor files for Claude-only users.
+#[derive(Clone, Copy, Debug)]
+pub struct Runtimes {
+    pub claude: bool,
+    pub cursor: bool,
+}
+
+impl Runtimes {
+    pub const BOTH: Runtimes = Runtimes {
+        claude: true,
+        cursor: true,
+    };
+    /// From the runtime adapter kind in kojo.json.
+    pub fn for_kind(kind: &str) -> Runtimes {
+        match kind {
+            "claude-code" => Runtimes {
+                claude: true,
+                cursor: false,
+            },
+            "cursor" => Runtimes {
+                claude: false,
+                cursor: true,
+            },
+            _ => Runtimes::BOTH,
+        }
+    }
+    /// From the repo's kojo.json (both when it is missing or names another runtime).
+    pub fn for_repo(root: &Path) -> Runtimes {
+        let kind = crate::config::load(root)
+            .ok()
+            .and_then(|c| {
+                c.raw
+                    .pointer("/adapters/runtime/kind")
+                    .and_then(Value::as_str)
+                    .map(String::from)
+            })
+            .unwrap_or_default();
+        Runtimes::for_kind(&kind)
+    }
+    /// The MCP files to write for these runtimes, plus any that already exist.
+    pub fn mcp_files(&self, root: &Path) -> Vec<&'static str> {
+        let mut v = Vec::new();
+        if self.claude || root.join(MCP_CLAUDE).exists() {
+            v.push(MCP_CLAUDE);
+        }
+        if self.cursor || root.join(MCP_CURSOR).exists() {
+            v.push(MCP_CURSOR);
+        }
+        v
+    }
+}
+
+pub fn wire_for(root: &Path, exe: &str, sha: &str, rt: &Runtimes) -> Result<Vec<String>, String> {
     if exe.contains('\'') {
         return Err(format!("the kojo binary path {exe} has a quote; move it"));
     }
@@ -290,6 +406,10 @@ pub fn wire_with(root: &Path, exe: &str, sha: &str) -> Result<Vec<String>, Strin
         let path = root.join(file);
         let existing = read_json(&path)?;
         if file == CLAUDE_SHARED && existing.is_none() {
+            continue;
+        }
+        if existing.is_none() && ((file == CLAUDE && !rt.claude) || (file == CURSOR && !rt.cursor))
+        {
             continue;
         }
         let mut v = existing.unwrap_or_else(|| json!({}));
@@ -382,10 +502,11 @@ pub const MCP_CURSOR: &str = ".cursor/mcp.json";
 
 /// Wires `kojo mcp` (stdio) into .mcp.json and .cursor/mcp.json by absolute path. Only adds or
 /// updates the "kojo" server; other servers stay. Both files go in .gitignore (per machine).
-pub fn wire_mcp(root: &Path, exe: &str) -> Result<Vec<String>, String> {
+pub fn wire_mcp(root: &Path, exe: &str, files: &[&str]) -> Result<Vec<String>, String> {
     let mut changed = Vec::new();
-    let want = json!({"command": exe, "args": ["mcp"]});
-    for file in [MCP_CLAUDE, MCP_CURSOR] {
+    let sha = file_sha(Path::new(exe))?;
+    let want = json!({"command": "/bin/sh", "args": ["-c", mcp_command(exe, &sha)]});
+    for file in files.iter().copied() {
         let path = root.join(file);
         let mut v = read_json(&path)?.unwrap_or_else(|| json!({}));
         if !v.is_object() {
@@ -410,7 +531,7 @@ pub fn wire_mcp(root: &Path, exe: &str) -> Result<Vec<String>, String> {
     }
     if ignore(
         root,
-        &[MCP_CLAUDE, MCP_CURSOR],
+        files,
         "kojo mcp server (absolute binary path, per machine)",
     )? {
         changed.push(".gitignore".to_string());
@@ -421,17 +542,28 @@ pub fn wire_mcp(root: &Path, exe: &str) -> Result<Vec<String>, String> {
 /// Ok(summary) when a runtime file starts `kojo mcp` from an existing binary.
 pub fn mcp_check(root: &Path) -> Result<String, String> {
     let mut good = Vec::new();
+    let mut bad: Vec<String> = Vec::new();
     for file in [MCP_CLAUDE, MCP_CURSOR] {
         let Ok(Some(v)) = read_json(&root.join(file)) else {
             continue;
         };
         let s = &v["mcpServers"]["kojo"];
-        let cmd = s["command"].as_str().unwrap_or("");
-        if !cmd.is_empty() && Path::new(cmd).is_file() && s["args"] == json!(["mcp"]) {
-            good.push(file);
+        if s.is_null() {
+            continue;
+        }
+        match parse_mcp(s) {
+            None => bad.push(format!(
+                "{file} has a kojo MCP entry that is not the pinned form kojo init writes"
+            )),
+            Some((exe, sha)) => match pin_problem(&exe, &sha) {
+                Some(p) => bad.push(format!("{file}: {p}")),
+                None => good.push(file),
+            },
         }
     }
-    if good.is_empty() {
+    if !bad.is_empty() {
+        Err(bad.join("; "))
+    } else if good.is_empty() {
         Err("kojo mcp is not wired for Claude Code or Cursor".into())
     } else {
         Ok(format!("kojo mcp wired in {}", good.join(", ")))

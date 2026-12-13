@@ -254,10 +254,22 @@ fn checks(root: &Path) -> Vec<Check> {
             "set preview.urlPattern to the real preview URL with {pr} or {sha}",
         ));
     }
-    match std::env::current_exe().ok().map(|e| guard::tamper_state(&e)) {
-        Some(guard::Tamper::Ok) => c.push(ok("guard", "kojo binary matches its pinned sha256")),
-        Some(guard::Tamper::Mismatch) => c.push(fail("guard", "kojo binary does not match its pinned sha256 (tamper check)", "the owner reinstalls kojo and re-pins <exe>.sha256")),
-        _ => c.push(warn("guard", "kojo binary is not pinned (no <exe>.sha256)", "the owner pins it: sha256sum \"$(command -v kojo)\" | cut -d' ' -f1 > \"$(command -v kojo).sha256\"")),
+    // One pin: the sha256 kojo init writes into the hook and MCP entries (no pin: the hooks
+    // check above already fails).
+    match std::env::current_exe()
+        .ok()
+        .map(|e| guard::tamper_state(&e, Some(root)))
+    {
+        Some(guard::Tamper::Ok) => c.push(ok(
+            "guard",
+            "this kojo binary matches the sha256 pinned in the hooks",
+        )),
+        Some(guard::Tamper::Mismatch) => c.push(fail(
+            "guard",
+            "this kojo binary does not match the sha256 pinned in the hooks (swapped or upgraded)",
+            "kojo init (re-pins the hooks and MCP entry to this binary)",
+        )),
+        _ => {}
     }
     let missing = kojo_core::routines::missing(root);
     if missing.is_empty() {

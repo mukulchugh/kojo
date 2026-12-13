@@ -134,7 +134,7 @@ fn call(name: &str, args: &Value, default_root: &Path) -> Result<Value, String> 
             let cmd = args["command"].as_str().ok_or("command is required")?;
             let raw = json!({"tool_name": "Bash", "tool_input": {"command": cmd}}).to_string();
             let tamper = std::env::current_exe()
-                .map(|e| kojo_core::guard::tamper_state(&e))
+                .map(|e| kojo_core::guard::tamper_state(&e, Some(&root)))
                 .unwrap_or(kojo_core::guard::Tamper::Missing);
             let d = kojo_core::guard::decide(&raw, Some(&root), tamper);
             Ok(

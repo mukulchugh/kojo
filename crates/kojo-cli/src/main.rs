@@ -496,16 +496,20 @@ fn run_check(a: CheckArgs) -> i32 {
 
 fn run_guard(verify: bool, post: bool) -> i32 {
     let exe = std::env::current_exe().ok();
+    let here = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let top = kojo_core::git::toplevel(&here);
     let tamper = exe
         .as_deref()
-        .map(guard::tamper_state)
+        .map(|e| guard::tamper_state(e, top.as_deref()))
         .unwrap_or(guard::Tamper::Missing);
     if verify {
         println!("kojo-guard: {}", tamper.name());
         if tamper == guard::Tamper::Ok {
             return 0;
         }
-        eprintln!("FIX: the owner pins the binary: sha256sum \"$(command -v kojo)\" | cut -d' ' -f1 > \"$(command -v kojo).sha256\"");
+        eprintln!(
+            "FIX: kojo init in this repo (wires the hooks and MCP entry, pinned to this binary)"
+        );
         return 3;
     }
     guard::install_panic_hook();
@@ -633,7 +637,7 @@ fn run_install(
     // Skills alone leave the guard unwired; wire both steps in the repo this runs in.
     // Only a Kojo-ready repo (kojo.json at its root) is wired; kojo init wires the rest.
     let ready = kojo_core::git::toplevel(&cwd).filter(|t| t.join(kojo_core::CONFIG_NAME).is_file());
-    match ready.map(|t| kojo_core::hooks::wire(&t)) {
+    match ready.map(|t| kojo_core::hooks::wire(&t, &kojo_core::hooks::Runtimes::for_repo(&t))) {
         Some(Ok(c)) if !c.is_empty() => {
             eprintln!(
                 "WIRED kojo guard (before) and kojo guard --post (after) in {}",

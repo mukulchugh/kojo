@@ -3,6 +3,7 @@
 
 mod doctor;
 mod init;
+mod mcp;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use kojo_core::gates::{self, Ctx};
@@ -32,6 +33,24 @@ enum Cmd {
         repo_root: Option<PathBuf>,
         #[arg(long)]
         json: bool,
+        /// Preflight one station: what it can and cannot reach (repo, tracker, CI, preview, queue).
+        #[arg(long)]
+        station: Option<String>,
+    },
+    /// Self-contained station instructions for channels that cannot read the repo.
+    Station {
+        #[command(subcommand)]
+        what: StationWhat,
+    },
+    /// Portable routine specs and their runtime forms (cron, claude-code, grok-bot, github-actions).
+    Routines {
+        #[command(subcommand)]
+        what: RoutinesWhat,
+    },
+    /// Stdio MCP server: doctor, preflight, guard_check, card_status, handoff (read-only tools).
+    Mcp {
+        #[arg(long)]
+        repo_root: Option<PathBuf>,
     },
     /// Validate kojo.json (schema, invariants, adapters; paths with --repo-root).
     Config {
@@ -71,6 +90,17 @@ enum Cmd {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Validate the Kojo marketplace: manifests, plugin layout, frontmatter, hook scripts,
+    /// em dashes and likely secrets. 0 clean, 1 errors.
+    Validate {
+        /// Marketplace root (default: the git top level).
+        root: Option<PathBuf>,
+    },
+    /// Lint Kojo content. Shellcheck is required (no quiet fallback).
+    Lint {
+        #[command(subcommand)]
+        what: LintWhat,
+    },
     /// Install hash-pinned skills for a runtime.
     Install {
         #[arg(long, required_unless_present = "verify")]
@@ -85,6 +115,59 @@ enum Cmd {
         /// Only verify skills.lock.json against the skills folder.
         #[arg(long)]
         verify: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum StationWhat {
+    /// List the stations.
+    List,
+    /// Print one station's instructions block, placeholders filled from kojo.json when present.
+    Print {
+        name: String,
+        #[arg(long)]
+        repo_root: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum RoutinesWhat {
+    /// List the routine specs.
+    List,
+    /// Print ready-to-paste forms for one runtime: cron, claude-code, grok-bot, github-actions.
+    Print {
+        runtime: String,
+        #[arg(long)]
+        repo_root: Option<PathBuf>,
+    },
+    /// Print one routine's prompt with kojo.json values filled in (cron lines pipe this).
+    Prompt {
+        name: String,
+        #[arg(long)]
+        repo_root: Option<PathBuf>,
+    },
+    /// Write the forms under .kojo/routines/<runtime>/ (files only; nothing is scheduled or pushed).
+    Install {
+        runtime: String,
+        #[arg(long)]
+        repo_root: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum LintWhat {
+    /// Skill shape, safety, references, lock, harness menus, guard pin, shell scripts. 0 clean, 1 errors.
+    Skills {
+        #[arg(long)]
+        root: Option<PathBuf>,
+        /// A second copy of skills/ that must match byte for byte (INDEX.md allowed).
+        #[arg(long)]
+        mirror: Option<PathBuf>,
+        /// Path to shellcheck (default: PATH). Missing shellcheck is an error.
+        #[arg(long)]
+        shellcheck: Option<PathBuf>,
+        #[arg(long)]
+        verbose: bool,
     },
 }
 
@@ -404,6 +487,7 @@ fn run_check(a: CheckArgs) -> i32 {
                     sentinel_sha: sentinel_sha.as_deref(),
                     flagged,
                     verdicts: &verdicts,
+                    vendor: gates::VendorRule::from_config(ctx.cfg.as_ref().map(|c| &c.raw)),
                 },
             )
         }
@@ -589,11 +673,127 @@ fn run_install(
     }
 }
 
+fn cfg_value(root: &Path) -> Option<serde_json::Value> {
+    config::load(root).ok().map(|c| c.raw)
+}
+
+fn run_station(what: StationWhat) -> i32 {
+    match what {
+        StationWhat::List => {
+            for n in kojo_core::stations::names() {
+                println!("{n}");
+            }
+            0
+        }
+        StationWhat::Print { name, repo_root } => {
+            let cfg = cfg_value(&resolve_root(repo_root.as_deref()));
+            match kojo_core::stations::print(&name, cfg.as_ref()) {
+                Some(t) => {
+                    print!("{t}");
+                    0
+                }
+                None => {
+                    eprintln!("ERROR unknown station {name}");
+                    eprintln!(
+                        "FIX: use one of {}",
+                        kojo_core::stations::names().join(", ")
+                    );
+                    2
+                }
+            }
+        }
+    }
+}
+
+fn run_routines(what: RoutinesWhat) -> i32 {
+    use kojo_core::routines;
+    match what {
+        RoutinesWhat::List => {
+            for r in routines::all() {
+                println!(
+                    "{:<24} {:<9} {:<14} needs {}",
+                    r.name,
+                    r.station,
+                    r.trigger.schedule,
+                    r.needs.join(", ")
+                );
+            }
+            0
+        }
+        RoutinesWhat::Print { runtime, repo_root } => {
+            let cfg = cfg_value(&resolve_root(repo_root.as_deref()));
+            match routines::print(&runtime, cfg.as_ref()) {
+                Ok(t) => {
+                    print!("{t}");
+                    0
+                }
+                Err(e) => {
+                    eprintln!("ERROR {e}");
+                    2
+                }
+            }
+        }
+        RoutinesWhat::Prompt { name, repo_root } => {
+            let cfg = cfg_value(&resolve_root(repo_root.as_deref()));
+            match routines::find(&name) {
+                Some(r) => {
+                    let (t, left) = routines::fill(&r.prompt, cfg.as_ref());
+                    println!("{t}");
+                    if !left.is_empty() {
+                        eprintln!(
+                            "WARN unfilled placeholders: {} (run inside a repo with kojo.json)",
+                            left.join(", ")
+                        );
+                    }
+                    0
+                }
+                None => {
+                    eprintln!("ERROR unknown routine {name}");
+                    eprintln!("FIX: kojo routines list");
+                    2
+                }
+            }
+        }
+        RoutinesWhat::Install { runtime, repo_root } => {
+            let root = resolve_root(repo_root.as_deref());
+            let cfg = cfg_value(&root);
+            match routines::install(&root, &runtime, cfg.as_ref()) {
+                Ok(paths) => {
+                    for p in &paths {
+                        println!("WROTE {}", p.strip_prefix(&root).unwrap_or(p).display());
+                    }
+                    if runtime == "github-actions" {
+                        println!("note  workflows are files only; review them and move them to .github/workflows/ yourself. Kojo never pushes a workflow.");
+                    }
+                    0
+                }
+                Err(e) => {
+                    eprintln!("ERROR {e}");
+                    1
+                }
+            }
+        }
+    }
+}
+
 fn main() {
     let cli = Cli::parse();
     let code = match cli.cmd {
         Cmd::Init(a) => init::run(a),
-        Cmd::Doctor { repo_root, json } => doctor::run(&resolve_root(repo_root.as_deref()), json),
+        Cmd::Doctor {
+            repo_root,
+            json,
+            station,
+        } => {
+            let root = resolve_root(repo_root.as_deref());
+            match station {
+                Some(s) => doctor::run_station(&root, &s, json),
+                None => doctor::run(&root, json),
+            }
+        }
+        Cmd::Station { what } => run_station(what),
+        Cmd::Routines { what } => run_routines(what),
+        Cmd::Mcp { repo_root } => mcp::run(&resolve_root(repo_root.as_deref())),
         Cmd::Config {
             path,
             repo_root,
@@ -608,6 +808,29 @@ fn main() {
             emit(&config::run(&path, root.as_deref(), print_effective), false)
         }
         Cmd::Check(a) => run_check(a),
+        Cmd::Validate { root } => {
+            let r = kojo_core::lint::validate(&resolve_root(root.as_deref()));
+            print!("{}", r.text(kojo_core::lint::VALIDATE_OK));
+            r.code()
+        }
+        Cmd::Lint {
+            what:
+                LintWhat::Skills {
+                    root,
+                    mirror,
+                    shellcheck,
+                    verbose,
+                },
+        } => {
+            let r = kojo_core::lint::lint_skills(&kojo_core::lint::SkillLintOpts {
+                root: resolve_root(root.as_deref()),
+                mirror,
+                shellcheck,
+                verbose,
+            });
+            print!("{}", r.text(kojo_core::lint::LINT_OK));
+            r.code()
+        }
         Cmd::Guard {
             verify,
             post,

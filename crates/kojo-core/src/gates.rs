@@ -776,6 +776,112 @@ pub struct ReadyArgs<'a> {
     /// Structured gate verdicts. Critic, Witness (and Sentinel when flagged) each need a
     /// PASS verdict on the head SHA.
     pub verdicts: &'a [GateVerdict],
+    /// Vendor separation as kojo.json declares it (review.vendorSeparation).
+    pub vendor: VendorRule,
+}
+
+/// Vendor separation from kojo.json. Required by default; a waiver needs a reason and is
+/// recorded by every gate that reads verdicts, never applied silently.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum VendorRule {
+    #[default]
+    Required,
+    Waived {
+        reason: String,
+    },
+}
+
+impl VendorRule {
+    pub fn from_config(cfg: Option<&serde_json::Value>) -> Self {
+        let Some(c) = cfg else {
+            return VendorRule::Required;
+        };
+        match c
+            .pointer("/review/vendorSeparation")
+            .and_then(|v| v.as_str())
+        {
+            Some("waived") => VendorRule::Waived {
+                reason: c
+                    .pointer("/review/reason")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string(),
+            },
+            _ => VendorRule::Required,
+        }
+    }
+}
+
+const REVIEWERS: [&str; 2] = ["critic", "sentinel"];
+
+/// Vendor separation problems, plus the waiver line to record when it is waived.
+fn vendor_check(
+    rule: &VendorRule,
+    verdicts: &[GateVerdict],
+    sha: &str,
+) -> (Vec<(String, String)>, Option<String>) {
+    let maker = verdicts
+        .iter()
+        .find(|v| v.actor.station.eq_ignore_ascii_case("maker"));
+    let reviewers: Vec<&GateVerdict> = verdicts
+        .iter()
+        .filter(|v| {
+            v.sha == sha
+                && REVIEWERS
+                    .iter()
+                    .any(|r| v.actor.station.eq_ignore_ascii_case(r))
+        })
+        .collect();
+    let mut why = Vec::new();
+    match rule {
+        VendorRule::Required => {
+            let fam = maker
+                .and_then(|m| m.actor.model_family.as_deref())
+                .map(str::to_ascii_lowercase);
+            if let Some(fam) = fam {
+                for v in &reviewers {
+                    if v.actor
+                        .model_family
+                        .as_deref()
+                        .map(str::to_ascii_lowercase)
+                        .as_deref()
+                        == Some(fam.as_str())
+                    {
+                        why.push((
+                            format!("{} shares the Maker's model family {fam} (vendor separation is required)", v.actor.station),
+                            "rerun that review on a different model vendor, or the owner declares review.vendorSeparation \"waived\" with a reason in kojo.json".into(),
+                        ));
+                    }
+                }
+            }
+            (why, None)
+        }
+        VendorRule::Waived { reason } => {
+            if reason.chars().count() < 10 {
+                why.push((
+                    "vendor separation is waived without a reason".into(),
+                    "the owner adds review.reason (why one vendor) to kojo.json, or removes the waiver".into(),
+                ));
+            }
+            if let Some(m) = maker {
+                for v in &reviewers {
+                    if v.actor.session == m.actor.session {
+                        why.push((
+                            format!("{} ran in the Maker's session; the waiver's fallback needs a fresh context", v.actor.station),
+                            "rerun the review in a fresh context with the reviewer prompt, not the writer's".into(),
+                        ));
+                    }
+                }
+            }
+            let line = format!(
+                "WAIVED vendor separation (kojo.json review.vendorSeparation): {}. Fallback: fresh-context review with a different prompt; {} reviewer verdict(s) on this SHA.",
+                if reason.is_empty() { "no reason given" } else { reason.as_str() },
+                reviewers.len()
+            );
+            (why, Some(line))
+        }
+    }
 }
 
 /// The session behind the PASS for `station` on `sha`, when the verdicts allow it. Every verdict
@@ -956,6 +1062,11 @@ pub fn ready(snapshot: Result<PrSnapshot, String>, a: &ReadyArgs) -> Report {
                 )),
             }
         }
+    }
+    let (vwhy, waiver) = vendor_check(&a.vendor, a.verdicts, a.sha);
+    why.extend(vwhy);
+    if let Some(w) = waiver {
+        r.out(w);
     }
     if why.is_empty() {
         r.out(format!("READY {} on {}: head, base, fresh, green, no threads, no conflict, no stop flag, PASS verdicts on SHA", short(a.sha), a.base));
@@ -1743,5 +1854,82 @@ mod tests {
         assert!(re.is_match(".gitlab-ci.yml"));
         assert!(re.is_match("apps/web/vercel.json"));
         assert!(!re.is_match("src/app.ts"));
+    }
+}
+
+#[cfg(test)]
+mod vendor_tests {
+    use super::*;
+    use crate::protocol::{Actor, GateVerdict, VerdictStatus};
+
+    fn v(station: &str, session: &str, fam: &str) -> GateVerdict {
+        GateVerdict {
+            gate: station.into(),
+            sha: "abc".into(),
+            status: VerdictStatus::Pass,
+            exit_code: 0,
+            actor: Actor {
+                station: station.into(),
+                session: session.into(),
+                model_family: Some(fam.into()),
+            },
+            fixes: vec![],
+        }
+    }
+
+    #[test]
+    fn required_blocks_a_reviewer_on_the_makers_family() {
+        let vs = [v("maker", "m1", "alpha"), v("critic", "c1", "alpha")];
+        let (why, line) = vendor_check(&VendorRule::Required, &vs, "abc");
+        assert_eq!(why.len(), 1, "{why:?}");
+        assert!(why[0].0.contains("shares the Maker's model family"));
+        assert!(line.is_none());
+        let vs = [v("maker", "m1", "alpha"), v("critic", "c1", "beta")];
+        assert!(vendor_check(&VendorRule::Required, &vs, "abc").0.is_empty());
+    }
+
+    #[test]
+    fn a_waiver_is_recorded_and_needs_a_reason_and_a_fresh_context() {
+        let rule = VendorRule::Waived {
+            reason: "one model vendor on this plan".into(),
+        };
+        let vs = [v("maker", "m1", "alpha"), v("critic", "c1", "alpha")];
+        let (why, line) = vendor_check(&rule, &vs, "abc");
+        assert!(why.is_empty(), "{why:?}");
+        let line = line.expect("the waiver is recorded");
+        assert!(
+            line.starts_with("WAIVED vendor separation")
+                && line.contains("one model vendor")
+                && line.contains("fresh-context")
+        );
+        let same = [v("maker", "m1", "alpha"), v("critic", "m1", "alpha")];
+        assert!(vendor_check(&rule, &same, "abc").0[0]
+            .0
+            .contains("Maker's session"));
+        let bare = VendorRule::Waived {
+            reason: String::new(),
+        };
+        assert!(vendor_check(&bare, &vs, "abc").0[0]
+            .0
+            .contains("without a reason"));
+    }
+
+    #[test]
+    fn config_reads_the_waiver() {
+        let c = serde_json::json!({"review": {"vendorSeparation": "waived", "reason": "single vendor account"}});
+        assert_eq!(
+            VendorRule::from_config(Some(&c)),
+            VendorRule::Waived {
+                reason: "single vendor account".into()
+            }
+        );
+        assert_eq!(VendorRule::from_config(None), VendorRule::Required);
+        let bad = serde_json::json!({"review": {"vendorSeparation": "waived"}});
+        assert!(crate::config::semantic(&bad)
+            .iter()
+            .any(|d| d.path == "$.review.reason"));
+        assert!(!crate::config::semantic(&c)
+            .iter()
+            .any(|d| d.path == "$.review.reason"));
     }
 }

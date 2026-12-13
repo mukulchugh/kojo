@@ -1,0 +1,16 @@
+{
+  "$comment": "Portable Kojo routine. Placeholders in {{double braces}} come from kojo.json. Print runtime forms with: kojo routines print <runtime>.",
+  "name": "recorder-daily-digest",
+  "station": "recorder",
+  "title": "Recorder daily digest",
+  "trigger": {
+    "schedule": "30 3 * * *",
+    "timezone": "UTC"
+  },
+  "adapter": "tracker",
+  "needs": [
+    "tracker",
+    "vcs"
+  ],
+  "prompt": "You are the Recorder station for {{repo.name}}. Write the daily digest for the last 24 hours: cards moved per station on the {{team}} board, PRs opened, verdicts given on which head SHA, failures and retries, and anything waiting on {{repo.ownerHandle}}. Read only: the tracker ({{adapters.tracker.kind}}) and the repo host ({{adapters.vcs.kind}}). Never edit, delay or soften a finding. Post the digest once, plain language, urgent item first, each item with its proof link and one next step. End with 'What did not run'."
+}

@@ -236,6 +236,8 @@ fn init_fresh_writes_a_valid_v2_config() {
             "netlify",
             "--preview-url",
             "https://pr-{pr}.example.com",
+            "--tracker-url",
+            &http_ok(1),
         ],
     );
     assert_eq!(r.code, 0, "{}", r.out);
@@ -1481,6 +1483,9 @@ fn try_uses_origin_base_when_present() {
         parent.path(),
         &["clone", "-q", up.path().to_str().unwrap(), "work"],
     );
+    // Hooks and the MCP server are per machine (gitignored): a fresh clone wires them with kojo init.
+    let w = kojo(&work, &["init", "--non-interactive"]);
+    assert_eq!(w.code, 0, "{}", w.out);
     let r = kojo(&work, &["try", "--json"]);
     assert_eq!(r.code, 0, "{}", r.out);
     let v = r.json();
@@ -2073,4 +2078,20 @@ fn round11_gitignore_doctor_warning_accept_and_global_config() {
         msg.contains("outside the repo") && msg.contains("insteadof"),
         "{msg}"
     );
+}
+
+/// A local HTTP server that answers `n` requests with 200 and then stops. Returns its URL.
+fn http_ok(n: usize) -> String {
+    use std::io::{Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for s in l.incoming().take(n) {
+            let Ok(mut s) = s else { continue };
+            let mut b = [0u8; 256];
+            let _ = s.read(&mut b);
+            let _ = s.write_all(b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n");
+        }
+    });
+    format!("http://127.0.0.1:{port}/")
 }

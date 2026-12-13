@@ -1,0 +1,276 @@
+//! `kojo mcp`: a stdio MCP server (newline-delimited JSON-RPC 2.0). Tools: doctor, preflight,
+//! guard_check, card_status, handoff. Read-only: no tool writes files, pushes, merges or posts.
+
+use serde_json::{json, Value};
+use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
+
+const PROTOCOL: &str = "2025-06-18";
+
+fn tools() -> Value {
+    let root =
+        json!({"type": "string", "description": "Repo root (default: the server's working repo)"});
+    json!([
+        {"name": "doctor", "description": "Run kojo doctor: is the repo, kojo.json, hooks, adapters, routines and MCP wiring ready. One FIX per problem.",
+         "inputSchema": {"type": "object", "properties": {"repo_root": root}}},
+        {"name": "preflight", "description": "What one station can and cannot reach before its first card: repo, tracker, CI, preview, queue (signals for watch).",
+         "inputSchema": {"type": "object", "properties": {"station": {"type": "string", "enum": kojo_core::stations::names()}, "repo_root": root}, "required": ["station"]}},
+        {"name": "guard_check", "description": "Ask the Kojo guard whether a shell command would be allowed, asked about or denied, and why. Runs nothing.",
+         "inputSchema": {"type": "object", "properties": {"command": {"type": "string"}, "repo_root": root}, "required": ["command"]}},
+        {"name": "card_status", "description": "Local status of one card (for example ABC-123): its branches, head commit, ahead and behind the base branch. Reads git only.",
+         "inputSchema": {"type": "object", "properties": {"card": {"type": "string"}, "repo_root": root}, "required": ["card"]}},
+        {"name": "handoff", "description": "Render the five-part handoff post for a card: what happened, why, evidence, what is next, needed from the owner, and what did not run. Returns text; posts nothing.",
+         "inputSchema": {"type": "object", "properties": {
+            "card": {"type": "string"}, "station": {"type": "string"}, "what_happened": {"type": "string"}, "why": {"type": "string"},
+            "evidence": {"type": "string"}, "next": {"type": "string"}, "needed_from_owner": {"type": "string"}, "did_not_run": {"type": "string"}},
+          "required": ["card", "station", "what_happened", "why", "evidence", "next"]}}
+    ])
+}
+
+fn root_of(args: &Value, default: &Path) -> PathBuf {
+    match args["repo_root"].as_str() {
+        Some(r) if !r.is_empty() => {
+            kojo_core::git::toplevel(Path::new(r)).unwrap_or_else(|| PathBuf::from(r))
+        }
+        _ => default.to_path_buf(),
+    }
+}
+
+fn card_status(root: &Path, card: &str) -> Result<Value, String> {
+    let key = card.trim();
+    if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return Err("card must look like ABC-123".into());
+    }
+    let cfg = kojo_core::config::load(root).ok();
+    let base = cfg
+        .as_ref()
+        .map(|c| c.base_branch())
+        .unwrap_or_else(|| "main".into());
+    let refs = kojo_core::git::git_line(
+        root,
+        &[
+            "for-each-ref",
+            "--format=%(refname:short)",
+            "refs/heads",
+            "refs/remotes",
+        ],
+    );
+    let lower = key.to_ascii_lowercase();
+    let mut branches = Vec::new();
+    for r in refs
+        .lines()
+        .filter(|r| r.to_ascii_lowercase().contains(&lower))
+    {
+        let sha = kojo_core::git::git_line(root, &["rev-parse", r]);
+        let subject = kojo_core::git::git_line(root, &["log", "-1", "--format=%s", r]);
+        let when = kojo_core::git::git_line(root, &["log", "-1", "--format=%cI", r]);
+        let counts = kojo_core::git::git_line(
+            root,
+            &[
+                "rev-list",
+                "--left-right",
+                "--count",
+                &format!("{base}...{r}"),
+            ],
+        );
+        let mut it = counts.split_whitespace();
+        let behind = it.next().and_then(|x| x.parse::<u64>().ok());
+        let ahead = it.next().and_then(|x| x.parse::<u64>().ok());
+        branches.push(json!({"ref": r, "head": sha, "subject": subject, "committed": when, "ahead": ahead, "behind": behind}));
+    }
+    Ok(json!({"card": key, "base": base, "branches": branches,
+        "note": if branches.is_empty() { "no local or fetched branch names this card; the tracker card is the source of truth" } else { "git view only; the tracker card is the source of truth" }}))
+}
+
+fn handoff(a: &Value) -> Result<String, String> {
+    let get = |k: &str| a[k].as_str().map(str::trim).unwrap_or("");
+    for k in [
+        "card",
+        "station",
+        "what_happened",
+        "why",
+        "evidence",
+        "next",
+    ] {
+        if get(k).is_empty() {
+            return Err(format!("{k} is required"));
+        }
+    }
+    let needed = if get("needed_from_owner").is_empty() {
+        "Nothing."
+    } else {
+        get("needed_from_owner")
+    };
+    let dnr = if get("did_not_run").is_empty() {
+        "Nothing skipped."
+    } else {
+        get("did_not_run")
+    };
+    let text = format!(
+        "**{} handoff from {}**\n\n**What happened:** {}\n\n**Why:** {}\n\n**Evidence:** {}\n\n**What is next:** {}\n\n**Needed from the owner:** {}\n\n**What did not run:** {}\n\nWritten by Kojo ({})\n",
+        get("card"), get("station"), get("what_happened"), get("why"), get("evidence"), get("next"), needed, dnr, get("station")
+    );
+    if text.contains('\u{2014}') {
+        return Err("the handoff contains an em dash; use a comma, colon or period".into());
+    }
+    Ok(text)
+}
+
+fn call(name: &str, args: &Value, default_root: &Path) -> Result<Value, String> {
+    let root = root_of(args, default_root);
+    match name {
+        "doctor" => Ok(crate::doctor::report_json(&root)),
+        "preflight" => crate::doctor::station_json(&root, args["station"].as_str().unwrap_or("")),
+        "guard_check" => {
+            let cmd = args["command"].as_str().ok_or("command is required")?;
+            let raw = json!({"tool_name": "Bash", "tool_input": {"command": cmd}}).to_string();
+            let tamper = std::env::current_exe()
+                .map(|e| kojo_core::guard::tamper_state(&e))
+                .unwrap_or(kojo_core::guard::Tamper::Missing);
+            let d = kojo_core::guard::decide(&raw, Some(&root), tamper);
+            Ok(
+                json!({"command": cmd, "permission": format!("{:?}", d.permission).to_ascii_lowercase(), "reason": d.reason}),
+            )
+        }
+        "card_status" => card_status(&root, args["card"].as_str().unwrap_or("")),
+        "handoff" => handoff(args).map(|t| json!({"text": t})),
+        other => Err(format!("unknown tool {other}")),
+    }
+}
+
+/// One JSON-RPC message in, at most one response out.
+pub fn handle(msg: &Value, default_root: &Path) -> Option<Value> {
+    let id = msg.get("id").cloned();
+    let method = msg["method"].as_str().unwrap_or("");
+    let result = match method {
+        "initialize" => Ok(json!({
+            "protocolVersion": msg["params"]["protocolVersion"].as_str().unwrap_or(PROTOCOL),
+            "capabilities": {"tools": {"listChanged": false}},
+            "serverInfo": {"name": "kojo", "version": kojo_core::VERSION},
+            "instructions": "Kojo tools are read-only: doctor, per-station preflight, guard checks, card status and handoff text. None of them push, merge or post."
+        })),
+        "ping" => Ok(json!({})),
+        "tools/list" => Ok(json!({"tools": tools()})),
+        "tools/call" => {
+            let name = msg["params"]["name"].as_str().unwrap_or("");
+            let args = msg["params"].get("arguments").cloned().unwrap_or(json!({}));
+            Ok(match call(name, &args, default_root) {
+                Ok(v) => {
+                    let text = v
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .map(String::from)
+                        .unwrap_or_else(|| serde_json::to_string_pretty(&v).unwrap_or_default());
+                    json!({"content": [{"type": "text", "text": text}], "structuredContent": v, "isError": false})
+                }
+                Err(e) => json!({"content": [{"type": "text", "text": e}], "isError": true}),
+            })
+        }
+        m if m.starts_with("notifications/") => return None,
+        _ => Err(json!({"code": -32601, "message": format!("method not found: {method}")})),
+    };
+    let id = id?;
+    Some(match result {
+        Ok(r) => json!({"jsonrpc": "2.0", "id": id, "result": r}),
+        Err(e) => json!({"jsonrpc": "2.0", "id": id, "error": e}),
+    })
+}
+
+/// Serve on stdin and stdout until stdin closes.
+pub fn run(root: &Path) -> i32 {
+    let stdin = std::io::stdin();
+    let mut out = std::io::stdout().lock();
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let reply = match serde_json::from_str::<Value>(&line) {
+            Ok(Value::Array(batch)) => {
+                let r: Vec<Value> = batch.iter().filter_map(|m| handle(m, root)).collect();
+                (!r.is_empty()).then(|| Value::Array(r))
+            }
+            Ok(m) => handle(&m, root),
+            Err(e) => Some(
+                json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": format!("parse error: {e}")}}),
+            ),
+        };
+        if let Some(r) = reply {
+            if writeln!(out, "{r}").and_then(|_| out.flush()).is_err() {
+                break;
+            }
+        }
+    }
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lists_the_five_tools_and_answers_initialize() {
+        let d = tempfile::tempdir().unwrap();
+        let init = handle(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}}), d.path()).unwrap();
+        assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
+        assert!(handle(
+            &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            d.path()
+        )
+        .is_none());
+        let l = handle(
+            &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+            d.path(),
+        )
+        .unwrap();
+        let names: Vec<&str> = l["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "doctor",
+                "preflight",
+                "guard_check",
+                "card_status",
+                "handoff"
+            ]
+        );
+        let bad = handle(
+            &json!({"jsonrpc": "2.0", "id": 3, "method": "nope"}),
+            d.path(),
+        )
+        .unwrap();
+        assert_eq!(bad["error"]["code"], -32601);
+    }
+
+    #[test]
+    fn handoff_needs_its_parts_and_renders_five_sections() {
+        let ok = handoff(&json!({"card": "ABC-1", "station": "maker", "what_happened": "built it", "why": "spec", "evidence": "PR 4 at abc123", "next": "critic"})).unwrap();
+        for h in [
+            "What happened",
+            "Why",
+            "Evidence",
+            "What is next",
+            "Needed from the owner",
+            "What did not run",
+            "Written by Kojo (maker)",
+        ] {
+            assert!(ok.contains(h), "{h}");
+        }
+        assert!(handoff(&json!({"card": "ABC-1"})).is_err());
+    }
+
+    #[test]
+    fn card_status_rejects_odd_keys() {
+        let d = tempfile::tempdir().unwrap();
+        assert!(card_status(d.path(), "ABC-1; rm -rf /").is_err());
+        assert!(card_status(d.path(), "ABC-1").unwrap()["branches"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+    }
+}

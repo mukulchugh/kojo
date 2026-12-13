@@ -338,26 +338,102 @@ pub fn wire_with(root: &Path, exe: &str, sha: &str) -> Result<Vec<String>, Strin
         }
     }
     // Both files hold this machine's absolute binary path: keep them out of git.
-    let gi = root.join(".gitignore");
-    let cur = std::fs::read_to_string(&gi).unwrap_or_default();
-    let missing: Vec<&str> = [CLAUDE, CURSOR]
-        .into_iter()
-        .filter(|f| !cur.lines().any(|l| l.trim().trim_start_matches('/') == *f))
-        .collect();
-    if !missing.is_empty() {
-        let mut text = cur.clone();
-        if !text.is_empty() && !text.ends_with('\n') {
-            text.push('\n');
-        }
-        text.push_str("# kojo guard hooks (absolute binary path, per machine)\n");
-        for f in missing {
-            text.push_str(f);
-            text.push('\n');
-        }
-        std::fs::write(&gi, text).map_err(|e| format!("cannot write .gitignore: {e}"))?;
+    if ignore(
+        root,
+        &[CLAUDE, CURSOR],
+        "kojo guard hooks (absolute binary path, per machine)",
+    )? {
         changed.push(".gitignore".to_string());
     }
     Ok(changed)
+}
+
+/// Adds missing lines to .gitignore under a comment. Ok(true) when it wrote.
+fn ignore(root: &Path, files: &[&str], comment: &str) -> Result<bool, String> {
+    let gi = root.join(".gitignore");
+    let cur = std::fs::read_to_string(&gi).unwrap_or_default();
+    let missing: Vec<&str> = files
+        .iter()
+        .copied()
+        .filter(|f| !cur.lines().any(|l| l.trim().trim_start_matches('/') == *f))
+        .collect();
+    if missing.is_empty() {
+        return Ok(false);
+    }
+    let mut text = cur.clone();
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(&format!("# {comment}\n"));
+    for f in missing {
+        text.push_str(f);
+        text.push('\n');
+    }
+    std::fs::write(&gi, text).map_err(|e| format!("cannot write .gitignore: {e}"))?;
+    Ok(true)
+}
+
+/// Claude Code project MCP servers.
+pub const MCP_CLAUDE: &str = ".mcp.json";
+/// Cursor project MCP servers.
+pub const MCP_CURSOR: &str = ".cursor/mcp.json";
+
+/// Wires `kojo mcp` (stdio) into .mcp.json and .cursor/mcp.json by absolute path. Only adds or
+/// updates the "kojo" server; other servers stay. Both files go in .gitignore (per machine).
+pub fn wire_mcp(root: &Path, exe: &str) -> Result<Vec<String>, String> {
+    let mut changed = Vec::new();
+    let want = json!({"command": exe, "args": ["mcp"]});
+    for file in [MCP_CLAUDE, MCP_CURSOR] {
+        let path = root.join(file);
+        let mut v = read_json(&path)?.unwrap_or_else(|| json!({}));
+        if !v.is_object() {
+            return Err(format!(
+                "{file} is not a JSON object; add the kojo server by hand"
+            ));
+        }
+        if v.get("mcpServers").is_none_or(|s| !s.is_object()) {
+            v["mcpServers"] = json!({});
+        }
+        if v["mcpServers"]["kojo"] == want {
+            continue;
+        }
+        v["mcpServers"]["kojo"] = want.clone();
+        if let Some(d) = path.parent() {
+            std::fs::create_dir_all(d)
+                .map_err(|e| format!("cannot create {}: {e}", d.display()))?;
+        }
+        let text = serde_json::to_string_pretty(&v).map_err(|e| e.to_string())? + "\n";
+        std::fs::write(&path, text).map_err(|e| format!("cannot write {file}: {e}"))?;
+        changed.push(file.to_string());
+    }
+    if ignore(
+        root,
+        &[MCP_CLAUDE, MCP_CURSOR],
+        "kojo mcp server (absolute binary path, per machine)",
+    )? {
+        changed.push(".gitignore".to_string());
+    }
+    Ok(changed)
+}
+
+/// Ok(summary) when a runtime file starts `kojo mcp` from an existing binary.
+pub fn mcp_check(root: &Path) -> Result<String, String> {
+    let mut good = Vec::new();
+    for file in [MCP_CLAUDE, MCP_CURSOR] {
+        let Ok(Some(v)) = read_json(&root.join(file)) else {
+            continue;
+        };
+        let s = &v["mcpServers"]["kojo"];
+        let cmd = s["command"].as_str().unwrap_or("");
+        if !cmd.is_empty() && Path::new(cmd).is_file() && s["args"] == json!(["mcp"]) {
+            good.push(file);
+        }
+    }
+    if good.is_empty() {
+        Err("kojo mcp is not wired for Claude Code or Cursor".into())
+    } else {
+        Ok(format!("kojo mcp wired in {}", good.join(", ")))
+    }
 }
 
 /// Ok(summary) when at least one runtime file runs both pinned steps for every tool and no file

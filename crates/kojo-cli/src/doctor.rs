@@ -259,6 +259,28 @@ fn checks(root: &Path) -> Vec<Check> {
         Some(guard::Tamper::Mismatch) => c.push(fail("guard", "kojo binary does not match its pinned sha256 (tamper check)", "the owner reinstalls kojo and re-pins <exe>.sha256")),
         _ => c.push(warn("guard", "kojo binary is not pinned (no <exe>.sha256)", "the owner pins it: sha256sum \"$(command -v kojo)\" | cut -d' ' -f1 > \"$(command -v kojo).sha256\"")),
     }
+    let missing = kojo_core::routines::missing(root);
+    if missing.is_empty() {
+        c.push(ok(
+            "routines",
+            "all 6 Kojo routines have an installed form under .kojo/routines/",
+        ));
+    } else {
+        c.push(warn(
+            "routines",
+            format!("{} of 6 routines have no installed form: {}", missing.len(), missing.join(", ")),
+            "kojo routines install <cron|claude-code|grok-bot|github-actions>   (writes files only; the owner schedules them)",
+        ));
+    }
+    match kojo_core::hooks::mcp_check(root) {
+        Ok(s) => c.push(ok("mcp", s)),
+        Err(e) => c.push(warn(
+            "mcp",
+            e,
+            "kojo init (wires kojo mcp into .mcp.json and .cursor/mcp.json)",
+        )),
+    }
+    shellcheck_check(root, &mut c);
     match install::find_plugin(root) {
         Some(p) => {
             let probs = install::verify_lock(&p);
@@ -285,6 +307,107 @@ fn checks(root: &Path) -> Vec<Check> {
         )),
     }
     c
+}
+
+/// Shellcheck: required (fail) in a repo that ships Kojo skills, a warning in a repo with shell
+/// scripts, nothing otherwise. Never a quiet skip.
+fn shellcheck_check(root: &Path, c: &mut Vec<Check>) {
+    let has_skills = root.join("plugins").is_dir()
+        && std::fs::read_dir(root.join("plugins"))
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .any(|e| e.path().join("skills").is_dir());
+    let shells = git::git_line(root, &["ls-files", "*.sh"]);
+    if !has_skills && shells.is_empty() {
+        return;
+    }
+    match kojo_core::lint::find_shellcheck(None) {
+        Some(p) => c.push(ok("shellcheck", format!("shellcheck at {}", p.display()))),
+        None if has_skills => c.push(fail(
+            "shellcheck",
+            "shellcheck is not installed; kojo lint skills fails without it",
+            kojo_core::lint::shellcheck_fix(),
+        )),
+        None => c.push(warn(
+            "shellcheck",
+            "shellcheck is not installed and this repo has shell scripts",
+            kojo_core::lint::shellcheck_fix(),
+        )),
+    }
+}
+
+/// Doctor as JSON (for the MCP server).
+pub fn report_json(root: &Path) -> Value {
+    let cs = checks(root);
+    let failed = cs.iter().filter(|c| c.status == "fail").count();
+    let v: Vec<Value> = cs
+        .iter()
+        .map(|c| json!({"id": c.id, "status": c.status, "detail": c.detail, "fix": c.fix}))
+        .collect();
+    json!({"ok": failed == 0, "root": root.display().to_string(), "failed": failed, "checks": v})
+}
+
+/// Per-station preflight as JSON. Err for an unknown station.
+pub fn station_json(root: &Path, station: &str) -> Result<Value, String> {
+    let cfg = config::load(root).ok().map(|c| c.raw);
+    let rs = kojo_core::preflight::station(
+        root,
+        cfg.as_ref(),
+        station,
+        std::time::Duration::from_secs(8),
+    )?;
+    let blocked = rs.iter().filter(|r| r.required && !r.can).count();
+    Ok(
+        json!({"station": station, "ready": blocked == 0, "blocked": blocked, "reach": rs.iter().map(|r| r.to_json()).collect::<Vec<_>>()}),
+    )
+}
+
+/// `kojo doctor --station <name>`: what the station can and cannot reach. Exit 1 when a
+/// required capability is missing, 2 for an unknown station.
+pub fn run_station(root: &Path, station: &str, json_out: bool) -> i32 {
+    let v = match station_json(root, station) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("ERROR {e}");
+            return 2;
+        }
+    };
+    let code = i32::from(v["blocked"].as_u64().unwrap_or(0) > 0);
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+        return code;
+    }
+    println!("preflight for {station} ({})", root.display());
+    for r in v["reach"].as_array().into_iter().flatten() {
+        let can = r["can"].as_bool().unwrap_or(false);
+        let req = r["required"].as_bool().unwrap_or(false);
+        let tag = match (can, req) {
+            (true, _) => "can   ",
+            (false, true) => "CAN'T ",
+            (false, false) => "cannot",
+        };
+        println!(
+            "{tag} {}{}",
+            r["detail"].as_str().unwrap_or(""),
+            if req { "" } else { " (optional)" }
+        );
+        if let Some(f) = r["fix"].as_str().filter(|_| !can) {
+            println!("FIX: {f}");
+        }
+    }
+    println!(
+        "{}",
+        if code == 0 {
+            format!("READY  {station} can reach everything it needs")
+        } else {
+            format!(
+                "NOT READY  {station} is missing {} required capability(ies)",
+                v["blocked"]
+            )
+        }
+    );
+    code
 }
 
 pub fn run(root: &Path, json_out: bool) -> i32 {

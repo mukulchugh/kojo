@@ -1,0 +1,7 @@
+# Names that must never appear in the skills plugin or in crates/, packages/ and ARCHITECTURE.md.
+# One case-insensitive regex per line. kojo lint skills reads this file; the station and routine
+# tests read it too. Keep org-specific names here, not in code.
+quivly
+mukul
+\bdesk-[0-9]
+\bdesk-<

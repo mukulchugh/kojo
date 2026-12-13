@@ -227,6 +227,17 @@ pub fn semantic(cfg: &Value) -> Vec<Diag> {
             })
             .unwrap_or_default()
     };
+    if cget(cfg, "review.vendorSeparation").and_then(Value::as_str) == Some("waived")
+        && cget(cfg, "review.reason")
+            .and_then(Value::as_str)
+            .is_none_or(|r| r.trim().chars().count() < 10)
+    {
+        errs.push(Diag::error(
+            "$.review.reason",
+            "vendor separation is waived without a reason",
+            "add review.reason (at least 10 characters: why one model vendor) or set review.vendorSeparation to \"required\"",
+        ));
+    }
     for g in
         strs("boundaries.tier0EligiblePaths").intersection(&strs("boundaries.tier0BlockedPaths"))
     {

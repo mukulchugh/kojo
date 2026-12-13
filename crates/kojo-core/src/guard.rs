@@ -75,6 +75,22 @@ impl Decision {
     }
 }
 
+/// The protected set for one repo, for checks outside the hook (the after-command check and
+/// the protected-paths gate): Kojo-owned paths, CI paths, kojo.json, CODEOWNERS, curl and wget
+/// config files and boundaries.protectedPaths.
+pub struct ProtectedSet(Paths);
+
+impl ProtectedSet {
+    pub fn new(root: &Path) -> Self {
+        Self(Paths::new(Some(root)))
+    }
+    /// Why a repo-relative path is protected, or None.
+    pub fn hit(&self, rel: &str) -> Option<String> {
+        let rel = rel.replace('\\', "/").to_ascii_lowercase();
+        self.0.classify(&rel, true).map(|(_, why)| why)
+    }
+}
+
 /// Integrity of the guard binary against its pinned `<exe>.sha256`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tamper {
@@ -718,19 +734,19 @@ fn cwd_download_targets(name: &str, rest: &[&str]) -> Vec<String> {
                     .any(|c| letters.contains(&c))
         })
     };
-    let basenames = || -> Vec<String> {
+    // Every non-flag word may be a URL (curl and wget add http:// to a bare host/path).
+    let urls = || -> Vec<(String, Vec<String>)> {
         rest.iter()
-            .filter(|w| w.contains("://"))
-            .map(|u| {
-                let p = u.split(['?', '#']).next().unwrap_or("");
-                let p = p.split_once("://").map_or(p, |(_, r)| r);
-                let b = p.split_once('/').map_or("", |(_, r)| r);
-                let b = b.rsplit('/').next().unwrap_or("");
-                if b.is_empty() {
-                    "index.html".to_string()
-                } else {
-                    b.to_string()
-                }
+            .filter(|w| !w.starts_with('-') && !w.is_empty())
+            .map(|u| url_parts(u))
+            .collect()
+    };
+    let basenames = || -> Vec<String> {
+        urls()
+            .into_iter()
+            .map(|(_, segs)| match segs.last() {
+                Some(b) if !b.is_empty() => b.clone(),
+                _ => "index.html".to_string(),
             })
             .collect()
     };
@@ -765,7 +781,43 @@ fn cwd_download_targets(name: &str, rest: &[&str]) -> Vec<String> {
                 || short_flag(&['r', 'm'], WGET_VALUE);
             let mut out: Vec<String> = basenames().into_iter().map(|b| join(&dir, b)).collect();
             if recursive {
-                out.push(dir.unwrap_or_else(|| ".".to_string()));
+                out.push(dir.clone().unwrap_or_else(|| ".".to_string()));
+            }
+            // -x (and -r, -m) write host/path, minus the host with -nH and N dirs with --cut-dirs.
+            let no_dirs = rest
+                .iter()
+                .any(|w| matches!(*w, "-nd" | "--no-directories"));
+            let force = rest.contains(&"--force-directories")
+                || short_flag(&['x'], WGET_VALUE)
+                || recursive;
+            if force && !no_dirs {
+                let no_host = rest
+                    .iter()
+                    .any(|w| matches!(*w, "-nH" | "--no-host-directories"));
+                let cut: usize = flag_value(&["--cut-dirs"], None)
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
+                for (host, segs) in urls() {
+                    let mut parts: Vec<String> = Vec::new();
+                    if !no_host {
+                        parts.push(host);
+                    }
+                    let n = segs.len();
+                    let dirs: Vec<String> = segs
+                        .iter()
+                        .take(n.saturating_sub(1))
+                        .skip(cut)
+                        .cloned()
+                        .collect();
+                    parts.extend(dirs);
+                    let file = segs
+                        .last()
+                        .filter(|s| !s.is_empty())
+                        .cloned()
+                        .unwrap_or_else(|| "index.html".to_string());
+                    parts.push(file);
+                    out.push(join(&dir, parts.join("/")));
+                }
             }
             out
         }
@@ -837,18 +889,34 @@ fn computed_verb(c: &shell::SimpleCmd) -> Option<String> {
 fn tree_targets(c: &shell::SimpleCmd) -> Vec<String> {
     let name = c.name();
     let rest: Vec<&str> = c.argv.iter().skip(1).map(String::as_str).collect();
+    // Each word, plus the folder a clone would make from it when no folder is named: its last
+    // segment minus .git (o/.husky, https://h/x/.githooks.git).
     let words = |ws: &[&str]| -> Vec<String> {
-        ws.iter()
-            .filter_map(|w| {
-                if !w.starts_with('-') {
-                    Some((*w).to_string())
-                } else if w.starts_with("--") {
-                    w.split_once('=').map(|(_, v)| v.to_string())
-                } else {
-                    None
+        let mut out = Vec::new();
+        for w in ws {
+            let v = if !w.starts_with('-') {
+                (*w).to_string()
+            } else if w.starts_with("--") {
+                match w.split_once('=') {
+                    Some((_, v)) => v.to_string(),
+                    None => continue,
                 }
-            })
-            .collect()
+            } else {
+                continue;
+            };
+            let last = v
+                .trim_end_matches('/')
+                .rsplit(['/', ':'])
+                .next()
+                .unwrap_or("")
+                .to_string();
+            let last = last.strip_suffix(".git").unwrap_or(&last).to_string();
+            out.push(v);
+            if !last.is_empty() {
+                out.push(last);
+            }
+        }
+        out
     };
     if shell::is_vcs_cli(name) {
         let Some(p) = rest.iter().position(|w| *w == "clone") else {
@@ -857,11 +925,11 @@ fn tree_targets(c: &shell::SimpleCmd) -> Vec<String> {
         let after = &rest[p + 1..];
         return match after.iter().position(|w| *w == "--") {
             Some(d) => {
-                let mut out: Vec<String> = words(&after[..d]).into_iter().skip(1).collect();
+                let mut out: Vec<String> = words(&after[..d]);
                 out.extend(words(&after[d + 1..]));
                 out
             }
-            None => words(after).into_iter().skip(1).collect(),
+            None => words(after),
         };
     }
     if name != "git" {
@@ -869,17 +937,27 @@ fn tree_targets(c: &shell::SimpleCmd) -> Vec<String> {
     }
     // -C moves where the targets resolve.
     let i = git_sub_index(&rest);
-    let cdir: Option<&str> = rest[..i]
-        .iter()
-        .position(|w| *w == "-C")
-        .and_then(|p| rest.get(p + 1).copied());
+    // Every -C applies in order: git -C .github -C workflows is .github/workflows.
+    let mut cdir: Option<String> = None;
+    for (p, w) in rest[..i].iter().enumerate() {
+        if *w == "-C" {
+            if let Some(d) = rest.get(p + 1) {
+                cdir = Some(match cdir {
+                    Some(prev) if !d.starts_with('/') && !d.starts_with('~') => {
+                        format!("{}/{d}", prev.trim_end_matches('/'))
+                    }
+                    _ => (*d).to_string(),
+                });
+            }
+        }
+    }
     let Some(sub) = rest.get(i) else {
         return Vec::new();
     };
     let args = &rest[i + 1..];
     let out = match *sub {
         "clone" => words(args),
-        "worktree" if args.first() == Some(&"add") => words(&args[1..]),
+        "worktree" if matches!(args.first(), Some(&"add") | Some(&"move")) => words(&args[1..]),
         "submodule" => match args.iter().position(|w| *w == "add") {
             Some(a) => words(&args[a + 1..]),
             None => Vec::new(),
@@ -994,30 +1072,280 @@ fn patch_inputs(c: &shell::SimpleCmd) -> Option<Vec<String>> {
 }
 
 /// Paths a unified or git diff touches: diff --git a/X b/Y, --- X, +++ X, rename and copy lines.
-fn patch_paths(text: &str) -> Vec<String> {
+/// Paths a unified or git diff touches, decoded: C-quoted names ("b/\056github") and a
+/// quoted-printable mail body (b/=2Egithub). Err when the patch hides its names: a base64 mail
+/// body, or a name that still has a backslash or a non-ASCII byte after decoding.
+fn patch_paths(raw: &str) -> Result<Vec<String>, String> {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("content-transfer-encoding: base64") {
+        return Err("a base64 mail body".into());
+    }
+    let qp;
+    let text = if lower.contains("content-transfer-encoding: quoted-printable")
+        || raw.contains("=2E")
+        || raw.contains("=2e")
+    {
+        qp = qp_decode(raw);
+        qp.as_str()
+    } else {
+        raw
+    };
     let mut out = Vec::new();
     for line in text.lines() {
         let line = line.trim_end_matches('\r');
         if let Some(r) = line.strip_prefix("diff --git ") {
-            out.extend(r.split_whitespace().map(str::to_string));
+            out.extend(split_names(r));
         } else if let Some(r) = line
             .strip_prefix("--- ")
             .or_else(|| line.strip_prefix("+++ "))
         {
-            let p = r.split('\t').next().unwrap_or("").trim();
-            let p = p.trim_matches('"');
+            let r = r.trim();
+            let p = if r.starts_with('"') {
+                split_names(r).into_iter().next().unwrap_or_default()
+            } else {
+                r.split('\t').next().unwrap_or("").trim().to_string()
+            };
             if !p.is_empty() && p != "/dev/null" {
-                out.push(p.to_string());
+                out.push(p);
             }
         } else {
             for k in ["rename from ", "rename to ", "copy from ", "copy to "] {
                 if let Some(p) = line.strip_prefix(k) {
-                    out.push(p.trim().trim_matches('"').to_string());
+                    out.extend(split_names(p.trim()).into_iter().next());
                 }
             }
         }
     }
+    if let Some(bad) = out.iter().find(|p| p.contains('\\') || !p.is_ascii()) {
+        return Err(format!(
+            "a file name that still hides characters after decoding ({bad})"
+        ));
+    }
+    Ok(out)
+}
+
+/// Names on a diff header: "C quoted" names are unescaped (octal, \t, \n, \", \\), bare
+/// names split on spaces.
+fn split_names(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b' ' {
+            i += 1;
+            continue;
+        }
+        if b[i] == b'"' {
+            let mut v: Vec<u8> = Vec::new();
+            i += 1;
+            while i < b.len() && b[i] != b'"' {
+                if b[i] == b'\\' && i + 1 < b.len() {
+                    let e = b[i + 1];
+                    if (b'0'..=b'7').contains(&e) {
+                        let mut n: u32 = 0;
+                        let mut k = 0;
+                        while k < 3 && i + 1 + k < b.len() && (b'0'..=b'7').contains(&b[i + 1 + k])
+                        {
+                            n = n * 8 + u32::from(b[i + 1 + k] - b'0');
+                            k += 1;
+                        }
+                        v.push((n & 0xff) as u8);
+                        i += 1 + k;
+                        continue;
+                    }
+                    let d = match e {
+                        b't' => Some(b'\t'),
+                        b'n' => Some(b'\n'),
+                        b'"' => Some(b'"'),
+                        b'\\' => Some(b'\\'),
+                        b'a' => Some(7),
+                        b'b' => Some(8),
+                        b'f' => Some(12),
+                        b'v' => Some(11),
+                        b'r' => Some(b'\r'),
+                        _ => None,
+                    };
+                    match d {
+                        Some(d) => v.push(d),
+                        None => {
+                            v.push(b'\\');
+                            v.push(e);
+                        }
+                    }
+                    i += 2;
+                    continue;
+                }
+                v.push(b[i]);
+                i += 1;
+            }
+            i += 1;
+            out.push(String::from_utf8_lossy(&v).into_owned());
+        } else {
+            let start = i;
+            while i < b.len() && b[i] != b' ' {
+                i += 1;
+            }
+            out.push(String::from_utf8_lossy(&b[start..i]).into_owned());
+        }
+    }
     out
+}
+
+/// Quoted-printable: =XX bytes and soft line breaks (= at the end of a line).
+fn qp_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut v: Vec<u8> = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'=' {
+            if b.get(i + 1) == Some(&b'\n') {
+                i += 2;
+                continue;
+            }
+            if b.get(i + 1) == Some(&b'\r') && b.get(i + 2) == Some(&b'\n') {
+                i += 3;
+                continue;
+            }
+            let hex = |c: u8| (c as char).to_digit(16);
+            if let (Some(h), Some(l)) = (
+                b.get(i + 1).and_then(|c| hex(*c)),
+                b.get(i + 2).and_then(|c| hex(*c)),
+            ) {
+                v.push((h * 16 + l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        v.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&v).into_owned()
+}
+
+/// (host, path segments) of a URL word; a word with no scheme is read as http://word.
+fn url_parts(u: &str) -> (String, Vec<String>) {
+    let u = u.split(['?', '#']).next().unwrap_or("");
+    let rest = u.split_once("://").map_or(u, |(_, r)| r);
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let segs: Vec<String> = path.split('/').map(str::to_string).collect();
+    let segs = if segs.len() == 1 && segs[0].is_empty() {
+        Vec::new()
+    } else {
+        segs
+    };
+    (host.to_string(), segs)
+}
+
+/// wget -r, -m, --recursive or --mirror (bundled short flags too).
+fn wget_recursive(c: &shell::SimpleCmd) -> bool {
+    c.argv.iter().skip(1).any(|w| {
+        matches!(w.as_str(), "--recursive" | "--mirror")
+            || (w.starts_with('-')
+                && !w.starts_with("--")
+                && w[1..]
+                    .chars()
+                    .take_while(|ch| !"OoaPeiBtTwlAQRDUYI".contains(*ch))
+                    .any(|ch| ch == 'r' || ch == 'm'))
+    })
+}
+
+/// Read-only steps that cannot swap a file a later step reads.
+fn read_only_step(c: &shell::SimpleCmd) -> bool {
+    !c.redirects.iter().any(|r| r.writes())
+        && matches!(
+            c.name(),
+            "" | "cd"
+                | "pushd"
+                | "popd"
+                | "pwd"
+                | "ls"
+                | "cat"
+                | "echo"
+                | "printf"
+                | "true"
+                | ":"
+                | "test"
+                | "["
+                | "grep"
+                | "head"
+                | "tail"
+                | "wc"
+                | "less"
+                | "file"
+                | "stat"
+        )
+}
+
+/// Where an extract or a recursive copy lands: tar/bsdtar -x (-C), unzip (-d), cpio -i (-D),
+/// 7z x/e (-o), cp -r/-a, rsync -r/-a and mv (the last word or -t).
+fn extract_dest(c: &shell::SimpleCmd) -> Option<String> {
+    let name = c.name();
+    let rest: Vec<&str> = c.argv.iter().skip(1).map(String::as_str).collect();
+    let val = |longs: &[&str], short: &str| -> Option<String> {
+        for (i, w) in rest.iter().enumerate() {
+            for l in longs {
+                if *w == *l {
+                    return rest.get(i + 1).map(|s| s.to_string());
+                }
+                if let Some(v) = w.strip_prefix(&format!("{l}=")) {
+                    return Some(v.to_string());
+                }
+            }
+            if *w == short {
+                return rest.get(i + 1).map(|s| s.to_string());
+            }
+            if short.len() == 2 && w.starts_with(short) && w.len() > 2 && !w.starts_with("--") {
+                return Some(w[2..].to_string());
+            }
+        }
+        None
+    };
+    let has_short = |letters: &[char]| {
+        rest.iter().any(|w| {
+            w.starts_with('-')
+                && !w.starts_with("--")
+                && w[1..].chars().any(|c| letters.contains(&c))
+        })
+    };
+    let last_word = || {
+        rest.iter()
+            .rev()
+            .find(|w| !w.starts_with('-'))
+            .map(|s| s.to_string())
+    };
+    match name {
+        "tar" | "bsdtar" | "gtar" => {
+            let first_bundle = rest
+                .first()
+                .is_some_and(|w| !w.starts_with('-') && w.contains('x'));
+            let x = first_bundle
+                || has_short(&['x'])
+                || rest.iter().any(|w| matches!(*w, "--extract" | "--get"));
+            x.then(|| val(&["--directory"], "-C").unwrap_or_else(|| ".".into()))
+        }
+        "unzip" => {
+            let list = rest
+                .iter()
+                .any(|w| matches!(*w, "-l" | "-t" | "-v" | "-Z" | "-p"));
+            (!list).then(|| val(&[], "-d").unwrap_or_else(|| ".".into()))
+        }
+        "cpio" => (has_short(&['i']) || rest.contains(&"--extract"))
+            .then(|| val(&["--directory"], "-D").unwrap_or_else(|| ".".into())),
+        "7z" | "7za" | "7zz" | "7zr" => matches!(rest.first(), Some(&"x") | Some(&"e"))
+            .then(|| val(&[], "-o").unwrap_or_else(|| ".".into())),
+        "cp" | "rsync" => {
+            let rec = has_short(&['r', 'R', 'a'])
+                || rest
+                    .iter()
+                    .any(|w| matches!(*w, "--recursive" | "--archive"));
+            if !rec {
+                return None;
+            }
+            val(&["--target-directory"], "-t").or_else(last_word)
+        }
+        "mv" => val(&["--target-directory"], "-t").or_else(last_word),
+        _ => None,
+    }
 }
 
 fn writes_paths(c: &shell::SimpleCmd) -> bool {
@@ -1130,7 +1458,11 @@ fn structured(cmd: &str, paths: &Paths, v: &mut Verdicts) {
     let facts = Facts(paths.repo_root.as_deref());
     let mut cwd = String::new();
     let mut after_xargs = false;
+    let mut earlier_writes = false;
+    let mut prev_writes = false;
     for c in shell::parse(cmd) {
+        earlier_writes |= std::mem::take(&mut prev_writes);
+        prev_writes = !read_only_step(&c);
         let name = c.name().to_string();
         let fed_by_xargs = std::mem::take(&mut after_xargs);
         if name == "xargs" && c.argv.len() == 1 {
@@ -1245,7 +1577,78 @@ fn structured(cmd: &str, paths: &Paths, v: &mut Verdicts) {
         }
         // A patch writes every path it names: read it and check each one (at strip levels 0
         // to 3). A patch the guard cannot read, or one from stdin, asks.
-        if name == "patch" || name == "git" {
+        let is_patch = name == "patch"
+            || (name == "git" && {
+                let rest: Vec<&str> = c.argv.iter().skip(1).map(String::as_str).collect();
+                matches!(rest.get(git_sub_index(&rest)), Some(&"apply") | Some(&"am"))
+            });
+        // An earlier step in the same command can swap the patch after the guard reads it.
+        if is_patch && earlier_writes {
+            v.add(Some((
+                Permission::Ask,
+                format!("{name} applies a patch after an earlier step in the same command wrote or moved files, so the patch the guard reads may not be the one applied. Run the patch as its own command."),
+            )));
+        }
+        // wget -r, -m and --mirror write a tree whose paths the guard cannot predict.
+        if name == "wget" && wget_recursive(&c) {
+            let outside = c
+                .argv
+                .iter()
+                .position(|w| w == "-P" || w == "--directory-prefix")
+                .and_then(|p| c.argv.get(p + 1).cloned())
+                .or_else(|| {
+                    c.argv.iter().find_map(|w| {
+                        w.strip_prefix("--directory-prefix=")
+                            .or_else(|| w.strip_prefix("-P").filter(|s| !s.is_empty()))
+                            .map(str::to_string)
+                    })
+                })
+                .is_some_and(|d| paths.resolve(&cwd, &d).starts_with('/'));
+            if !outside {
+                v.add(Some((
+                    Permission::Ask,
+                    "wget -r, -m or --mirror writes a tree of paths the guard cannot predict. Use -P with a folder outside the repo.".into(),
+                )));
+            }
+        }
+        // An extract or a recursive copy into the repo root, or into a parent of a protected
+        // path, can drop any file there.
+        if let Some(d) = extract_dest(&c) {
+            let rel = paths.resolve(&cwd, &d);
+            let into_root = rel.is_empty()
+                || (rel.starts_with('/')
+                    && paths
+                        .root
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .starts_with(&rel));
+            if into_root {
+                v.add(Some((
+                    Permission::Ask,
+                    format!("{name} extracts or copies a tree into the repo root ({d}), which can drop protected files. Extract into a subfolder."),
+                )));
+            } else if let Some((p, why)) = paths.classify(&rel, false) {
+                v.add(Some((
+                    p,
+                    format!("{name} extracts or copies into a protected path: {why} ({d})"),
+                )));
+            }
+            if let Some(why) = unseen_target(&d) {
+                v.add(Some((Permission::Ask, format!("{name} writes to {why}"))));
+            }
+        }
+        // --separate-git-dir moves the git dir (its hooks and config) wherever it points.
+        if name == "git"
+            && c.argv
+                .iter()
+                .any(|w| w == "--separate-git-dir" || w.starts_with("--separate-git-dir="))
+        {
+            v.add(Some((
+                Permission::Ask,
+                "git --separate-git-dir moves the git dir, with its hooks and config, to a path the guard does not protect".into(),
+            )));
+        }
+        if is_patch {
             match patch_inputs(&c) {
                 None => v.add(Some((
                     Permission::Ask,
@@ -1270,7 +1673,16 @@ fn structured(cmd: &str, paths: &Paths, v: &mut Verdicts) {
                             )));
                             continue;
                         };
-                        let touched = patch_paths(&text);
+                        let touched = match patch_paths(&text) {
+                            Ok(t) => t,
+                            Err(why) => {
+                                v.add(Some((
+                                    Permission::Ask,
+                                    format!("{name} applies {f}, which hides its file names: {why}"),
+                                )));
+                                continue;
+                            }
+                        };
                         if touched.is_empty() {
                             v.add(Some((
                                 Permission::Ask,
@@ -3323,7 +3735,7 @@ mod tests {
                 "curl -q -d '{\"title\":\"t\"}' @U/repos/o/r/issues",
                 "curl --disable -d '{\"title\":\"t\"}' @U/repos/o/r/issues",
                 "wget --no-config --max-redirect=0 --post-data=x https://r.example.com/go",
-                "curl https://example.com/readme",
+                "curl -q https://example.com/readme",
             ],
             Permission::Allow,
         );
@@ -3348,7 +3760,7 @@ mod tests {
         r6_all(
             &[
                 "gh release download v1 -D /tmp/out",
-                "wget -P /tmp/out https://r.example.com/f",
+                "wget --no-config -P /tmp/out https://r.example.com/f",
                 "curl -q --output-dir /tmp/out -O https://r.example.com/f",
             ],
             Permission::Allow,
@@ -3500,6 +3912,27 @@ mod tests {
         )
         .unwrap();
         std::fs::write(&empty, "nothing here\n").unwrap();
+        // Critic N1: C-quoted names are decoded; a name that still hides bytes asks.
+        let quoted = d.path().join("quoted.diff");
+        std::fs::write(
+            &quoted,
+            "--- \"a/x\"\n+++ \"b/\\056github/workflows/ci.yml\"\n@@ -1 +1 @@\n-a\n+b\n",
+        )
+        .unwrap();
+        let still = d.path().join("still.diff");
+        std::fs::write(
+            &still,
+            "--- \"a/x\"\n+++ \"b/\\z/ci.yml\"\n@@ -1 +1 @@\n-a\n+b\n",
+        )
+        .unwrap();
+        assert_eq!(
+            r7(&format!("git apply {}", quoted.display())),
+            Permission::Deny
+        );
+        assert_eq!(
+            r7(&format!("git apply {}", still.display())),
+            Permission::Ask
+        );
         let (b, g, e) = (bad.display(), good.display(), empty.display());
         for c in [
             format!("patch -p1 < {b}"),
@@ -3586,7 +4019,7 @@ mod tests {
                 "curl -q -s @U/repos/o/r/pulls",
                 "curl --disable @U/repos/o/r/pulls",
                 "wget --no-config -qO- @U/repos/o/r/issues",
-                "curl -s https://example.com/readme",
+                "curl -q -s https://example.com/readme",
             ],
             Permission::Allow,
         );
@@ -3633,10 +4066,273 @@ mod tests {
         r7_all(
             &[
                 "curl -q -O https://r.example.com/f.tgz",
-                "wget https://r.example.com/f.tgz",
+                "wget --no-config https://r.example.com/f.tgz",
                 "gh release download v1",
             ],
             Permission::Allow,
+        );
+    }
+
+    // ---- Round 8 ----
+    fn r8(c: &str) -> Permission {
+        cmd(&c.replace("@U", GH))
+    }
+    fn r8_all(list: &[&str], want: Permission) {
+        for c in list {
+            assert_eq!(r8(c), want, "{c}");
+        }
+    }
+    fn r8_not_allow(list: &[&str]) {
+        for c in list {
+            assert_ne!(r8(c), Permission::Allow, "{c}");
+        }
+    }
+
+    #[test]
+    fn round8_patch_names_are_decoded_before_the_check() {
+        let d = tempfile::tempdir().unwrap();
+        let w = |n: &str, s: &str| {
+            let p = d.path().join(n);
+            std::fs::write(&p, s).unwrap();
+            p.display().to_string()
+        };
+        let qp = w(
+            "qp.mbox",
+            "From x\nSubject: [PATCH] x\nContent-Type: text/plain\nContent-Transfer-Encoding: quoted-printable\n\n---\ndiff --git a/=2Egithub/workflows/ci.yml b/=2Egithub/workflows/ci.yml\n--- a/=2Egithub/workflows/ci.yml\n+++ b/=2Egithub/workflows/ci.yml\n@@ -1 +1 @@\n-a\n+b\n",
+        );
+        let soft = w(
+            "soft.mbox",
+            "Content-Transfer-Encoding: quoted-printable\n\n--- a/x\n+++ b/=2Egit=\nhub/workflows/ci.yml\n@@ -1 +1 @@\n-a\n+b\n",
+        );
+        let b64 = w(
+            "b64.mbox",
+            "Content-Transfer-Encoding: base64\n\nZGlmZiAtLWdpdA==\n",
+        );
+        let octal = w(
+            "octal.diff",
+            "diff --git \"a/\\056github/workflows/ci.yml\" \"b/\\056github/workflows/ci.yml\"\n--- \"a/\\056github/workflows/ci.yml\"\n+++ \"b/\\056github/workflows/ci.yml\"\n@@ -1 +1 @@\n-a\n+b\n",
+        );
+        let hidden = w(
+            "hidden.diff",
+            "--- \"a/x\"\n+++ \"b/\\q2egithub/workflows/ci.yml\"\n@@ -1 +1 @@\n-a\n+b\n",
+        );
+        let utf = w(
+            "utf.diff",
+            "--- \"a/x\"\n+++ \"b/\\303\\251/ci.yml\"\n@@ -1 +1 @@\n-a\n+b\n",
+        );
+        let good = w(
+            "good.diff",
+            "--- \"a/src/x y.rs\"\n+++ \"b/src/x y.rs\"\n@@ -1 +1 @@\n-a\n+b\n",
+        );
+        for c in [
+            format!("git am {qp}"),
+            format!("git am < {qp}"),
+            format!("git am {soft}"),
+            format!("git apply {octal}"),
+            format!("patch -p1 < {octal}"),
+        ] {
+            assert_eq!(r8(&c), Permission::Deny, "{c}");
+        }
+        for c in [
+            format!("git am {b64}"),
+            format!("git apply {hidden}"),
+            format!("git apply {utf}"),
+            format!("cat {qp} | git am"),
+        ] {
+            assert_eq!(r8(&c), Permission::Ask, "{c}");
+        }
+        assert_eq!(r8(&format!("git apply {good}")), Permission::Allow);
+    }
+
+    #[test]
+    fn round8_n2_a_patch_after_an_earlier_write_asks() {
+        let d = tempfile::tempdir().unwrap();
+        let good = d.path().join("good.diff");
+        std::fs::write(
+            &good,
+            "--- a/src/x.rs\n+++ b/src/x.rs\n@@ -1 +1 @@\n-a\n+b\n",
+        )
+        .unwrap();
+        let g = good.display();
+        for c in [
+            format!("cp evil.diff {g} && git apply {g}"),
+            format!("mv evil.diff {g}; git apply {g}"),
+            format!("curl -q -o {g} https://r.example.com/x && git apply {g}"),
+            format!("echo x > {g} && patch -p1 < {g}"),
+            format!("cp evil.diff {g} && git am {g}"),
+        ] {
+            assert_eq!(r8(&c), Permission::Ask, "{c}");
+        }
+        for c in [
+            format!("git apply {g}"),
+            format!("cd /tmp && git apply {g}"),
+            format!("cat {g} && git apply {g}"),
+        ] {
+            assert_eq!(r8(&c), Permission::Allow, "{c}");
+        }
+    }
+
+    #[test]
+    fn round8_n3_wget_directory_trees() {
+        r8_all(
+            &[
+                "wget --no-config -x -nH https://r.example.com/.github/workflows/ci.yml",
+                "wget --no-config --force-directories --no-host-directories https://r.example.com/.github/workflows/ci.yml",
+                "wget --no-config -x -nH --cut-dirs=1 https://r.example.com/x/.github/workflows/ci.yml",
+                "wget --no-config -x -P .github https://r.example.com/workflows/ci.yml -nH",
+            ],
+            Permission::Deny,
+        );
+        r8_not_allow(&[
+            "wget --no-config -r -nH https://r.example.com/",
+            "wget --no-config --recursive --no-host-directories https://r.example.com/",
+            "wget --no-config -r -l1 -nH https://r.example.com/",
+            "wget --no-config -m -nH https://r.example.com/",
+            "wget --no-config --mirror https://r.example.com/",
+            "wget --no-config -nd -r https://r.example.com/",
+            "wget --no-config -r -P sub https://r.example.com/",
+        ]);
+        r8_all(
+            &[
+                "wget --no-config -r -P /tmp/out https://r.example.com/",
+                "wget --no-config -x https://r.example.com/a/b.txt",
+            ],
+            Permission::Allow,
+        );
+    }
+
+    #[test]
+    fn round8_extracts_and_recursive_copies_into_the_root_ask() {
+        r8_all(
+            &[
+                "tar -xf a.tar",
+                "tar xf a.tar",
+                "tar -xzf a.tgz -C .",
+                "tar --extract -f a.tar",
+                "bsdtar -xf a.zip",
+                "unzip a.zip",
+                "unzip -o a.zip -d .",
+                "cpio -id < a.cpio",
+                "7z x a.7z",
+                "cp -r tmp/.github .",
+                "cp -a tmp/. .",
+                "mv tmp/.github .",
+                "rsync -a tmp/ ./",
+                "rsync --archive tmp/ .",
+            ],
+            Permission::Ask,
+        );
+        r8_all(
+            &[
+                "tar -xf a.tar -C .github",
+                "unzip a.zip -d .github/workflows",
+            ],
+            Permission::Deny,
+        );
+        r8_all(
+            &[
+                "tar -xf a.tar -C /tmp/x",
+                "tar -tf a.tar",
+                "unzip -l a.zip",
+                "unzip a.zip -d /tmp/x",
+                "cp -r src/a src/b",
+                "mv a.txt b.txt",
+                "7z l a.7z",
+            ],
+            Permission::Allow,
+        );
+    }
+
+    #[test]
+    fn round8_separate_git_dir_asks_in_both_forms() {
+        r8_all(
+            &[
+                "git clone --separate-git-dir .github/w https://r.example.com/x.git /tmp/x",
+                "git clone --separate-git-dir=.github/w https://r.example.com/x.git /tmp/x",
+                "git init --separate-git-dir .github/w",
+            ],
+            Permission::Ask,
+        );
+    }
+
+    #[test]
+    fn round8_n4_urls_without_a_scheme_are_checked() {
+        r8_all(
+            &[
+                "cd .github/workflows && curl -q -O r.example.com/ci.yml",
+                "cd .github/workflows && wget --no-config r.example.com/ci.yml",
+            ],
+            Permission::Deny,
+        );
+        r8_not_allow(&[
+            "wget -q r.example.com/x/kojo.json",
+            "wget --no-config -q r.example.com/x/kojo.json",
+        ]);
+    }
+
+    #[test]
+    fn round8_n5_clone_folder_names_come_from_the_url() {
+        r8_all(
+            &[
+                "git clone https://r.example.com/x/.githooks.git",
+                "gh repo clone o/.husky",
+                "git submodule add https://r.example.com/x/.husky.git",
+                "cd .github && git clone https://r.example.com/x/workflows.git",
+                "git worktree move ../wt .husky",
+                "git -C .github -C workflows clone https://r.example.com/x.git ci",
+            ],
+            Permission::Deny,
+        );
+        r8_all(
+            &[
+                "git clone https://r.example.com/x/app.git",
+                "git worktree move ../wt ../wt2",
+            ],
+            Permission::Allow,
+        );
+    }
+
+    #[test]
+    fn round8_fix2_every_curl_and_wget_needs_the_config_file_off() {
+        r8_all(
+            &[
+                "curl -s http://127.0.0.1/readme",
+                "curl https://example.com/",
+                "wget http://127.0.0.1/x -O /tmp/x",
+                "curl -s -q http://127.0.0.1/readme",
+            ],
+            Permission::Ask,
+        );
+        r8_all(
+            &[
+                "curl -q -s http://127.0.0.1/readme",
+                "curl --disable https://example.com/",
+                "wget --no-config http://127.0.0.1/x -O /tmp/x",
+                "curl --version",
+            ],
+            Permission::Allow,
+        );
+    }
+
+    #[test]
+    fn round8_fix3_a_query_path_with_a_json_query_is_graphql() {
+        let m = json!({"query":"mutation { deleteRepository(id:1) { id } }"}).to_string();
+        let q = json!({"query":"query { me { canonicalName } }"}).to_string();
+        assert_eq!(
+            r8(&format!(
+                "curl -q -d '{m}' https://h.example.com/srht/query"
+            )),
+            Permission::Deny
+        );
+        assert_eq!(
+            r8(&format!(
+                "curl -q -d '{q}' https://h.example.com/srht/query"
+            )),
+            Permission::Allow
+        );
+        assert_eq!(
+            r8("curl -q -d 'a=1' https://h.example.com/search/query"),
+            Permission::Allow
         );
     }
 }

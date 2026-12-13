@@ -41,6 +41,7 @@ pub const EXIT_CAP: i32 = 16;
 pub const EXIT_TOKENS: i32 = 19;
 pub const EXIT_SEEN: i32 = 20;
 pub const EXIT_RATCHET: i32 = 21;
+pub const EXIT_PROTECTED: i32 = 22;
 
 /// Diff lines: (path, '+' or '-', text).
 pub type Rows = Vec<(String, char, String)>;
@@ -1296,6 +1297,51 @@ pub fn spec_allowed(text: &str) -> Vec<String> {
 }
 
 /// Every changed file must sit inside the spec's allowed paths and outside protected paths.
+/// The branch diff (merge-base to the working tree, untracked included) touches no protected
+/// path: CI workflows, hooks, agent settings, the guard, kojo.json, CODEOWNERS or
+/// boundaries.protectedPaths. The same set the guard and the after-command check use.
+pub fn protected_paths(ctx: &Ctx, base: Option<&str>) -> Report {
+    let mut r = Report::new();
+    let base = ctx.base(base);
+    let res = merge_base(&ctx.root, &base).and_then(|mb| Ok((touched(&ctx.root, &mb)?, mb)));
+    let (files, mb) = match res {
+        Ok(x) => x,
+        Err(e) => {
+            r.out(format!("PROTECTED unknown: {e}"));
+            r.fix(format!(
+                "git fetch origin && kojo check protected-paths --base {base}"
+            ));
+            return r.done(EXIT_PROTECTED);
+        }
+    };
+    let prot = crate::guard::ProtectedSet::new(&ctx.root);
+    let hits: Vec<(&String, String)> = files
+        .iter()
+        .filter_map(|f| prot.hit(f).map(|why| (f, why)))
+        .collect();
+    if hits.is_empty() {
+        r.out(format!(
+            "protected paths untouched ({} files checked)",
+            files.len()
+        ));
+        return r.done(0);
+    }
+    r.out(format!(
+        "PROTECTED {} protected file(s) changed",
+        hits.len()
+    ));
+    for (f, why) in &hits {
+        r.out(format!("  - {f}: {why}"));
+    }
+    let short = &mb[..mb.len().min(12)];
+    let some: Vec<&str> = hits.iter().take(5).map(|(f, _)| f.as_str()).collect();
+    r.fix(format!(
+        "git checkout {short} -- {}   (protected files change only in an owner PR)",
+        some.join(" ")
+    ));
+    r.done(EXIT_PROTECTED)
+}
+
 pub fn scope(ctx: &Ctx, spec: Option<&Path>, allowed: &[String], base: Option<&str>) -> Report {
     let cfg = match ctx.cfg_or_report("DRIFT", EXIT_SCOPE, "protected paths are unknown") {
         Ok(c) => c,

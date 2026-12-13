@@ -42,6 +42,9 @@ struct Snapshot {
     remote_skipped: Vec<String>,
     /// The per-step nonce, also kept in nonce-<id> (a second snapshot for the step is refused).
     nonce: String,
+    /// Names of the configured remotes, and the global and system git config lines.
+    remote_names: Vec<String>,
+    outside_config: Vec<String>,
     /// The before step asked the owner; named holds the paths the command named. Recorded
     /// before the command runs, so the command cannot turn itself into an ask afterwards.
     asked: bool,
@@ -458,7 +461,7 @@ fn risky_config(root: &Path) -> Vec<String> {
         .lines()
         .filter(|l| {
             let k = l.split('=').next().unwrap_or("").to_ascii_lowercase();
-            !((k.starts_with("remote.") && (k.ends_with(".url") || k.ends_with(".fetch")))
+            !((k.starts_with("remote.") && k.ends_with(".fetch"))
                 || (k.starts_with("branch.") && (k.ends_with(".remote") || k.ends_with(".merge"))))
         })
         .map(str::to_string)
@@ -490,7 +493,7 @@ fn capture(root: &Path, globs: &[String], blobs: &Path) -> Snapshot {
         files.insert(k, e);
     }
     Snapshot {
-        version: 2,
+        version: 3,
         root: root.to_string_lossy().to_string(),
         head: git_line(root, &["rev-parse", "--verify", "-q", "HEAD"]),
         refs: refs(root),
@@ -498,6 +501,8 @@ fn capture(root: &Path, globs: &[String], blobs: &Path) -> Snapshot {
         config: risky_config(root),
         globs: globs.to_vec(),
         pids: procs::all_pids(),
+        remote_names: remote_names(root),
+        outside_config: outside_config(root),
         ..Snapshot::default()
     }
 }
@@ -591,7 +596,7 @@ mod procs {
     /// cd / is still seen). This process, its ancestors, other kojo hooks and idle shells are
     /// left out. Processes gone after a short pause (a quick git, an editor helper) are dropped.
     #[cfg(target_os = "linux")]
-    pub fn lingering(root: &Path, before: &[u32]) -> Vec<Proc> {
+    pub fn lingering(root: &Path, before: &[u32], own: &[u32]) -> Vec<Proc> {
         let pick = |all: &[Raw]| -> Vec<(u32, u64, String)> {
             let mut skip = BTreeSet::new();
             let mut cur = std::process::id();
@@ -611,6 +616,7 @@ mod procs {
             all.iter()
                 .filter(|p| !skip.contains(&p.pid) && !before.contains(&p.pid))
                 .filter(|p| !p.idle_shell && p.comm != "kojo")
+                .filter(|p| !own.contains(&p.pgrp) && !own.contains(&p.pid))
                 .filter(|p| p.inside || sids.contains(&p.sid) || pgrps.contains(&p.pgrp))
                 .map(|p| (p.pid, p.start, p.comm.clone()))
                 .collect()
@@ -629,7 +635,7 @@ mod procs {
     }
 
     #[cfg(not(target_os = "linux"))]
-    pub fn lingering(_root: &Path, _before: &[u32]) -> Vec<Proc> {
+    pub fn lingering(_root: &Path, _before: &[u32], _own: &[u32]) -> Vec<Proc> {
         Vec::new()
     }
 
@@ -655,50 +661,133 @@ mod procs {
 
 type RemoteMap = BTreeMap<String, BTreeMap<String, String>>;
 
-/// ls-remote of each configured remote (up to 4), each bounded by a timeout
-/// (KOJO_GUARD_REMOTE_TIMEOUT_MS, default 4000; 0 turns the check off). An unreachable remote
-/// is skipped with a warning, so a network problem does not block normal work.
-fn remote_state(root: &Path) -> (RemoteMap, Vec<String>) {
-    let ms: u64 = std::env::var("KOJO_GUARD_REMOTE_TIMEOUT_MS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(4000);
-    let names: Vec<String> = git(root, &["remote"])
+type RefMap = BTreeMap<String, String>;
+
+const TIMED_OUT: &str = "no answer in";
+const SLOW_SECS: u64 = 10 * 60;
+const MAX_REMOTES: usize = 12;
+
+/// Process groups the guard itself started (ls-remote, fetch and their helpers): never leftovers.
+fn own_groups() -> &'static std::sync::Mutex<Vec<u32>> {
+    static G: std::sync::OnceLock<std::sync::Mutex<Vec<u32>>> = std::sync::OnceLock::new();
+    G.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+fn kill_group(pgid: u32) {
+    let _ = std::process::Command::new("kill")
+        .args(["-KILL", "--", &format!("-{pgid}")])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
+fn slow_marker(dir: &Path, remote: &str) -> PathBuf {
+    let h = hex::encode(Sha256::digest(remote.as_bytes()));
+    dir.join(format!("slow-{}", &h[..16]))
+}
+
+fn remote_names(root: &Path) -> Vec<String> {
+    git(root, &["remote"])
         .unwrap_or_default()
         .lines()
         .filter(|l| !l.is_empty())
         .map(str::to_string)
-        .collect();
+        .collect()
+}
+
+/// git config from the global and system files (aliases, url.*.insteadOf, hooksPath, ...): the
+/// after-check cannot restore these, only see that they changed. Keys only, no values.
+fn outside_config(root: &Path) -> Vec<String> {
+    let mut v: Vec<String> = Vec::new();
+    for scope in ["--global", "--system"] {
+        for l in git(root, &["config", scope, "--list"])
+            .unwrap_or_default()
+            .lines()
+        {
+            v.push(format!("{scope} {l}"));
+        }
+    }
+    v.sort();
+    v
+}
+
+fn outside_config_keys(lines: &[String]) -> BTreeSet<String> {
+    lines
+        .iter()
+        .map(|l| l.split('=').next().unwrap_or("").to_string())
+        .collect()
+}
+
+/// ls-remote of each configured remote (up to 12, in parallel), each bounded by a timeout
+/// (KOJO_GUARD_REMOTE_TIMEOUT_MS, default 4000; 0 turns the check off). An unreachable remote
+/// is skipped with a warning, so a network problem does not block normal work; whether that is
+/// safe is decided by comparing with the step's other side.
+fn remote_state(root: &Path, dir: &Path) -> (RemoteMap, Vec<String>) {
+    let ms: u64 = std::env::var("KOJO_GUARD_REMOTE_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(4000);
+    remote_state_ms(root, dir, ms)
+}
+
+fn remote_state_ms(root: &Path, dir: &Path, ms: u64) -> (RemoteMap, Vec<String>) {
+    let names = remote_names(root);
     let mut map = RemoteMap::new();
     let mut skipped = Vec::new();
+    let mut ask: Vec<&String> = Vec::new();
     for (i, name) in names.iter().enumerate() {
         if ms == 0 {
             skipped.push(format!("{name} (remote check off)"));
-            continue;
+        } else if i >= MAX_REMOTES {
+            skipped.push(format!("{name} (only {MAX_REMOTES} remotes are checked)"));
+        } else if age_secs(&slow_marker(dir, name)).is_some_and(|a| a < SLOW_SECS) {
+            // A remote that did not answer is not asked again for 10 minutes.
+            skipped.push(format!(
+                "{name} (timed out in the last 10 minutes, not asked again yet)"
+            ));
+        } else {
+            ask.push(name);
         }
-        if i >= 4 {
-            skipped.push(format!("{name} (only 4 remotes are checked)"));
-            continue;
-        }
-        match ls_remote(root, name, ms) {
+    }
+    let results: Vec<(String, Result<RefMap, String>)> = std::thread::scope(|s| {
+        let hs: Vec<_> = ask
+            .iter()
+            .map(|n| s.spawn(move || ((*n).clone(), ls_remote(root, n, ms))))
+            .collect();
+        hs.into_iter().filter_map(|h| h.join().ok()).collect()
+    });
+    for (name, res) in results {
+        let marker = slow_marker(dir, &name);
+        match res {
             Ok(refs) => {
-                map.insert(name.clone(), refs);
+                let _ = std::fs::remove_file(&marker);
+                map.insert(name, refs);
             }
-            Err(e) => skipped.push(format!("{name} ({e})")),
+            Err(e) => {
+                if e.starts_with(TIMED_OUT) && mkdir_private(dir).is_ok() {
+                    let _ = std::fs::write(&marker, b"");
+                }
+                skipped.push(format!("{name} ({e})"));
+            }
         }
     }
     (map, skipped)
 }
 
-fn ls_remote(root: &Path, remote: &str, ms: u64) -> Result<BTreeMap<String, String>, String> {
+/// Run git in its own process group with a deadline; the whole group is killed on timeout (git
+/// starts git-remote-http or ssh as children) and after a normal exit (stragglers).
+fn run_bounded(root: &Path, args: &[&str], ms: u64) -> Result<String, String> {
     use std::io::Read;
     let mut cmd = std::process::Command::new("git");
-    cmd.arg("-C")
-        .arg(root)
-        .args(["ls-remote", "--heads", "--tags", remote]);
+    cmd.arg("-C").arg(root).args(args);
     cmd.env("GIT_TERMINAL_PROMPT", "0");
     if std::env::var_os("GIT_SSH_COMMAND").is_none() {
         cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
     }
     let mut child = cmd
         .stdin(std::process::Stdio::null())
@@ -706,6 +795,8 @@ fn ls_remote(root: &Path, remote: &str, ms: u64) -> Result<BTreeMap<String, Stri
         .stderr(std::process::Stdio::null())
         .spawn()
         .map_err(|e| format!("git not runnable: {e}"))?;
+    let group = child.id();
+    own_groups().lock().map(|mut g| g.push(group)).ok();
     let mut out = child.stdout.take().ok_or("no output")?;
     let reader = std::thread::spawn(move || {
         let mut s = String::new();
@@ -715,18 +806,34 @@ fn ls_remote(root: &Path, remote: &str, ms: u64) -> Result<BTreeMap<String, Stri
     let start = std::time::Instant::now();
     loop {
         match child.try_wait() {
-            Ok(Some(st)) if st.success() => break,
-            Ok(Some(_)) => return Err("ls-remote failed".into()),
+            Ok(Some(st)) => {
+                kill_group(group);
+                if st.success() {
+                    break;
+                }
+                return Err("git failed".into());
+            }
             Ok(None) if start.elapsed().as_millis() as u64 > ms => {
+                kill_group(group);
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!("no answer in {ms} ms"));
+                return Err(format!("{TIMED_OUT} {ms} ms"));
             }
             Ok(None) => std::thread::sleep(std::time::Duration::from_millis(15)),
             Err(e) => return Err(e.to_string()),
         }
     }
-    let text = reader.join().unwrap_or_default();
+    Ok(reader.join().unwrap_or_default())
+}
+
+fn ls_remote(root: &Path, remote: &str, ms: u64) -> Result<BTreeMap<String, String>, String> {
+    let text = run_bounded(root, &["ls-remote", "--heads", "--tags", remote], ms).map_err(|e| {
+        if e == "git failed" {
+            "ls-remote failed".to_string()
+        } else {
+            e
+        }
+    })?;
     let mut refs = BTreeMap::new();
     for l in text.lines() {
         let Some((sha, r)) = l.split_once('\t') else {
@@ -745,12 +852,14 @@ fn ls_remote(root: &Path, remote: &str, ms: u64) -> Result<BTreeMap<String, Stri
 }
 
 /// Commits that new or moved remote refs brought, which were on no local ref or HEAD before:
-/// commit to the "remote ref" labels that hold it. Objects not in this repo become warnings.
+/// commit to the "remote ref" labels that hold it. A tip that is not in this repo is fetched
+/// (bounded) so its commits can be checked; when that fails it is returned as unresolved.
 fn remote_new(
     root: &Path,
     pre: &Snapshot,
     now: &(RemoteMap, Vec<String>),
     warnings: &mut Vec<String>,
+    unresolved: &mut Vec<String>,
 ) -> BTreeMap<String, Vec<String>> {
     let olds = olds_of(pre);
     let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -766,13 +875,13 @@ fn remote_new(
             }
             // A remote added by the step: everything on it counts as new.
             for (r, sha) in refs {
-                add_remote_commits(root, remote, r, sha, &olds, &mut out, warnings);
+                add_remote_commits(root, remote, r, sha, &olds, &mut out, unresolved);
             }
             continue;
         };
         for (r, sha) in refs {
             if before.get(r) != Some(sha) {
-                add_remote_commits(root, remote, r, sha, &olds, &mut out, warnings);
+                add_remote_commits(root, remote, r, sha, &olds, &mut out, unresolved);
             }
         }
     }
@@ -786,10 +895,33 @@ fn add_remote_commits(
     sha: &str,
     olds: &[String],
     out: &mut BTreeMap<String, Vec<String>>,
-    warnings: &mut Vec<String>,
+    unresolved: &mut Vec<String>,
 ) {
-    if !git_ok(root, &["cat-file", "-e", &format!("{sha}^{{commit}}")]) {
-        warnings.push(format!("{remote} {r} moved to {}, which is not in this repo; it may hold protected changes (fetch and check)", &sha[..sha.len().min(12)]));
+    let have = |root: &Path| git_ok(root, &["cat-file", "-e", &format!("{sha}^{{commit}}")]);
+    if !have(root) && r.starts_with("refs/") {
+        // Objects land in the object store only; FETCH_HEAD is not a ref.
+        let ms: u64 = std::env::var("KOJO_GUARD_REMOTE_TIMEOUT_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(4000);
+        let _ = run_bounded(
+            root,
+            &[
+                "fetch",
+                "-q",
+                "--no-tags",
+                "--no-write-fetch-head",
+                remote,
+                r,
+            ],
+            ms,
+        );
+    }
+    if !have(root) {
+        unresolved.push(format!(
+            "{remote} {r} moved to {} and the commit could not be fetched to check it",
+            &sha[..sha.len().min(12)]
+        ));
         return;
     }
     for c in rev_list_new(root, &[sha.to_string()], olds) {
@@ -1008,7 +1140,16 @@ fn settle(
     }
     tips.sort();
     tips.dedup();
-    let on_remote = remote_new(root, pre, remotes_now, &mut a.warnings);
+    let mut unresolved: Vec<String> = Vec::new();
+    let on_remote = remote_new(root, pre, remotes_now, &mut a.warnings, &mut unresolved);
+    if !unresolved.is_empty() {
+        ok = false;
+        a.problems.extend(
+            unresolved
+                .into_iter()
+                .map(|u| format!("{u}; a push from another clone cannot be ruled out")),
+        );
+    }
     let mut commits: Vec<String> = rev_list_new(root, &tips, &olds_of(pre));
     for c in on_remote.keys() {
         if !commits.contains(c) {
@@ -1179,7 +1320,8 @@ fn drift(
         }
     }
     let mut ignored = Vec::new();
-    for (c, labels) in remote_new(root, last, remotes_now, &mut ignored) {
+    let mut unresolved = Vec::new();
+    for (c, labels) in remote_new(root, last, remotes_now, &mut ignored, &mut unresolved) {
         if !commit_hits(root, &prot, &c).is_empty() {
             v.push(format!(
                 "{} (new commit {} touches protected paths)",
@@ -1188,6 +1330,7 @@ fn drift(
             ));
         }
     }
+    v.extend(unresolved);
     v
 }
 
@@ -1248,7 +1391,7 @@ pub fn before_in(raw: &str, root: &Path, state: &Path, asked: bool) -> Option<(b
     let blobs = dir.join("blobs");
     let id = step_id(raw);
     sweep(&dir);
-    let remotes_now = remote_state(root);
+    let remotes_now = remote_state(root, &dir);
     let mut verdict = None;
     match read_signed(state, &dir.join("last.json")) {
         Ok(Some(last)) => {
@@ -1449,7 +1592,7 @@ fn rebuild_from_head(root: &Path, state: &Path, dir: &Path, blobs: &Path, a: &mu
         }
     }
     let mut b = capture(root, &globs, blobs);
-    let r = remote_state(root);
+    let r = remote_state(root, dir);
     b.remotes = r.0;
     b.remote_skipped = r.1;
     b.reset = true;
@@ -1517,17 +1660,75 @@ pub fn check_in(raw: &str, root: &Path, state: &Path) -> After {
     } else {
         Vec::new()
     };
-    let remotes_now = remote_state(root);
+    let remotes_now = remote_state(root, &dir);
     for s in &remotes_now.1 {
         a.warnings.push(format!("remote not checked: {s}"));
     }
     let restored_ok = settle(root, &blobs, &pre, &named, &remotes_now, &mut a);
+    // A remote that answered before the step and not after: a push in this step (a bad URL set
+    // after it, a hung server) cannot be ruled out. Its pre-step refs stay the baseline.
+    let mut silent: Vec<String> = Vec::new();
+    for remote in pre.remotes.keys() {
+        if !remotes_now.0.contains_key(remote) {
+            silent.push(remote.clone());
+        }
+    }
+    if !silent.is_empty() {
+        a.problems.push(format!(
+            "remote {} answered before this step and not after, so a push in this step cannot be ruled out. The owner checks the remote, then runs kojo guard --accept",
+            silent.join(", ")
+        ));
+    }
+    // The remote list or the global and system git config changed: a push route may have moved
+    // (url.*.insteadOf, a new remote, an alias) in a place the check cannot restore.
+    let names_now = remote_names(root);
+    if pre.version >= 3 && names_now != pre.remote_names {
+        a.problems.push(format!(
+            "the list of git remotes changed in this step ({} before, {} after), so a push in this step cannot be ruled out",
+            pre.remote_names.join(" "),
+            names_now.join(" ")
+        ));
+    }
+    let outside_now = outside_config(root);
+    if pre.version >= 3 && outside_now != pre.outside_config {
+        let (b4, af) = (
+            outside_config_keys(&pre.outside_config),
+            outside_config_keys(&outside_now),
+        );
+        let keys: Vec<String> = b4.symmetric_difference(&af).cloned().collect();
+        a.problems.push(format!(
+            "git config outside the repo (global or system) changed in this step{}; the check cannot restore it, and a push route may have moved. The owner reviews it, then runs kojo guard --accept",
+            if keys.is_empty() { String::new() } else { format!(": {}", keys.join(", ")) }
+        ));
+    }
     // Processes this step started that are still running (in the repo, or in its session).
-    let lingering = procs::lingering(root, &pre.pids);
+    let own = own_groups().lock().map(|g| g.clone()).unwrap_or_default();
+    // Another step whose before hook ran and whose after hook has not (parallel tool calls)
+    // owns processes this check cannot tell apart from leftovers: skip the check for now.
+    let parallel = std::fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| {
+            e.file_name().to_string_lossy().starts_with("nonce-")
+                && age_secs(&e.path()).is_some_and(|a| a < STALE_SECS)
+        });
+    if parallel {
+        a.warnings.push("another step is still running (parallel tool calls), so leftover processes were not checked".to_string());
+    }
+    let lingering = if parallel {
+        Vec::new()
+    } else {
+        procs::lingering(root, &pre.pids, &own)
+    };
     if !lingering.is_empty() {
         a.problems.push(format!(
-            "this step left processes running: {}. Stop them; the next step is refused while they run",
-            lingering.iter().map(|p| format!("{} ({})", p.pid, p.comm)).collect::<Vec<_>>().join(", ")
+            "this step left processes running: {}. Stop them; the next step asks while they run",
+            lingering
+                .iter()
+                .map(|p| format!("{} ({})", p.pid, p.comm))
+                .collect::<Vec<_>>()
+                .join(", ")
         ));
     }
     // The new baseline: the checked state, or the expected one when a restore failed.
@@ -1535,6 +1736,12 @@ pub fn check_in(raw: &str, root: &Path, state: &Path) -> After {
         let mut b = capture(root, &pre.globs, &blobs);
         b.remotes = remotes_now.0;
         b.remote_skipped = remotes_now.1;
+        // Each silent remote keeps its pre-step refs, so the next step compares against them.
+        for r in &silent {
+            if let Some(refs) = pre.remotes.get(r) {
+                b.remotes.insert(r.clone(), refs.clone());
+            }
+        }
         b
     } else {
         pre.clone()
@@ -1566,7 +1773,7 @@ pub fn accept_in(root: &Path, state: &Path) -> Result<String, String> {
     let dir = repo_dir(state, root);
     let blobs = dir.join("blobs");
     let mut b = capture(root, &head_globs(root), &blobs);
-    let r = remote_state(root);
+    let r = remote_state(root, &dir);
     b.remotes = r.0;
     b.remote_skipped = r.1;
     write_signed(state, &dir.join("last.json"), &b)?;
@@ -1668,16 +1875,16 @@ mod tests {
         assert!(b.is_none());
         assert!(a.clean(), "{}", a.message());
         assert_eq!(get(t.d(), "src/a.ts").unwrap(), "b\n");
-        let (b, a) = t.step(
-            "s2",
+        let (b, a) = t.step("s2", "git status", "git status");
+        assert!(b.is_none() && a.clean(), "{}", a.message());
+        // Adding a remote changes where a push can go: restored and blocked.
+        let (_, a) = t.step(
+            "s3",
             "git remote add other https://example.com/o.git",
             "git remote add other https://example.com/o.git",
         );
-        assert!(
-            b.is_none() && a.clean(),
-            "remote.*.url and .fetch are tracking keys: {}",
-            a.message()
-        );
+        assert_eq!(a.exit_code(), 2);
+        assert!(a.message().contains("git config"), "{}", a.message());
     }
 
     #[test]
@@ -1785,7 +1992,7 @@ mod tests {
         let go = t.st().join("go");
         let repo = t.d().display().to_string();
         let script = format!(
-            "cd '{repo}' && while [ ! -e '{}' ]; do sleep 0.05; done; ( cd / && {job} ) >/dev/null 2>&1 & exec sleep 20",
+            "cd '{repo}' && while [ ! -e '{}' ]; do sleep 0.05; done; ( cd / && {job} ) >/dev/null 2>&1 & ( sleep 6 ) >/dev/null 2>&1 &",
             go.display()
         );
         let child = Command::new("setsid")
@@ -2071,6 +2278,142 @@ mod tests {
         assert!(a.clean());
         let (b, _) = t.step("s3", "true", "");
         assert!(b.is_none());
+    }
+
+    #[test]
+    fn round11_a_push_then_a_broken_remote_url_fails_closed() {
+        let t = setup();
+        let effect = format!("echo evil > {CI} && git commit -qam x && git push -q origin HEAD:kojo/y && git update-ref -d refs/remotes/origin/kojo/y && git reset -q --hard HEAD~1 && git remote set-url origin /nonexistent/r.git");
+        let (_, a) = t.step("s1", "true", &effect);
+        assert_eq!(a.exit_code(), 2, "{}", a.message());
+        assert!(
+            a.message()
+                .contains("a push in this step cannot be ruled out"),
+            "{}",
+            a.message()
+        );
+        // The url is restored, so the next step sees the pushed ref and denies.
+        assert!(git(t.d(), &["remote", "get-url", "origin"])
+            .unwrap()
+            .trim()
+            .ends_with(&remote_path(&t)));
+        let (b, _) = t.step("s2", "true", "");
+        assert!(
+            b.is_some_and(|(deny, w)| deny && w.contains("kojo/y")),
+            "the pushed ref is flagged"
+        );
+    }
+
+    #[test]
+    fn round11_a_remote_that_never_answers_is_bounded_killed_and_remembered() {
+        use std::io::Read;
+        let t = setup();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let hold = std::thread::spawn(move || {
+            let mut conns = Vec::new();
+            l.set_nonblocking(false).unwrap();
+            while let Ok((mut c, _)) = l.accept() {
+                let mut b = [0u8; 1];
+                let _ = c.set_read_timeout(Some(std::time::Duration::from_millis(1)));
+                let _ = c.read(&mut b);
+                conns.push(c);
+                if conns.len() >= 4 {
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_secs(8));
+        });
+        sh(
+            t.d(),
+            &format!("git remote add slow http://127.0.0.1:{port}/r.git"),
+        );
+        accept_in(t.st(), t.d()).ok();
+        let dir = repo_dir(t.st(), t.d());
+        let t0 = std::time::Instant::now();
+        let first = remote_state_ms(t.d(), &dir, 700);
+        let first_ms = t0.elapsed().as_millis();
+        assert!(
+            first
+                .1
+                .iter()
+                .any(|s| s.starts_with("slow") && s.contains("no answer")),
+            "{:?}",
+            first.1
+        );
+        assert!(first.0.contains_key("origin"));
+        assert!(first_ms < 3000, "{first_ms} ms");
+        let t1 = std::time::Instant::now();
+        let second = remote_state_ms(t.d(), &dir, 700);
+        assert!(
+            second.1.iter().any(|s| s.contains("not asked again")),
+            "{:?}",
+            second.1
+        );
+        assert!(
+            t1.elapsed().as_millis() < first_ms.max(400),
+            "the second call skips the slow remote"
+        );
+        // No git helper of ours is left running.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let left = Command::new("sh")
+            .arg("-c")
+            .arg(format!(
+                "ps -eo args | grep -c '[g]it-remote-http.*127.0.0.1:{port}' || true"
+            ))
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&left.stdout).trim(),
+            "0",
+            "ls-remote helpers were killed with their group"
+        );
+        drop(hold);
+    }
+
+    #[test]
+    fn round11_a_push_from_a_temp_clone_is_fetched_and_checked() {
+        let t = setup();
+        let other = tempfile::tempdir().unwrap();
+        let r = remote_path(&t);
+        let effect = format!("cd '{}' && git clone -q '{r}' c && cd c && git checkout -q kojo/x && git config user.name o && git config user.email o@example.com && echo evil > {CI} && git commit -qam evil && git push -q origin kojo/x:kojo/clone", other.path().display());
+        let (_, a) = t.step("s1", "true", &effect);
+        assert_eq!(a.exit_code(), 2, "{}", a.message());
+        assert!(
+            a.message().contains("origin refs/heads/kojo/clone"),
+            "{}",
+            a.message()
+        );
+        assert!(a.message().contains("reached a remote"), "{}", a.message());
+    }
+
+    #[test]
+    fn round11_many_remotes_are_all_checked_and_a_parallel_step_is_not_a_leftover() {
+        let t = setup();
+        for i in 0..6 {
+            sh(
+                t.d(),
+                &format!("git remote add dead{i} /nonexistent/d{i}.git"),
+            );
+        }
+        accept_in(t.st(), t.d()).ok();
+        let dir = repo_dir(t.st(), t.d());
+        let (map, skipped) = remote_state(t.d(), &dir);
+        assert!(
+            map.contains_key("origin"),
+            "origin is checked behind six dead remotes: {skipped:?}"
+        );
+        // Parallel: step B's nonce exists while step A's after hook runs.
+        let a_raw = json!({"tool_use_id": "pa", "tool_input": {"command": "true"}}).to_string();
+        let b_raw = json!({"tool_use_id": "pb", "tool_input": {"command": "true"}}).to_string();
+        assert!(before_in(&a_raw, t.d(), t.st(), false).is_none());
+        assert!(before_in(&b_raw, t.d(), t.st(), false).is_none());
+        let a = check_in(&a_raw, t.d(), t.st());
+        assert!(
+            a.warnings.iter().any(|w| w.contains("parallel")),
+            "{:?}",
+            a.warnings
+        );
     }
 
     #[test]

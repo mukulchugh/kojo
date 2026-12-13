@@ -60,7 +60,16 @@ fn checks(root: &Path) -> Vec<Check> {
         ));
     }
     match kojo_core::hooks::check(root) {
-        Ok(s) => c.push(ok("hooks", s)),
+        Ok(s) => {
+            c.push(ok("hooks", s));
+            for w in kojo_core::hooks::binary_warnings(root) {
+                c.push(warn(
+                    "hooks-binary",
+                    w,
+                    "the owner installs kojo as root: sudo install -m 0755 <kojo> /usr/local/bin/kojo, then runs kojo init from it",
+                ));
+            }
+        }
         Err(e) => c.push(fail("hooks", e, "kojo init (or kojo install) wires PreToolUse kojo guard and PostToolUse kojo guard --post; the owner commits the change")),
     }
     let path = root.join(CONFIG_NAME);

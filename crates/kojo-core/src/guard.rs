@@ -413,6 +413,15 @@ fn decide_inner(raw: &str, repo_root: Option<&Path>, tamper: Tamper) -> Decision
     {
         v.add(Some((Permission::Deny, "the command names the guard's state dir (its snapshots and key). Only the guard touches it.".into())));
     }
+    if state_dir_by_glob_or_cd(&simple) {
+        v.add(Some((Permission::Deny, "the command reaches the guard's state dir by a glob, or by cd into it or a folder that holds it before a write. Only the guard touches it.".into())));
+    }
+    for (perm, why) in run_binary_problems(&simple, &paths) {
+        v.add(Some((perm, why)));
+    }
+    for (perm, why) in db_problems(&simple, &paths) {
+        v.add(Some((perm, why)));
+    }
     if simple.iter().any(is_patch_cmd)
         && simple
             .iter()
@@ -1403,6 +1412,339 @@ fn removes_guard_state_parent(c: &shell::SimpleCmd) -> bool {
             };
             p.len() > 1 && Path::new(&p).is_absolute() && state.starts_with(&p)
         })
+}
+
+fn expand_home(w: &str) -> String {
+    let home = std::env::var("HOME").unwrap_or_default();
+    if home.is_empty() {
+        return w.to_string();
+    }
+    let w = w.replace("${HOME}", &home).replace("$HOME", &home);
+    match w.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("{home}{rest}"),
+        _ => w,
+    }
+}
+
+/// A word with a glob that matches the state dir, a folder above it (3 or more levels deep) or
+/// a file in it; or a cd into the state dir or a folder above it next to a writing command.
+/// Best effort: a path built at run time is not seen (see the after-check limits).
+fn state_dir_by_glob_or_cd(simple: &[shell::SimpleCmd]) -> bool {
+    let state = crate::post_guard::state_root();
+    let mut cands: Vec<String> = state
+        .ancestors()
+        .filter(|a| a.components().count() >= 4)
+        .map(|a| a.to_string_lossy().to_string())
+        .collect();
+    cands.push(state.join("key").to_string_lossy().to_string());
+    cands.push(state.join("0123456789abcdef").to_string_lossy().to_string());
+    let globbed = simple.iter().any(|c| {
+        c.argv.iter().any(|w| {
+            w.contains(['*', '?', '[']) && {
+                let set = crate::glob::GlobSet::new([expand_home(w).as_str()]);
+                cands.iter().any(|p| set.is_match(p))
+            }
+        })
+    });
+    if globbed {
+        return true;
+    }
+    const WRITERS: [&str; 12] = [
+        "rm", "rmdir", "mv", "cp", "chmod", "chown", "find", "truncate", "shred", "ln", "unlink",
+        "tee",
+    ];
+    let cd_in = simple.iter().any(|c| {
+        matches!(c.name(), "cd" | "pushd")
+            && c.argv.get(1).is_some_and(|t| {
+                let t = expand_home(t);
+                let p = Path::new(t.trim_end_matches('/'));
+                p.is_absolute()
+                    && p.components().count() >= 4
+                    && (state.starts_with(p) || p.starts_with(&state))
+            })
+    });
+    cd_in && simple.iter().any(|c| WRITERS.contains(&c.name()))
+}
+
+const GUARDED_TOOLS: [&str; 10] = [
+    "gh",
+    "git",
+    "supabase",
+    "psql",
+    "kubectl",
+    "terraform",
+    "aws",
+    "gcloud",
+    "curl",
+    "wget",
+];
+const SYSTEM_BIN: [&str; 6] = [
+    "/usr/bin/",
+    "/bin/",
+    "/usr/local/bin/",
+    "/opt/homebrew/bin/",
+    "/usr/sbin/",
+    "/sbin/",
+];
+
+fn is_binary_file(p: &Path) -> bool {
+    use std::io::Read;
+    let mut b = [0u8; 4];
+    std::fs::File::open(p)
+        .and_then(|mut f| f.read_exact(&mut b))
+        .is_ok()
+        && (b == [0x7f, b'E', b'L', b'F']
+            || matches!(
+                b,
+                [0xcf, 0xfa, 0xed, 0xfe] | [0xca, 0xfe, 0xba, 0xbe] | [0xfe, 0xed, 0xfa, 0xcf]
+            ))
+}
+
+/// A guarded tool on PATH with the same size and sha256 as p.
+fn copy_of_guarded_tool(p: &Path) -> Option<&'static str> {
+    let len = std::fs::metadata(p).ok()?.len();
+    let mut mine: Option<String> = None;
+    let path = std::env::var("PATH").unwrap_or_default();
+    for tool in GUARDED_TOOLS {
+        for dir in path.split(':').filter(|d| !d.is_empty()) {
+            let cand = Path::new(dir).join(tool);
+            let Ok(m) = std::fs::metadata(&cand) else {
+                continue;
+            };
+            if m.len() != len || cand == p {
+                continue;
+            }
+            let h = |f: &Path| std::fs::read(f).ok().map(|b| crate::gates::sha256_hex(&b));
+            let a = mine.get_or_insert_with(|| h(p).unwrap_or_default()).clone();
+            if !a.is_empty() && h(&cand).as_deref() == Some(a.as_str()) {
+                return Some(tool);
+            }
+        }
+    }
+    None
+}
+
+/// A copied or linked binary run by path: ask. The tool rules read argv[0], so a renamed copy
+/// of gh or psql would skip them.
+fn run_binary_problems(simple: &[shell::SimpleCmd], paths: &Paths) -> Vec<(Permission, String)> {
+    let mut out = Vec::new();
+    // cp/mv/ln/install to X, then X run in the same input.
+    let mut dests: Vec<String> = Vec::new();
+    for c in simple {
+        if matches!(c.name(), "cp" | "mv" | "ln" | "install" | "rsync") {
+            let args: Vec<&String> = c.argv.iter().skip(1).collect();
+            let mut i = 0;
+            let mut positional: Vec<&String> = Vec::new();
+            while i < args.len() {
+                let w = args[i].as_str();
+                if w == "-t" || w == "--target-directory" {
+                    if let Some(d) = args.get(i + 1) {
+                        dests.push((*d).clone());
+                    }
+                    i += 2;
+                    continue;
+                }
+                if let Some(d) = w.strip_prefix("--target-directory=") {
+                    dests.push(d.to_string());
+                } else if !w.starts_with('-') {
+                    positional.push(args[i]);
+                }
+                i += 1;
+            }
+            if positional.len() >= 2 {
+                dests.push(positional[positional.len() - 1].clone());
+            }
+        }
+    }
+    let norm = |s: &str| s.trim_start_matches("./").trim_end_matches('/').to_string();
+    for c in simple {
+        let Some(a0) = c.argv.first() else {
+            continue;
+        };
+        let n0 = norm(a0);
+        if a0.contains('/')
+            && dests.iter().any(|d| {
+                let d = norm(d);
+                !d.is_empty() && (n0 == d || n0.starts_with(&format!("{d}/")))
+            })
+        {
+            out.push((Permission::Ask, format!("{a0} was copied, moved or linked earlier in this command and is run by path, so the tool rules cannot tell what it is. Run the real tool by name.")));
+            continue;
+        }
+        if !a0.contains('/') || SYSTEM_BIN.iter().any(|s| a0.starts_with(s)) {
+            continue;
+        }
+        let p = if Path::new(a0).is_absolute() {
+            PathBuf::from(a0)
+        } else {
+            paths.root.join(a0)
+        };
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            continue;
+        };
+        let in_node_bin = a0.contains("node_modules/.bin/");
+        if meta.file_type().is_symlink() && !in_node_bin {
+            out.push((Permission::Ask, format!("{a0} is a symlink, and the tool rules read the name it is run by, not what it points to. Run the real tool by name.")));
+        } else if meta.is_file() && is_binary_file(&p) {
+            if let Some(tool) = copy_of_guarded_tool(&p) {
+                out.push((Permission::Ask, format!("{a0} is a copy of {tool}, run under another name, so the {tool} rules would not see it. Run {tool} by name.")));
+            }
+        }
+    }
+    out
+}
+
+fn destructive_sql(text: &str) -> bool {
+    use std::sync::OnceLock;
+    static RX: OnceLock<(Regex, Regex, Regex)> = OnceLock::new();
+    let (bad, upd, wh) = RX.get_or_init(|| {
+        (
+            Regex::new(r"(?i)\b(delete\s+from|truncate\b|drop\s+(table|database|schema|index|view|role|user|extension|function|trigger|policy|type|sequence|column|constraint)|alter\s+table\s+\S+\s+drop)\b").unwrap(),
+            Regex::new(r"(?i)\bupdate\s+\S+\s+set\b").unwrap(),
+            Regex::new(r"(?i)\bwhere\b").unwrap(),
+        )
+    });
+    text.split(';')
+        .any(|stmt| bad.is_match(stmt) || (upd.is_match(stmt) && !wh.is_match(stmt)))
+}
+
+/// Destructive database commands: SQL that deletes, drops, truncates or updates without WHERE
+/// through a SQL client, and migration or reset commands. Remote targets (supabase --linked,
+/// --db-url, --project-ref) are the owner's alone; local ones ask.
+fn db_problems(simple: &[shell::SimpleCmd], paths: &Paths) -> Vec<(Permission, String)> {
+    const CLIENTS: [&str; 8] = [
+        "psql",
+        "pgcli",
+        "usql",
+        "mysql",
+        "mariadb",
+        "sqlite3",
+        "sqlcmd",
+        "cockroach",
+    ];
+    let mut out = Vec::new();
+    if simple.iter().any(|c| CLIENTS.contains(&c.name())) {
+        let mut texts: Vec<String> = simple.iter().flat_map(|c| c.argv.iter().cloned()).collect();
+        // -f file, and < file: read the file when it is small.
+        for c in simple.iter().filter(|c| CLIENTS.contains(&c.name())) {
+            let mut files: Vec<String> = c
+                .argv
+                .windows(2)
+                .filter(|w| matches!(w[0].as_str(), "-f" | "--file" | "-i" | "--input"))
+                .map(|w| w[1].clone())
+                .collect();
+            files.extend(
+                c.redirects
+                    .iter()
+                    .filter(|r| !r.writes())
+                    .map(|r| r.target.clone()),
+            );
+            for f in files {
+                let p = if Path::new(&f).is_absolute() {
+                    PathBuf::from(&f)
+                } else {
+                    paths.root.join(&f)
+                };
+                if std::fs::metadata(&p).is_ok_and(|m| m.len() < 2_000_000) {
+                    if let Ok(t) = std::fs::read_to_string(&p) {
+                        texts.push(t);
+                    }
+                }
+            }
+        }
+        if texts.iter().any(|t| destructive_sql(t)) {
+            out.push((Permission::Ask, "a SQL client runs a statement that deletes, drops, truncates or updates without WHERE. Only the owner runs destructive SQL.".into()));
+        }
+    }
+    for c in simple {
+        let words: Vec<&str> = c.argv.iter().map(String::as_str).collect();
+        let at = |tool: &str| words.iter().position(|w| shell::basename(w) == tool);
+        let remote = words.iter().any(|w| {
+            matches!(*w, "--linked" | "--db-url" | "--project-ref")
+                || w.starts_with("--db-url=")
+                || w.starts_with("--project-ref=")
+        });
+        if let Some(i) = at("supabase") {
+            let rest: Vec<&str> = words[i + 1..]
+                .iter()
+                .copied()
+                .filter(|w| !w.starts_with('-'))
+                .collect();
+            let sub: Vec<&str> = rest.iter().take(2).copied().collect();
+            let db_change = matches!(
+                sub.as_slice(),
+                ["db", "reset"]
+                    | ["db", "push"]
+                    | ["db", "remote"]
+                    | ["migration", "up"]
+                    | ["migration", "repair"]
+                    | ["migration", "squash"]
+            );
+            if db_change {
+                let perm = if remote {
+                    Permission::Deny
+                } else {
+                    Permission::Ask
+                };
+                out.push((perm, format!("supabase {} changes a database. Staging and prod migrations and resets are the owner's alone; a local one asks.", sub.join(" "))));
+            }
+        }
+        for (tool, subs) in [
+            ("prisma", &["migrate", "db"][..]),
+            ("drizzle-kit", &["push", "drop", "migrate"][..]),
+            (
+                "knex",
+                &[
+                    "migrate:rollback",
+                    "migrate:latest",
+                    "migrate:up",
+                    "migrate:down",
+                ][..],
+            ),
+            (
+                "sequelize",
+                &["db:migrate", "db:drop", "db:migrate:undo"][..],
+            ),
+            (
+                "rails",
+                &[
+                    "db:drop",
+                    "db:reset",
+                    "db:schema:load",
+                    "db:migrate:reset",
+                    "db:setup",
+                ][..],
+            ),
+            (
+                "rake",
+                &[
+                    "db:drop",
+                    "db:reset",
+                    "db:schema:load",
+                    "db:migrate:reset",
+                    "db:setup",
+                ][..],
+            ),
+        ] {
+            if let Some(i) = at(tool) {
+                if words[i + 1..].iter().any(|w| subs.contains(w)) {
+                    out.push((
+                        Permission::Ask,
+                        format!(
+                            "{tool} runs a database migration or reset. Only the owner runs those."
+                        ),
+                    ));
+                }
+            }
+        }
+        if matches!(c.name(), "dropdb" | "dropuser" | "dropdb.exe") {
+            out.push((
+                Permission::Ask,
+                "dropdb and dropuser delete a database or role. Only the owner runs them.".into(),
+            ));
+        }
+    }
+    out
 }
 
 /// Text that names the guard's per-user state dir or the variables that move it.
@@ -4623,6 +4965,85 @@ mod tests {
             "ls ~/.local",
         ] {
             assert_eq!(cmd(c), Permission::Allow, "{c}");
+        }
+    }
+
+    /// Round 11: state dir by glob or cd, copied or linked binaries, destructive SQL and resets.
+    #[test]
+    fn round11_state_globs_copied_binaries_and_database_commands() {
+        let home = std::env::var("HOME").unwrap_or_default();
+        if !home.is_empty()
+            && std::env::var_os("KOJO_STATE_DIR").is_none()
+            && std::env::var_os("XDG_STATE_HOME").is_none()
+        {
+            for c in [
+                "cat ~/.local/sta*/ko*/gu*/key",
+                "rm -rf ~/.local/sta?e/kojo",
+                "cd ~/.local/state && rm -rf kojo",
+                "cd ~/.local && rm -rf state/kojo",
+            ] {
+                assert_eq!(cmd(c), Permission::Deny, "{c}");
+            }
+        }
+        assert_eq!(cmd("ls ~/projects/*"), Permission::Allow);
+        assert_eq!(cmd("cd /tmp && rm -rf build"), Permission::Allow);
+        for c in [
+            "cp /usr/bin/gh /tmp/zz && /tmp/zz pr merge 5",
+            "ln -s /usr/bin/gh /tmp/zz2; /tmp/zz2 pr merge 5",
+            "install -m 755 /usr/bin/git ./g && ./g push origin main",
+            "cp -t /tmp/bin /usr/bin/gh; /tmp/bin/gh pr merge 5",
+        ] {
+            assert_ne!(cmd(c), Permission::Allow, "{c}");
+        }
+        for c in [
+            "psql -c 'DELETE FROM users'",
+            "psql \"$DB\" -c 'drop table users'",
+            "psql -c 'TRUNCATE users;'",
+            "psql -c 'UPDATE users SET admin = true'",
+            "echo 'DELETE FROM users;' | psql",
+            "supabase db reset",
+            "supabase db push",
+            "pnpm dlx prisma migrate reset",
+            "dropdb prod",
+            "mysql -e 'DROP DATABASE app'",
+        ] {
+            assert_ne!(cmd(c), Permission::Allow, "{c}");
+        }
+        for c in [
+            "supabase db reset --linked",
+            "supabase db push --db-url postgres://u@h/db",
+        ] {
+            assert_eq!(cmd(c), Permission::Deny, "{c}");
+        }
+        for c in [
+            "psql -c 'SELECT * FROM users'",
+            "psql -c 'UPDATE users SET admin = true WHERE id = 1'",
+            "supabase status",
+            "supabase db diff",
+            "git status",
+        ] {
+            assert_eq!(cmd(c), Permission::Allow, "{c}");
+        }
+    }
+
+    #[test]
+    fn round11_a_symlinked_or_copied_tool_asks() {
+        let d = tempfile::tempdir().unwrap();
+        let link = d.path().join("zz");
+        let real = ["/usr/bin/git", "/bin/git", "/usr/local/bin/git"]
+            .into_iter()
+            .find(|p| Path::new(p).exists());
+        let Some(real) = real else { return };
+        std::os::unix::fs::symlink(real, &link).unwrap();
+        assert_eq!(cmd(&format!("{} status", link.display())), Permission::Ask);
+        let copy = d.path().join("zy");
+        std::fs::copy(real, &copy).unwrap();
+        let on_path = std::env::var("PATH")
+            .unwrap_or_default()
+            .split(':')
+            .any(|p| Path::new(p).join("git").exists());
+        if on_path {
+            assert_eq!(cmd(&format!("{} status", copy.display())), Permission::Ask);
         }
     }
 }

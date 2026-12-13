@@ -566,16 +566,31 @@ const HTTP_CLIS: [&str; 8] = [
     "curl", "wget", "http", "https", "xh", "xhs", "httpie", "aria2c",
 ];
 
+/// Positional words of a VCS CLI call: flags are dropped, and so are the values of the flags
+/// that sit between the words of a subcommand (`gh pr -R o/r merge 5` is pr, merge, 5).
+fn vcs_positionals<'a>(rest: &[&'a str]) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < rest.len() {
+        let w = rest[i];
+        if matches!(w, "-R" | "--repo" | "--hostname") {
+            i += 2;
+            continue;
+        }
+        if !w.starts_with('-') {
+            out.push(w);
+        }
+        i += 1;
+    }
+    out
+}
+
 /// Why a simple command merges a PR or enables auto-merge, if it does.
 pub fn merge_problem(c: &SimpleCmd) -> Option<&'static str> {
     let name = c.name();
     let rest: Vec<&str> = c.argv.iter().skip(1).map(String::as_str).collect();
     if VCS_CLIS.contains(&name) {
-        let pos: Vec<&str> = rest
-            .iter()
-            .copied()
-            .filter(|w| !w.starts_with('-'))
-            .collect();
+        let pos = vcs_positionals(&rest);
         if pos
             .windows(2)
             .any(|w| matches!(w[0], "pr" | "mr" | "pulls" | "pull") && w[1] == "merge")
@@ -609,6 +624,196 @@ pub fn merge_problem(c: &SimpleCmd) -> Option<&'static str> {
         }
     }
     None
+}
+
+const INTERPRETERS: [&str; 7] = ["python", "python3", "node", "perl", "ruby", "bun", "deno"];
+
+fn code_rx() -> &'static regex::Regex {
+    static R: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    R.get_or_init(|| {
+        regex::Regex::new(r"(?i)(\bgh\b|\bglab\b|git.{0,24}push|/merge|auto-?merge)")
+            .expect("static regex")
+    })
+}
+
+/// A shell that takes its commands from stdin (a pipe, `-s`, a here-string), so the guard
+/// cannot read them; or an interpreter whose inline code names a VCS CLI, a push or a merge.
+pub fn hidden_code_problem(c: &SimpleCmd) -> Option<&'static str> {
+    let name = c.name();
+    let rest: Vec<&str> = c.argv.iter().skip(1).map(String::as_str).collect();
+    let here = |ops: &[&str]| c.redirects.iter().any(|r| ops.contains(&r.op.as_str()));
+    if SHELLS.contains(&name) {
+        let has_c = rest
+            .iter()
+            .any(|w| w.starts_with('-') && !w.starts_with("--") && w.contains('c'));
+        if has_c {
+            return None;
+        }
+        let script = rest.iter().any(|w| !w.starts_with('-'));
+        let stdin_flag = rest.iter().any(|w| *w == "-s" || *w == "-");
+        if stdin_flag || !script || here(&["<<<", "<<"]) {
+            return Some(
+                "a shell reads its commands from stdin or a here-string, so they cannot be checked",
+            );
+        }
+        return None;
+    }
+    if INTERPRETERS.iter().any(|i| name.starts_with(i)) {
+        let code_flags = [
+            "-c", "-e", "-E", "-p", "-pe", "-ne", "-le", "--eval", "--print",
+        ];
+        let mut text = String::new();
+        if let Some(pos) = rest.iter().position(|w| code_flags.contains(w)) {
+            text = rest[pos + 1..].join(" ");
+        }
+        for r in c.redirects.iter().filter(|r| r.op == "<<<") {
+            text.push(' ');
+            text.push_str(&r.target);
+        }
+        if code_rx().is_match(&text) {
+            return Some(
+                "inline code mentions a VCS CLI, a push or a merge, so it cannot be checked",
+            );
+        }
+    }
+    None
+}
+
+fn is_branch_flag(w: &str) -> bool {
+    matches!(w, "--base" | "-B" | "--target-branch" | "-b")
+}
+
+/// A PR create or edit whose base is main or master (or is not a plain branch name).
+/// The base is read from the split argv, so quotes, `--base=x`, `-Bx`, case and an
+/// `origin/` prefix do not hide it.
+pub fn base_problem(c: &SimpleCmd) -> Option<&'static str> {
+    if !VCS_CLIS.contains(&c.name()) {
+        return None;
+    }
+    let rest: Vec<&str> = c.argv.iter().skip(1).map(String::as_str).collect();
+    let pos = vcs_positionals(&rest);
+    if !pos
+        .windows(2)
+        .any(|w| matches!(w[0], "pr" | "mr") && matches!(w[1], "create" | "edit"))
+    {
+        return None;
+    }
+    for (i, w) in rest.iter().enumerate() {
+        // (value, strict): strict flags are always the base, so a leading '-' is refused.
+        let found: Option<(&str, bool)> = if is_branch_flag(w) {
+            Some((rest.get(i + 1).copied().unwrap_or(""), *w != "-b"))
+        } else if let Some(v) = w
+            .strip_prefix("--base=")
+            .or_else(|| w.strip_prefix("--target-branch="))
+        {
+            Some((v, true))
+        } else if w.len() > 2
+            && !w.starts_with("--")
+            && (w.starts_with("-B") || w.starts_with("-b"))
+        {
+            Some((&w[2..], w.starts_with("-B")))
+        } else {
+            None
+        };
+        let Some((val, strict)) = found else { continue };
+        let mut v = val
+            .trim()
+            .trim_matches(|c| c == '"' || c == '\'')
+            .to_ascii_lowercase();
+        if strict && (v.is_empty() || v.starts_with('-')) {
+            return Some("the PR base value is not a plain branch name. Pass --base staging.");
+        }
+        for p in ["refs/heads/", "remotes/", "origin/"] {
+            if let Some(s) = v.strip_prefix(p) {
+                v = s.to_string();
+            }
+        }
+        if v == "main" || v == "master" {
+            return Some("PRs target staging, never main.");
+        }
+    }
+    None
+}
+
+fn aims_at_repo_state(w: &str) -> bool {
+    let l = w.to_ascii_lowercase();
+    l.contains("git/refs")
+        || l.contains("/contents")
+        || l.contains("/branches")
+        || l.contains("/releases")
+}
+
+/// A write call (non-GET method, or body fields) through a VCS CLI `api` or an HTTP client,
+/// aimed at refs, contents, branches or releases: it can move or protect main without a push.
+pub fn api_write_problem(c: &SimpleCmd) -> Option<&'static str> {
+    let name = c.name();
+    let vcs = VCS_CLIS.contains(&name);
+    if !vcs && !HTTP_CLIS.contains(&name) {
+        return None;
+    }
+    let rest: Vec<&str> = c.argv.iter().skip(1).map(String::as_str).collect();
+    if vcs && !rest.contains(&"api") {
+        return None;
+    }
+    if !rest.iter().any(|w| aims_at_repo_state(w)) {
+        return None;
+    }
+    let mut write = false;
+    let mut i = 0;
+    while i < rest.len() {
+        let w = rest[i];
+        let l = w.to_ascii_lowercase();
+        let method: Option<&str> = if w == "-X" || l == "--method" || l == "--request" {
+            rest.get(i + 1).copied()
+        } else if let Some(v) = l
+            .strip_prefix("--method=")
+            .or_else(|| l.strip_prefix("--request="))
+        {
+            Some(&w[w.len() - v.len()..])
+        } else if w.starts_with("-X") && w.len() > 2 {
+            Some(&w[2..])
+        } else {
+            None
+        };
+        if let Some(m) = method {
+            if matches!(
+                m.to_ascii_uppercase().as_str(),
+                "POST" | "PUT" | "PATCH" | "DELETE"
+            ) {
+                write = true;
+            }
+        }
+        let body_flag = |f: &str| w == f || l.starts_with(&format!("{f}="));
+        if [
+            "--field",
+            "--raw-field",
+            "--input",
+            "--data",
+            "--data-raw",
+            "--data-binary",
+            "--data-urlencode",
+            "--json",
+            "--upload-file",
+        ]
+        .iter()
+        .any(|f| body_flag(f))
+        {
+            write = true;
+        }
+        if w.starts_with('-') && !w.starts_with("--") && w.len() >= 2 {
+            let f = &w[1..2];
+            let field_flag = if vcs {
+                f == "f" || f == "F"
+            } else {
+                f == "d" || f == "F" || f == "T"
+            };
+            if field_flag {
+                write = true;
+            }
+        }
+        i += 1;
+    }
+    write.then_some("a write through the VCS API to refs, contents, branches or releases can change main without a push. Only the owner does this")
 }
 
 const PROTECTED_BRANCHES: [&str; 3] = ["main", "master", "staging"];
@@ -739,6 +944,11 @@ pub fn push_problem(args: &[String], facts: &dyn RepoFacts) -> Option<&'static s
         return None;
     }
     for r in &refspecs {
+        if r.contains('*') {
+            return Some(
+                "a wildcard refspec can push main or staging. Name your own kojo/ branch.",
+            );
+        }
         if r.starts_with('+') {
             return Some(
                 "no plain force push (+refspec). Use --force-with-lease on your own kojo/ branch.",

@@ -59,7 +59,27 @@ const FORBIDDEN_COMMAND: [(&str, &str); 7] = [
 
 /// Secret shapes. No word-boundary escapes: the left edge is "start or a non-alphanumeric",
 /// so a token glued to an underscore or a dash is still caught.
-const SECRET_PATTERNS: [(&str, &str); 15] = [
+const SECRET_PATTERNS: [(&str, &str); 20] = [
+    (
+        r#"(?i)(^|[^A-Za-z0-9])(password|passwd)\s*[=:]\s*['"]?[A-Za-z0-9!@#%^&*_+./~-]{4,}"#,
+        "password assignment",
+    ),
+    (
+        r#"(?i)(^|[^A-Za-z0-9])api[_-]?key\s*[=:]\s*['"]?[A-Za-z0-9_./+=-]{8,}"#,
+        "api_key assignment",
+    ),
+    (
+        r"(^|[^A-Za-z0-9])SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}",
+        "mail API key (SG.)",
+    ),
+    (
+        r"(^|[^A-Za-z0-9])hf_[A-Za-z0-9]{30,}",
+        "model hub token (hf_)",
+    ),
+    (
+        r"(^|[^A-Za-z0-9])dop_v1_[A-Za-z0-9]{32,}",
+        "cloud host token (dop_v1_)",
+    ),
     (r"(^|[^A-Za-z0-9])sk-[A-Za-z0-9_-]{16,}", "API key (sk-)"),
     (
         r"(^|[^A-Za-z0-9])[sr]k_(live|test)_[A-Za-z0-9]{10,}",
@@ -149,6 +169,20 @@ pub fn shown(s: &str) -> String {
     out
 }
 
+/// A config key as printed in a message. Anything that is not a short plain name is hidden,
+/// because a key can carry a value that no pattern recognizes.
+fn key_label(k: &str) -> String {
+    let plain = !k.is_empty()
+        && k.chars().count() <= 48
+        && k.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-' | '@' | '/'));
+    if plain && secret_problem(k).is_none() {
+        k.to_string()
+    } else {
+        "<redacted key>".to_string()
+    }
+}
+
 fn shown_v(v: &Value) -> String {
     match v {
         Value::String(s) => format!("\"{}\"", shown(s)),
@@ -183,6 +217,28 @@ pub fn secret_scan(v: &Value, path: &str, out: &mut Vec<(String, &'static str)>)
     }
 }
 
+/// `git commit` arguments that skip the hooks: --no-verify (or an abbreviation) or a -n flag,
+/// including inside a short-flag cluster such as -an.
+fn skips_hooks(args: &[String]) -> bool {
+    for w in args {
+        if let Some(long) = w.strip_prefix("--") {
+            if long.len() >= 5 && "no-verify".starts_with(long.split('=').next().unwrap_or(long)) {
+                return true;
+            }
+        } else if w.starts_with('-') && w.len() > 1 {
+            for ch in w[1..].chars() {
+                if ch == 'n' {
+                    return true;
+                }
+                if "mFCctSu".contains(ch) {
+                    break; // the rest of the word is this flag's value
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Why one parsed command is unsafe as a gate command, if it is.
 fn structured_command_problem(c: &crate::shell::SimpleCmd) -> Option<&'static str> {
     if c.name() == "<too-deep>" || c.name() == "<too-long>" {
@@ -199,6 +255,9 @@ fn structured_command_problem(c: &crate::shell::SimpleCmd) -> Option<&'static st
     }
     if c.name() == "git" {
         let g = crate::shell::git_call(&c.argv);
+        if g.sub.as_deref() == Some("commit") && skips_hooks(&g.args) {
+            return Some("git commit -n (skips hooks)");
+        }
         if g.configs
             .iter()
             .any(|k| k.to_ascii_lowercase().starts_with("core.hookspath"))
@@ -616,12 +675,8 @@ impl<'a> Validator<'a> {
             .and_then(Value::as_str);
         for (k, v) in o {
             let key_secret = secret_problem(k);
-            let ks = shown(k);
-            let sp = if key_secret.is_some() {
-                format!("{path}.<redacted key>")
-            } else {
-                format!("{path}.{k}")
-            };
+            let ks = key_label(k);
+            let sp = format!("{path}.{ks}");
             if let Some(l) = key_secret {
                 errs.push(Diag::error(
                     &sp,
@@ -642,9 +697,13 @@ impl<'a> Validator<'a> {
                 self.validate(v, ps, &sp, errs);
             } else if ap == Some(&Value::Bool(false)) {
                 let mut keys: Vec<&str> = props.keys().map(String::as_str).collect();
-                let hint = closest(&ks, keys.iter().copied())
-                    .map(|c| format!(" Did you mean \"{c}\"?"))
-                    .unwrap_or_default();
+                let hint = if ks == *k {
+                    closest(&ks, keys.iter().copied())
+                        .map(|c| format!(" Did you mean \"{c}\"?"))
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
                 keys.sort_unstable();
                 errs.push(Diag::error(
                     &sp,
@@ -826,5 +885,72 @@ mod tests {
         let mut errs = Vec::new();
         v.validate(&json!({"a": true}), &s, "$", &mut errs);
         assert!(errs[0].msg.contains("INVARIANT"));
+    }
+
+    #[test]
+    fn gate_commands_reject_commit_no_verify_in_every_spelling() {
+        for c in [
+            "git commit -n",
+            "git commit -n -m x",
+            "git commit -an -m x",
+            "git commit -nm x",
+            "git commit --no-verify",
+            "git commit --no-verif -m x",
+            "git -C sub commit -n",
+        ] {
+            assert!(command_problem(c).is_some(), "{c}");
+        }
+        for c in [
+            "git commit -m 'no -n here'",
+            "git commit -m announce",
+            "git commit -am fix",
+            "git commit --amend --no-edit",
+        ] {
+            assert!(command_problem(c).is_none(), "{c}");
+        }
+    }
+
+    #[test]
+    fn newer_secret_shapes_are_caught_and_fixtures_are_built_at_runtime() {
+        let samples = [
+            format!("{}{}{}", "pass", "word", "=hunter2hunter2"),
+            format!("{}{}{}", "api", "_key", ": abcd1234efgh5678"),
+            format!("{}{}", "API", "-KEY = abcd1234efgh5678"),
+            format!("{}{}.{}.{}", "S", "G", "a".repeat(22), "b".repeat(22)),
+            format!("{}{}{}", "h", "f_", "c".repeat(34)),
+            format!("{}{}{}", "do", "p_v1_", "d".repeat(64)),
+        ];
+        for s in &samples {
+            assert!(secret_problem(s).is_some(), "{} not caught", s.len());
+        }
+        for ok in [
+            "password: <set in env>",
+            "api_key: $API_KEY",
+            "hf_short",
+            "SG.x",
+        ] {
+            assert!(secret_problem(ok).is_none(), "{ok}");
+        }
+    }
+
+    #[test]
+    fn unknown_key_text_never_prints_a_secret_looking_key() {
+        let v = Validator::new(schema());
+        let odd = format!("{}{}{}", "pass", "word", "=hunter2hunter2");
+        for key in [odd, "x".repeat(60), "has space".to_string()] {
+            let inst = serde_json::json!({ key.clone(): 1 });
+            let mut errs = Vec::new();
+            v.validate(&inst, schema(), "$", &mut errs);
+            assert!(!errs.is_empty());
+            let text = format!("{errs:?}");
+            assert!(!text.contains(&key), "key leaked in: {text}");
+        }
+        let inst = serde_json::json!({"bogusKey": 1});
+        let mut errs = Vec::new();
+        v.validate(&inst, schema(), "$", &mut errs);
+        assert!(
+            format!("{errs:?}").contains("bogusKey"),
+            "plain names stay readable"
+        );
     }
 }

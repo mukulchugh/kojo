@@ -354,11 +354,7 @@ fn run_check(a: CheckArgs) -> i32 {
             flagged,
             verdicts,
         } => {
-            let base = base.unwrap_or_else(|| {
-                ctx.names_cfg()
-                    .map(|c| c.base_branch())
-                    .unwrap_or_else(|| "staging".into())
-            });
+            let base = base.unwrap_or_else(|| ctx.base_name());
             let verdicts = match verdicts.as_deref().map(read_verdicts).transpose() {
                 Ok(v) => v.unwrap_or_default(),
                 Err(e) => {
@@ -400,6 +396,7 @@ fn run_guard(verify: bool) -> i32 {
         eprintln!("FIX: the owner pins the binary: sha256sum \"$(command -v kojo)\" | cut -d' ' -f1 > \"$(command -v kojo).sha256\"");
         return 3;
     }
+    guard::install_panic_hook();
     let mut raw = String::new();
     let _ = std::io::stdin().read_to_string(&mut raw);
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));

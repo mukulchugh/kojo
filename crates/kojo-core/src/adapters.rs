@@ -504,6 +504,20 @@ impl LocalQueue {
             .join("leases")
             .join(format!("{safe}-{}.json", &digest[..12]))
     }
+    /// The lease name used before the hash suffix. Still read so an old lease is never ignored.
+    fn legacy_lease_path(&self, branch: &str) -> PathBuf {
+        let safe: String = branch
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '.' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        self.dir.join("leases").join(format!("{safe}.json"))
+    }
 }
 
 /// A per-branch lock file held for one read-modify-write of a lease. Created with
@@ -576,38 +590,87 @@ fn remove_if_token(p: &Path, token: &str) {
     }
 }
 
-fn breaker_path(lock: &Path) -> PathBuf {
-    let mut s = lock.as_os_str().to_os_string();
-    s.push(".breaker");
+/// "<inode>-<mtime ns>": names one instance of a file, so a successor never shares its name.
+fn stamp_id(s: &Stamp) -> String {
+    let ns = s
+        .mtime
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{}-{ns}", s.ino)
+}
+
+fn suffixed(p: &Path, suffix: &str) -> PathBuf {
+    let mut s = p.as_os_str().to_os_string();
+    s.push(suffix);
     PathBuf::from(s)
 }
 
-/// Break the stale lock `seen` while holding the breaker mutex. Never removes a lock that is not
-/// the exact file seen as stale. A stale breaker (crashed breaker) is cleared the same way.
-fn break_stale(lock: &Path, seen: Stamp) {
-    let breaker = breaker_path(lock);
-    match create_token_file(&breaker) {
-        Ok(btoken) => {
-            if stamp(lock) == Some(seen) {
-                let _ = fs::remove_file(lock);
+/// The breaker for one exact stale lock: "<lock>.breaker.<ino>-<mtime ns>". It is never shared
+/// with a later lock, so it is never deleted by path while it guards a live lock.
+fn breaker_path(lock: &Path, seen: &Stamp) -> PathBuf {
+    suffixed(lock, &format!(".breaker.{}", stamp_id(seen)))
+}
+
+const BREAKER_CHAIN: usize = 4;
+
+/// Break the stale lock `seen` while holding its own breaker. Never removes a lock that is not
+/// the exact file seen as stale, and never removes a breaker that another process may hold: a
+/// crashed (stale) breaker is passed by taking "<breaker>.next.<its ino>-<mtime ns>", up to
+/// BREAKER_CHAIN links. True when the caller should retry at once, false when it should back off.
+/// Tests widen the check-then-remove window to make races visible. A no-op in real builds.
+#[cfg(test)]
+fn race_pause() {
+    if std::env::var_os("KOJO_RACE_PAUSE").is_some() {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+#[cfg(not(test))]
+fn race_pause() {}
+
+fn break_stale(lock: &Path, seen: Stamp) -> bool {
+    let mut chain = vec![breaker_path(lock, &seen)];
+    loop {
+        let b = chain.last().cloned().unwrap_or_default();
+        match create_token_file(&b) {
+            Ok(token) => {
+                if stamp(lock) == Some(seen) {
+                    race_pause();
+                    let _ = fs::remove_file(lock);
+                }
+                // This lock instance is gone, so no one can need its breakers again.
+                for older in &chain[..chain.len() - 1] {
+                    let _ = fs::remove_file(older);
+                }
+                remove_if_token(&b, &token);
+                return true;
             }
-            remove_if_token(&breaker, &btoken);
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            if let Some(b) = stamp(&breaker) {
-                if older_than(&b, LOCK_STALE_SECS) && stamp(&breaker) == Some(b) {
-                    let _ = fs::remove_file(&breaker);
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if stamp(lock) != Some(seen) {
+                    return true; // already broken or replaced
+                }
+                match stamp(&b) {
+                    Some(bs) if older_than(&bs, LOCK_STALE_SECS) && chain.len() < BREAKER_CHAIN => {
+                        chain.push(suffixed(&b, &format!(".next.{}", stamp_id(&bs))));
+                    }
+                    Some(_) => return false, // a live breaker is at work
+                    None => return true,     // released between create and stat
                 }
             }
+            Err(_) => return false,
         }
-        Err(_) => {}
     }
 }
 
 impl LeaseLock {
     fn take(lease: &Path) -> AdapterResult<Self> {
+        Self::take_within(lease, LOCK_WAIT_MS)
+    }
+    /// Wait up to `wait_ms` with backoff (2 ms doubling to 50 ms), also while a breaker is busy.
+    fn take_within(lease: &Path, wait_ms: u64) -> AdapterResult<Self> {
         let p = lease.with_extension("json.lock");
         let start = std::time::Instant::now();
+        let mut pause = 2u64;
         loop {
             match create_token_file(&p) {
                 Ok(token) => return Ok(Self { path: p, token }),
@@ -615,15 +678,17 @@ impl LeaseLock {
                     match stamp(&p) {
                         None => continue, // released between create and stat
                         Some(s) if older_than(&s, LOCK_STALE_SECS) => {
-                            break_stale(&p, s);
-                            continue;
+                            if break_stale(&p, s) {
+                                continue;
+                            }
                         }
                         Some(_) => {}
                     }
-                    if start.elapsed().as_millis() as u64 > LOCK_WAIT_MS {
+                    if start.elapsed().as_millis() as u64 >= wait_ms {
                         return Err(AdapterError(format!("lease lock {} is busy", p.display())));
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    std::thread::sleep(std::time::Duration::from_millis(pause));
+                    pause = (pause * 2).min(50);
                 }
                 Err(e) => return Err(io(e)),
             }
@@ -681,6 +746,25 @@ impl Queue for LocalQueue {
                 )))
             }
         }
+        // A lease written under the old (unhashed) name still counts until it expires.
+        let legacy = self.legacy_lease_path(&lease.branch);
+        match fs::read_to_string(&legacy) {
+            Ok(s) => match serde_json::from_str::<BranchLease>(&s) {
+                Ok(c) if c.branch != lease.branch => {}
+                Ok(c) if c.holder == lease.holder || c.is_expired(now) => {
+                    let _ = fs::remove_file(&legacy);
+                }
+                Ok(_) => return Ok(false),
+                Err(_) => {
+                    return Err(AdapterError(format!(
+                        "unreadable lease file {}",
+                        legacy.display()
+                    )))
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io(e)),
+        }
         let tmp = p.with_extension(format!("json.{}.tmp", std::process::id()));
         fs::write(&tmp, &body).map_err(io)?;
         fs::rename(&tmp, &p).map_err(io)?;
@@ -691,10 +775,24 @@ impl Queue for LocalQueue {
     }
     fn release_lease(&self, branch: &str, holder: &str) -> AdapterResult<()> {
         let p = self.lease_path(branch);
-        if !p.exists() {
+        let legacy = self.legacy_lease_path(branch);
+        if !p.exists() && !legacy.exists() {
             return Ok(());
         }
+        fs::create_dir_all(p.parent().unwrap_or(Path::new("."))).map_err(io)?;
         let _lock = LeaseLock::take(&p)?;
+        let old: Option<BranchLease> = fs::read_to_string(&legacy)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok());
+        if let Some(c) = old.filter(|c| c.branch == branch) {
+            if c.holder != holder {
+                return Err(AdapterError(format!(
+                    "lease on {branch} is held by {}",
+                    c.holder
+                )));
+            }
+            fs::remove_file(&legacy).map_err(io)?;
+        }
         let cur: Option<BranchLease> = fs::read_to_string(&p)
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok());
@@ -897,7 +995,12 @@ mod tests {
                 "round {round}"
             );
             assert!(!lp.with_extension("json.lock").exists(), "lock released");
-            assert!(!breaker_path(&lp.with_extension("json.lock")).exists());
+            let leftovers: Vec<_> = fs::read_dir(lp.parent().unwrap())
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_name().to_string_lossy().contains(".breaker"))
+                .collect();
+            assert!(leftovers.is_empty(), "breakers cleaned up");
         }
     }
 
@@ -930,7 +1033,10 @@ mod tests {
         fs::write(&lock_file, "live\n").unwrap();
         break_stale(&lock_file, seen);
         assert!(lock_file.exists(), "a fresh lock is never broken");
-        assert!(!breaker_path(&lock_file).exists(), "breaker released");
+        assert!(
+            !breaker_path(&lock_file, &seen).exists(),
+            "breaker released"
+        );
     }
 
     #[test]
@@ -939,7 +1045,15 @@ mod tests {
         let lease = d.path().join("b.json");
         let lock_file = lease.with_extension("json.lock");
         old_file(&lock_file, "dead\n", 120);
-        old_file(&breaker_path(&lock_file), "dead-breaker\n", 120);
+        let seen = stamp(&lock_file).unwrap();
+        let b = breaker_path(&lock_file, &seen);
+        old_file(&b, "dead-breaker\n", 120);
+        let bs = stamp(&b).unwrap();
+        old_file(
+            &suffixed(&b, &format!(".next.{}", stamp_id(&bs))),
+            "dead-too\n",
+            120,
+        );
         let l = LeaseLock::take(&lease).unwrap();
         drop(l);
         assert!(!lock_file.exists());
@@ -958,6 +1072,121 @@ mod tests {
         };
         assert_eq!(name("kojo/ABC-1-x"), "kojo_ABC-1-x-1f5b8e2c6872.json");
         assert_eq!(name("a b/c.d"), "a_b_c.d-a4d325b993b3.json");
+    }
+
+    #[test]
+    fn a_live_breaker_makes_take_back_off_and_honour_the_deadline() {
+        let d = tempfile::tempdir().unwrap();
+        let lease = d.path().join("b.json");
+        let lock_file = lease.with_extension("json.lock");
+        old_file(&lock_file, "dead\n", 120);
+        let seen = stamp(&lock_file).unwrap();
+        fs::write(breaker_path(&lock_file, &seen), "live\n").unwrap();
+        let t = std::time::Instant::now();
+        assert!(LeaseLock::take_within(&lease, 300).is_err());
+        let ms = t.elapsed().as_millis();
+        assert!((300..2_000).contains(&ms), "waited {ms} ms");
+    }
+
+    /// One contender process for the multi-process race below. Does nothing unless run by it.
+    #[test]
+    fn lease_race_child() {
+        let (Ok(dir), Ok(holder)) = (
+            std::env::var("KOJO_RACE_DIR"),
+            std::env::var("KOJO_RACE_HOLDER"),
+        ) else {
+            return;
+        };
+        let dir = PathBuf::from(dir);
+        fs::write(dir.join(format!("ready-{holder}")), "").unwrap();
+        while !dir.join("go").exists() {
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+        let q = LocalQueue::new(dir.join("q"));
+        if q.acquire_lease(&lease_for(&holder), 100).unwrap() {
+            println!("RACE-RESULT WON {holder}");
+        }
+    }
+
+    #[test]
+    fn processes_racing_a_stale_lock_and_stale_breakers_have_one_winner() {
+        let exe = std::env::current_exe().unwrap();
+        for round in 0..25 {
+            let d = tempfile::tempdir().unwrap();
+            let q = LocalQueue::new(d.path().join("q"));
+            let lp = q.lease_path("kojo/A-1-x");
+            fs::create_dir_all(lp.parent().unwrap()).unwrap();
+            let lock_file = lp.with_extension("json.lock");
+            old_file(&lock_file, "dead-holder\n", 120);
+            let seen = stamp(&lock_file).unwrap();
+            old_file(&suffixed(&lock_file, ".breaker"), "dead-old-breaker\n", 120);
+            old_file(&breaker_path(&lock_file, &seen), "dead-breaker\n", 120);
+            let kids: Vec<_> = (0..8)
+                .map(|i| {
+                    Command::new(&exe)
+                        .args([
+                            "--exact",
+                            "adapters::tests::lease_race_child",
+                            "--nocapture",
+                            "--test-threads=1",
+                        ])
+                        .env("KOJO_RACE_DIR", d.path())
+                        .env("KOJO_RACE_HOLDER", format!("p{i}"))
+                        .env("KOJO_RACE_PAUSE", "1")
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::null())
+                        .spawn()
+                        .unwrap()
+                })
+                .collect();
+            let t = std::time::Instant::now();
+            while (0..8).any(|i| !d.path().join(format!("ready-p{i}")).exists()) {
+                assert!(t.elapsed().as_secs() < 30, "children did not start");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            fs::write(d.path().join("go"), "").unwrap();
+            let wins: usize = kids
+                .into_iter()
+                .map(|k| {
+                    let out = k.wait_with_output().unwrap();
+                    String::from_utf8_lossy(&out.stdout)
+                        .matches("RACE-RESULT WON")
+                        .count()
+                })
+                .sum();
+            assert_eq!(wins, 1, "round {round}: {wins} processes won the lease");
+        }
+    }
+
+    #[test]
+    fn a_legacy_lease_still_blocks_and_is_cleared_with_the_hashed_one() {
+        let d = tempfile::tempdir().unwrap();
+        let q = LocalQueue::new(d.path());
+        let legacy = q.legacy_lease_path("kojo/A-1-x");
+        fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        fs::write(&legacy, serde_json::to_string(&lease_for("other")).unwrap()).unwrap();
+        assert!(
+            !q.acquire_lease(&lease_for("me"), 100).unwrap(),
+            "an unexpired legacy lease held by another blocks"
+        );
+        assert!(legacy.exists());
+        assert!(
+            q.acquire_lease(&lease_for("me"), 20_000).unwrap(),
+            "an expired legacy lease is taken over"
+        );
+        assert!(!legacy.exists(), "the expired legacy lease is deleted");
+        fs::write(&legacy, serde_json::to_string(&lease_for("me")).unwrap()).unwrap();
+        assert!(
+            q.acquire_lease(&lease_for("me"), 100).unwrap(),
+            "our own legacy lease"
+        );
+        assert!(!legacy.exists());
+        fs::write(&legacy, serde_json::to_string(&lease_for("me")).unwrap()).unwrap();
+        q.release_lease("kojo/A-1-x", "me").unwrap();
+        assert!(
+            !legacy.exists() && !q.lease_path("kojo/A-1-x").exists(),
+            "release removes both"
+        );
     }
 
     #[test]

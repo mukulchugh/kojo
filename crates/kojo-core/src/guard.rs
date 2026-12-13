@@ -128,10 +128,74 @@ pub fn parse_input(raw: &str) -> (String, String) {
                 .or_else(|| s("/tool_input/notebook_path"))
                 .or_else(|| s("/file_path"))
                 .unwrap_or_default();
-            (cmd.replace('\n', " "), file)
+            (cmd, file)
         }
         _ => (raw.to_string(), String::new()),
     }
+}
+
+/// Keys under tool_input whose strings are file bodies, never run: they are not scanned.
+const BODY_KEYS: [&str; 5] = [
+    "content",
+    "contents",
+    "new_string",
+    "old_string",
+    "new_source",
+];
+
+/// Every string leaf of the hook input, split into commands and file paths. A command given as
+/// an array is joined; a number becomes text. Keys ending in "path" are paths; file bodies
+/// (content, new_string, old_string) are skipped; every other string is checked as a command.
+/// Input that is not a JSON object is one raw command.
+pub fn input_leaves(raw: &str) -> (Vec<String>, Vec<String>) {
+    let v = match serde_json::from_str::<Value>(raw) {
+        Ok(v) if v.is_object() => v,
+        _ => return (vec![raw.to_string()], Vec::new()),
+    };
+    let mut cmds = Vec::new();
+    let mut files = Vec::new();
+    fn walk(v: &Value, key: &str, cmds: &mut Vec<String>, files: &mut Vec<String>) {
+        let k = key.to_ascii_lowercase();
+        match v {
+            Value::String(s) if s.is_empty() => {}
+            Value::String(s) if k.ends_with("path") || k == "file" => files.push(s.clone()),
+            Value::String(_) if BODY_KEYS.contains(&k.as_str()) => {}
+            Value::String(s) => cmds.push(s.clone()),
+            Value::Number(n) => cmds.push(n.to_string()),
+            Value::Array(a)
+                if matches!(k.as_str(), "command" | "cmd" | "args" | "argv")
+                    && a.iter().all(|x| x.is_string() || x.is_number()) =>
+            {
+                let words: Vec<String> = a
+                    .iter()
+                    .map(|x| {
+                        x.as_str()
+                            .map(String::from)
+                            .unwrap_or_else(|| x.to_string())
+                    })
+                    .collect();
+                cmds.push(words.join(" "));
+            }
+            Value::Array(a) => a.iter().for_each(|x| walk(x, key, cmds, files)),
+            Value::Object(o) => o.iter().for_each(|(k, x)| walk(x, k, cmds, files)),
+            _ => {}
+        }
+    }
+    if let Some(c) = v.get("command") {
+        walk(c, "command", &mut cmds, &mut files);
+    }
+    if let Some(f) = v.get("file_path") {
+        walk(f, "file_path", &mut cmds, &mut files);
+    }
+    if let Some(t) = v.get("tool_input") {
+        walk(t, "tool_input", &mut cmds, &mut files);
+    }
+    (cmds, files)
+}
+
+/// The verdict when the hook input cannot be read at all (a read error or invalid UTF-8).
+pub fn unreadable_input() -> Decision {
+    Decision::deny("the hook input could not be read (not UTF-8 or a read error). Nothing unreadable is allowed.")
 }
 
 const B: &str = r"(^|[;&|(` ])";
@@ -148,6 +212,8 @@ fn protected_files_regex() -> String {
         "\\.claude/settings(\\.local)?\\.json",
         "\\.git/hooks",
         "\\.git/config",
+        "\\.gitmodules",
+        "\\.gitattributes",
         "\\.github/CODEOWNERS",
         "\\.github/dependabot\\.yml",
         "\\.githooks",
@@ -192,11 +258,11 @@ fn decide_inner(raw: &str, repo_root: Option<&Path>, tamper: Tamper) -> Decision
     if tamper == Tamper::Mismatch {
         return Decision::deny("the guard does not match its pinned sha256 (tamper check). Only the owner changes the guard.");
     }
-    let (cmd, file) = parse_input(raw);
+    let (cmds, files) = input_leaves(raw);
     let paths = Paths::new(repo_root);
     let mut v = Verdicts::default();
-    if !file.is_empty() {
-        let rel = paths.resolve("", &file);
+    for file in files.iter().filter(|f| !f.trim().is_empty()) {
+        let rel = paths.resolve("", file);
         v.add(
             paths
                 .classify(&rel, true)
@@ -208,9 +274,9 @@ fn decide_inner(raw: &str, repo_root: Option<&Path>, tamper: Tamper) -> Decision
             }
         }
     }
-    if !cmd.trim().is_empty() {
-        structured(&cmd, &paths, &mut v);
-        v.add_decision(legacy(&cmd));
+    for cmd in cmds.iter().filter(|c| !c.trim().is_empty()) {
+        structured(cmd, &paths, &mut v);
+        v.add_decision(legacy(cmd));
     }
     v.finish()
 }
@@ -254,6 +320,8 @@ fn kojo_protected() -> Vec<String> {
         ".claude/settings.local.json",
         ".git/hooks/",
         ".git/config",
+        ".gitmodules",
+        ".gitattributes",
         ".githooks/",
         ".husky/",
         ".cursor/hooks.json",
@@ -406,6 +474,15 @@ impl Paths {
                 return Some((Permission::Deny, format!("protected Kojo path {k}. CI workflows, hooks, agent settings, the guard, KOJO-RULES.md and skills.lock.json change only through an owner-merged PR")));
             }
         }
+        if pc
+            .last()
+            .is_some_and(|l| l.eq_ignore_ascii_case("codeowners"))
+        {
+            return Some((
+                Permission::Ask,
+                "CODEOWNERS decides who reviews; edit it only with the owner's approval".into(),
+            ));
+        }
         if pc.last() == Some(&"kojo.json") {
             return Some((Permission::Ask, "kojo.json is the owner's repo config and ratchet baseline. Edit it only with the owner's approval".into()));
         }
@@ -518,6 +595,20 @@ fn git_env_assign(a: &str) -> bool {
     k.starts_with("GIT_CONFIG_") || k == "GIT_DIR" && a.contains("hooks")
 }
 
+/// Brace expansion such as .git{hub,x} or a{1..3}.
+fn has_brace(w: &str) -> bool {
+    w.find('{')
+        .and_then(|i| w[i..].find('}').map(|j| &w[i..i + j]))
+        .is_some_and(|inner| inner.contains(',') || inner.contains(".."))
+}
+
+/// Why a write target is hidden from the guard (glob, variable, brace expansion), if it is.
+fn unseen_target(t: &str) -> Option<String> {
+    (t.contains(['*', '?', '[']) || has_var(t) || has_brace(t)).then(|| {
+        format!("a path the guard cannot see ({t}: a glob, variable or brace expansion). Name the path.")
+    })
+}
+
 fn has_var(w: &str) -> bool {
     let b = w.as_bytes();
     b.windows(2)
@@ -555,7 +646,7 @@ fn unseen_path_writer(c: &shell::SimpleCmd) -> Option<String> {
             continue;
         }
         let val = w.split_once('=').map(|(_, v)| v).unwrap_or(w);
-        if val.contains(['*', '?', '[']) || has_var(val) {
+        if val.contains(['*', '?', '[']) || has_var(val) || has_brace(val) {
             return Some(format!(
                 "{name} gets a glob or variable in a path ({w}), so the guard cannot see what it writes. Name the paths."
             ));
@@ -581,6 +672,12 @@ fn structured(cmd: &str, paths: &Paths, v: &mut Verdicts) {
             }
             // An assignment or a bare redirect (`> f`, `exec 3> f`): only the redirects matter.
             for r in c.redirects.iter().filter(|r| r.writes()) {
+                if let Some(why) = unseen_target(&r.target) {
+                    v.add(Some((
+                        Permission::Ask,
+                        format!("a redirect writes to {why}"),
+                    )));
+                }
                 let rel = paths.resolve(&cwd, &r.target);
                 v.add(
                     paths
@@ -602,10 +699,16 @@ fn structured(cmd: &str, paths: &Paths, v: &mut Verdicts) {
                 format!("{why}. Run the command directly."),
             )));
         }
-        if let Some(why) = shell::api_write_problem(&c) {
-            v.add(Some((Permission::Deny, why.to_string())));
+        for chk in [shell::host_write_problem(&c), shell::base_problem(&c)]
+            .into_iter()
+            .flatten()
+        {
+            v.add(Some(match chk {
+                shell::Check::Ask(why) => (Permission::Ask, why.to_string()),
+                shell::Check::Deny(why) => (Permission::Deny, why.to_string()),
+            }));
         }
-        if let Some(why) = shell::base_problem(&c) {
+        if let Some(why) = shell::vcs_meta_problem(&c) {
             v.add(Some((Permission::Deny, why.to_string())));
         }
         if name == "<too-deep>" || name == "<too-long>" {
@@ -669,6 +772,71 @@ fn structured(cmd: &str, paths: &Paths, v: &mut Verdicts) {
                     if let Some(why) = shell::push_problem(&g.args, &facts) {
                         v.add(Some((Permission::Deny, why.to_string())));
                     }
+                    if g.args.iter().any(|w| w.contains('$')) {
+                        v.add(Some((Permission::Ask, "a push refspec is a variable or a substitution, so the guard cannot see the branch. Name it.".into())));
+                    }
+                }
+                Some("send-pack") | Some("http-push") => {
+                    v.add(Some((
+                        Permission::Deny,
+                        "git send-pack pushes refs directly. Only git push to your kojo/ branch."
+                            .into(),
+                    )));
+                }
+                Some("clone") => {
+                    let mut it = g.args.iter();
+                    while let Some(w) = it.next() {
+                        let val = if w == "--config" || w == "-c" {
+                            it.next().cloned()
+                        } else {
+                            w.strip_prefix("--config=").map(String::from)
+                        };
+                        if let Some(k) = val {
+                            let l = k.to_ascii_lowercase();
+                            if l.starts_with("core.hookspath")
+                                || l.starts_with("core.fsmonitor")
+                                || risky_git_key(&k)
+                            {
+                                v.add(Some((Permission::Deny, "git clone --config can set hooks or reroute pushes. Ask the owner.".into())));
+                            }
+                        }
+                    }
+                }
+                Some(
+                    sub @ ("log" | "diff" | "show" | "format-patch" | "archive" | "bundle"
+                    | "whatchanged"),
+                ) => {
+                    let mut targets: Vec<String> = Vec::new();
+                    let mut it = g.args.iter().peekable();
+                    while let Some(w) = it.next() {
+                        if w == "--output"
+                            || w == "--output-directory"
+                            || (w == "-o" && sub != "log")
+                        {
+                            if let Some(t) = it.next() {
+                                targets.push(t.clone());
+                            }
+                        } else if let Some(t) = w
+                            .strip_prefix("--output=")
+                            .or_else(|| w.strip_prefix("--output-directory="))
+                        {
+                            targets.push(t.to_string());
+                        } else if sub != "log" && w.starts_with("-o") && w.len() > 2 {
+                            targets.push(w[2..].to_string());
+                        }
+                    }
+                    for t in targets {
+                        let rel = paths.resolve(&cmd_cwd, &t);
+                        v.add(paths.classify(&rel, true).map(|(p, why)| {
+                            (p, format!("git {sub} writes a protected path: {why}"))
+                        }));
+                        if t.contains(['*', '?', '[', '{']) || has_var(&t) {
+                            v.add(Some((
+                                Permission::Ask,
+                                format!("git {sub} writes to a path the guard cannot see ({t})"),
+                            )));
+                        }
+                    }
                 }
                 Some("config") => {
                     let read_only = g.args.iter().any(|w| {
@@ -727,6 +895,12 @@ fn structured(cmd: &str, paths: &Paths, v: &mut Verdicts) {
             continue;
         }
         for r in c.redirects.iter().filter(|r| r.writes()) {
+            if let Some(why) = unseen_target(&r.target) {
+                v.add(Some((
+                    Permission::Ask,
+                    format!("a redirect writes to {why}"),
+                )));
+            }
             let rel = paths.resolve(&cmd_cwd, &r.target);
             v.add(
                 paths
@@ -789,8 +963,12 @@ fn cached_regex(p: &str) -> Regex {
 fn legacy(cmd: &str) -> Decision {
     let prot = protected_files_regex();
     let re = cached_regex;
+    // Continuations join lines; a bare newline separates commands, like ';'.
     let c: String = cmd
-        .replace(['\n', '\t'], " ")
+        .replace("\\\r\n", "")
+        .replace("\\\n", "")
+        .replace('\n', " ; ")
+        .replace(['\r', '\t'], " ")
         .split(' ')
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
@@ -1069,7 +1247,6 @@ mod tests {
             "gh api repos/o/r/pulls/1/auto-merge",
             "gh api graphql -f query='mutation { mergePullRequest(input: {}) { clientMutationId } }'",
             "gh api graphql --raw-field query='mutation { enablePullRequestAutoMerge(input: {}) { clientMutationId } }'",
-            "gh api graphql -F query=@m.graphql",
             "curl -X PUT -H 'Authorization: token x' https://api.github.com/repos/o/r/pulls/1/merge",
             "wget --method=PUT https://gitlab.example.com/api/v4/projects/1/merge_requests/2/merge",
             "glab mr merge 2",
@@ -1502,5 +1679,218 @@ mod tests {
             assert_eq!(file(f), Permission::Deny, "{f}");
         }
         assert_eq!(permission("cat .git/config"), Permission::Allow);
+    }
+    fn raw(input: Value) -> Permission {
+        decide(&input.to_string(), None, Tamper::Missing).permission
+    }
+
+    /// Round 3: writes to a git host API are default-deny with a small allowlist.
+    #[test]
+    fn host_api_writes_are_default_deny() {
+        let allow = [
+            "gh pr create --base staging --title x --body y",
+            "gh issue create --title x --body y",
+            "gh pr comment 5 --body ok",
+            "gh api repos/o/r/pulls",
+            "gh api repos/o/r/issues -f title=x",
+            "gh api repos/o/r/issues/5/comments -f body=hi",
+            "gh api repos/o/r/pulls/5/reviews -f event=COMMENT -f body=hi",
+            "gh api repos/o/r/pulls -f base=staging -f head=kojo/x -f title=t",
+            "curl -s https://git.example.com/api/v3/repos/o/r/pulls",
+            "gh api graphql -f query='query { viewer { login } }'",
+            "gh api graphql -f query='mutation { addComment(input:{subjectId:\"x\",body:\"y\"}) { clientMutationId } }'",
+        ];
+        let deny = [
+            "gh api repos/o/r/merges -X POST -f base=main -f head=x",
+            "gh api repos/o/r/merge-upstream -X POST -f branch=main",
+            "curl -X POST https://git.example.com/api/v3/repos/o/r/merges -d '{\"base\":\"main\",\"head\":\"x\"}'",
+            "gh api -X DELETE repos/o/r/git/refs/heads/staging",
+            "gh api repos/o/r/git/refs/heads/main -X PATCH -f sha=abc",
+            "gh api repos/o/r/pulls/5 -X PATCH -f base=main",
+            "gh api repos/o/r/pulls -f base=main -f head=x",
+            "curl -X PUT https://git.example.com/api/v3/repos/o/r/pulls/5/merge",
+            "curl --request=PATCH https://git.example.com/api/v4/projects/1/merge_requests/2 -d target_branch=main",
+            "wget --method=PUT https://git.example.com/api/v3/repos/o/r/pulls/5/merge",
+            "gh api repos/o/r/branches/main/protection -X DELETE",
+            "gh api graphql -f query='mutation { mergePullRequest(input:{pullRequestId:\"x\"}) { clientMutationId } }'",
+            "gh api graphql -f query='mutation { updateRef(input:{refId:\"x\",oid:\"y\"}) { clientMutationId } }'",
+            "gh api graphql -f query='mutation { createRef(input:{}) { clientMutationId } }'",
+            "gh api graphql -f query='mutation { deleteRef(input:{}) { clientMutationId } }'",
+            "gh api graphql -f query='mutation { mergeBranch(input:{}) { clientMutationId } }'",
+            "curl -d '{\"query\":\"mutation { createCommitOnBranch(input:{}) { commit { oid } } }\"}' https://git.example.com/api/v3/graphql",
+            "gh api graphql -f query='mutation { archiveRepository(input:{}) { clientMutationId } }'",
+        ];
+        let ask = [
+            "gh api graphql -f query=@q.graphql",
+            "gh api graphql -F query=@q.graphql",
+            "gh api graphql -F query=@m.graphql",
+            "gh api graphql -f query=\"$Q\"",
+            "curl -X POST https://git.example.com/api/v3/graphql -d @body.json",
+            "gh api $EP -X POST",
+            "curl -X POST $URL -d x=1",
+            "gh api repos/o/r/pulls -X $M",
+        ];
+        for c in allow {
+            assert_eq!(cmd(c), Permission::Allow, "allow: {c}");
+        }
+        for c in deny {
+            assert_eq!(cmd(c), Permission::Deny, "deny: {c}");
+        }
+        for c in ask {
+            assert_eq!(cmd(c), Permission::Ask, "ask: {c}");
+        }
+    }
+
+    #[test]
+    fn round3_c_send_pack_substituted_refspecs_and_nested_git_commands() {
+        assert_eq!(cmd("git send-pack origin main"), Permission::Deny);
+        assert_eq!(cmd("git push origin $(echo main)"), Permission::Ask);
+        assert_eq!(cmd("git push origin \"$(printf main)\""), Permission::Ask);
+        for c in [
+            "git rebase -x 'gh pr merge 5' HEAD~2",
+            "git rebase --exec='git push origin main' HEAD~1",
+            "git rebase -i --exec 'git push --force origin kojo/a' HEAD~1",
+            "git bisect run gh pr merge 5",
+            "git submodule foreach gh pr merge 5",
+        ] {
+            assert_eq!(cmd(c), Permission::Deny, "{c}");
+        }
+        let mut deep = "gh pr merge 5".to_string();
+        for _ in 0..40 {
+            deep = format!("git bisect run {deep}");
+        }
+        assert_ne!(cmd(&deep), Permission::Allow, "too deep is never allow");
+    }
+
+    #[test]
+    fn round3_d_hidden_code_runners() {
+        for c in [
+            "gh alias set m 'pr merge'",
+            "gh alias import a.yml",
+            "gh extension install o/gh-x",
+            "ssh h 'gh pr merge 5'",
+            "script -c 'gh pr merge 5' /dev/null",
+            "env -S\"gh pr merge 5\"",
+            "env --split-string='gh pr merge 5'",
+        ] {
+            assert_eq!(cmd(c), Permission::Deny, "{c}");
+        }
+        for c in [
+            "awk 'BEGIN{system(\"x\")}'",
+            "gawk 'BEGIN{print \"y\" | \"sh\"}'",
+            "php -r 'system(\"x\");'",
+            "lua -e 'os.execute(\"x\")'",
+            "osascript -e 'do shell script \"x\"'",
+            "echo 'x' | at now",
+            "python3 -c 'import os; os.system(\"g\"+\"h pr merge 5\")'",
+            "python3 -c 'import subprocess; subprocess.run([\"\\x67h\",\"pr\",\"merge\",\"5\"])'",
+            "node -e 'require(\"child_process\").execSync(String.fromCharCode(103,104))'",
+            "su -c 'ls'",
+            "script -c ls /dev/null",
+            "shopt -s expand_aliases",
+        ] {
+            assert_eq!(cmd(c), Permission::Ask, "{c}");
+        }
+        for ok in [
+            "awk '{print $1}' f.txt",
+            "python3 -c 'print(1+2)'",
+            "gh alias list",
+            "gh extension list",
+        ] {
+            assert_eq!(cmd(ok), Permission::Allow, "{ok}");
+        }
+    }
+
+    #[test]
+    fn round3_e_pr_bases() {
+        for c in [
+            "gh pr create --base $B --title x",
+            "gh pr create --base ${B:-main} --title x",
+            "gh pr create --title x",
+        ] {
+            assert_eq!(cmd(c), Permission::Ask, "{c}");
+        }
+        for c in [
+            "glab mr update 5 --target-branch main",
+            "gh api repos/o/r/pulls/5 -X PATCH -f base=main",
+            "hub pull-request -b main",
+            "gh pr edit 5 --base master",
+        ] {
+            assert_eq!(cmd(c), Permission::Deny, "{c}");
+        }
+    }
+
+    #[test]
+    fn round3_f_paths_outputs_and_every_input_leaf() {
+        for c in [
+            "echo x > .gitmodules",
+            "echo '* filter=x' >> .gitattributes",
+            "git log --output=.github/workflows/ci.yml",
+            "git archive -o .github/workflows/x.zip HEAD",
+            "git clone --config core.hooksPath=/tmp/h https://example.com/r",
+        ] {
+            assert_eq!(cmd(c), Permission::Deny, "{c}");
+        }
+        assert_eq!(file(".gitmodules"), Permission::Deny);
+        assert_eq!(file(".gitattributes"), Permission::Deny);
+        assert_eq!(cmd("echo x > CODEOWNERS"), Permission::Ask);
+        assert_eq!(file("CODEOWNERS"), Permission::Ask);
+        assert_eq!(
+            raw(json!({"tool_input": {"command": ["gh", "pr", "merge", "5"]}})),
+            Permission::Deny
+        );
+        assert_eq!(
+            raw(json!({"tool_input": {"args": ["git", "push", "origin", "main"]}})),
+            Permission::Deny
+        );
+        assert_eq!(
+            raw(json!({"tool_input": {"cmd": "gh pr merge 5"}})),
+            Permission::Deny
+        );
+        assert_eq!(
+            raw(json!({"tool_input": {"steps": [{"run": "gh pr merge 5"}]}})),
+            Permission::Deny
+        );
+        assert_eq!(
+            raw(json!({"tool_input": {"command": 5}})),
+            Permission::Allow
+        );
+        assert_eq!(
+            raw(json!({"tool_input": {"target_path": ".github/workflows/ci.yml"}})),
+            Permission::Deny
+        );
+        assert_eq!(
+            raw(json!({"tool_input": {"file_path": "docs/a.md", "content": "gh pr merge 5"}})),
+            Permission::Allow,
+            "file bodies are not commands"
+        );
+    }
+
+    #[test]
+    fn round3_f1_newlines_separate_and_backslash_newline_continues() {
+        for c in [
+            "gh pr \\\nmerge 5",
+            "git push origin HEAD:\\\nmain",
+            "true\nrm -rf .github/workflows",
+            "cd .github\nrm -rf workflows",
+        ] {
+            assert_eq!(cmd(c), Permission::Deny, "{c:?}");
+        }
+    }
+
+    #[test]
+    fn round3_f2_redirect_targets_and_braces_ask() {
+        for c in [
+            "D=.github; echo x > $D/workflows/ci.yml",
+            "echo x > .githu*/workflows/ci.yml",
+            "echo x > .git{hub,x}/workflows/ci.yml",
+            "cp x .git{hub,x}/workflows/ci.yml",
+        ] {
+            assert_ne!(cmd(c), Permission::Allow, "{c}");
+        }
+        assert_eq!(cmd("echo x > .githu*/workflows/ci.yml"), Permission::Ask);
+        assert_eq!(cmd("cp x .git{hub,x}/workflows/ci.yml"), Permission::Ask);
+        assert_eq!(cmd("echo x > out/{a,b}.txt"), Permission::Ask);
+        assert_eq!(cmd("echo x > out/a.txt"), Permission::Allow);
     }
 }

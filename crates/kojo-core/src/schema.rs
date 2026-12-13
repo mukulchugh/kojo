@@ -169,11 +169,23 @@ pub fn shown(s: &str) -> String {
     out
 }
 
-/// A config key as printed in a message. Anything that is not a short plain name is hidden,
+/// A config key as printed in a message. Anything that is not a short (24 or fewer) plain name, or that holds a secret shape anywhere, is hidden,
 /// because a key can carry a value that no pattern recognizes.
+/// The secret shapes without their left-edge anchor, for key names (`xsk-...` is still hidden).
+fn loose_secret_rx() -> &'static Vec<Regex> {
+    static R: OnceLock<Vec<Regex>> = OnceLock::new();
+    R.get_or_init(|| {
+        SECRET_PATTERNS
+            .iter()
+            .map(|(p, _)| Regex::new(&p.replace("(^|[^A-Za-z0-9])", "")).expect("static regex"))
+            .collect()
+    })
+}
+
 fn key_label(k: &str) -> String {
     let plain = !k.is_empty()
-        && k.chars().count() <= 48
+        && k.chars().count() <= 24
+        && !loose_secret_rx().iter().any(|r| r.is_match(k))
         && k.chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-' | '@' | '/'));
     if plain && secret_problem(k).is_none() {
@@ -269,6 +281,9 @@ fn structured_command_problem(c: &crate::shell::SimpleCmd) -> Option<&'static st
             Some("merge") => return Some("git merge"),
             _ => {}
         }
+    }
+    if crate::shell::host_write_problem(c).is_some() {
+        return Some("a git host API write (or one the guard cannot read)");
     }
     crate::shell::merge_problem(c)
 }
@@ -952,5 +967,14 @@ mod tests {
             format!("{errs:?}").contains("bogusKey"),
             "plain names stay readable"
         );
+    }
+
+    #[test]
+    fn key_labels_hide_glued_secrets_and_long_names() {
+        let glued = format!("x{}-{}", "sk", "A1b2C3d4E5f6G7h8J9k0");
+        assert_eq!(key_label(&glued), "<redacted key>");
+        assert_eq!(key_label(&"a".repeat(25)), "<redacted key>");
+        assert_eq!(key_label(&"a".repeat(24)), "a".repeat(24));
+        assert_eq!(key_label("adapters.queue"), "adapters.queue");
     }
 }

@@ -141,6 +141,7 @@ pub fn verify_lock(p: &Plugin) -> Vec<String> {
         }
     }
     let hex64 = Regex::new("^[0-9a-f]{64}$").expect("static regex");
+    probs.extend(verify_harness_pins(p, &lock, &hex64));
     for n in have.iter().filter(|n| pinned.contains_key(*n)) {
         let e = &pinned[n];
         let want = e.get("sha256").and_then(Value::as_str).unwrap_or("");
@@ -157,6 +158,132 @@ pub fn verify_lock(p: &Plugin) -> Vec<String> {
         }
     }
     probs
+}
+
+/// `harness/*.yaml` file names, sorted.
+pub fn harness_files(p: &Plugin) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(p.root.join("harness"))
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| e.path().is_file())
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .filter(|n| n.ends_with(".yaml") || n.ends_with(".yml"))
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+/// sha256 of one harness file.
+pub fn harness_hash(p: &Plugin, name: &str) -> Option<String> {
+    std::fs::read(p.root.join("harness").join(name))
+        .ok()
+        .map(|b| crate::gates::sha256_hex(&b))
+}
+
+/// Harness files are pinned like skills: `"harness": {"<file>": {"sha256": "<hex>"}}`.
+fn verify_harness_pins(p: &Plugin, lock: &Value, hex64: &Regex) -> Vec<String> {
+    let files = harness_files(p);
+    let empty = Map::new();
+    let pinned = lock
+        .get("harness")
+        .and_then(Value::as_object)
+        .unwrap_or(&empty);
+    let mut probs = Vec::new();
+    for f in &files {
+        let Some(want) = pinned
+            .get(f)
+            .and_then(|e| e.get("sha256"))
+            .and_then(Value::as_str)
+        else {
+            probs.push(format!("harness/{f} is not pinned in skills.lock.json"));
+            continue;
+        };
+        if !hex64.is_match(want) {
+            probs.push(format!("harness/{f}: sha256 is not 64 hex chars"));
+        } else if harness_hash(p, f).as_deref() != Some(want) {
+            probs.push(format!(
+                "harness/{f}: file hash does not match skills.lock.json"
+            ));
+        }
+    }
+    for f in pinned.keys() {
+        if !files.contains(f) {
+            probs.push(format!("skills.lock.json pins missing harness/{f}"));
+        }
+    }
+    probs
+}
+
+/// Top-level keys a harness file may carry.
+const HARNESS_KEYS: [&str; 5] = [
+    "harness",
+    "version",
+    "install_target",
+    "link_target",
+    "skills",
+];
+/// Per-skill control keys the installer understands. Anything else is rejected.
+const CONTROL_KEYS: [&str; 9] = [
+    "menus",
+    "invocation",
+    "tools",
+    "fresh_context",
+    "allowed-tools",
+    "disable-model-invocation",
+    "context",
+    "allow_implicit_invocation",
+    "sandbox",
+];
+
+/// Why a harness file is not acceptable, if it is not: unknown top-level or control keys,
+/// or skills the lock does not pin.
+fn harness_problem(h: &Value, lock: &Value) -> Option<String> {
+    let top = h.as_object()?;
+    if let Some(k) = top.keys().find(|k| !HARNESS_KEYS.contains(&k.as_str())) {
+        return Some(format!("unknown harness key {k}"));
+    }
+    let pinned = lock.get("skills").and_then(Value::as_object);
+    if let Some(skills) = top.get("skills").and_then(Value::as_object) {
+        for (n, ctl) in skills {
+            if !pinned.is_some_and(|m| m.contains_key(n)) {
+                return Some(format!("skill {n} is not pinned in skills.lock.json"));
+            }
+            let Some(ctl) = ctl.as_object() else {
+                return Some(format!("skill {n} controls must be a map"));
+            };
+            if let Some(k) = ctl.keys().find(|k| !CONTROL_KEYS.contains(&k.as_str())) {
+                return Some(format!("skill {n} has an unknown control key {k}"));
+            }
+        }
+    }
+    None
+}
+
+/// A harness install_target is accepted only as a home-relative skills folder:
+/// `~/<dirs>/skills`, no .. segments, and it must stay under the home folder.
+fn safe_target(t: &str) -> Result<PathBuf, String> {
+    let rest = t
+        .strip_prefix("~/")
+        .ok_or_else(|| format!("install_target {t} must start with ~/"))?;
+    if rest
+        .split('/')
+        .any(|s| s == ".." || s == "." || s.is_empty())
+    {
+        return Err(format!(
+            "install_target {t} must not contain empty, . or .. segments"
+        ));
+    }
+    if !rest.split('/').next_back().is_some_and(|s| s == "skills") {
+        return Err(format!("install_target {t} must end in a skills folder"));
+    }
+    let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
+    let p = PathBuf::from(&home).join(rest);
+    if !p.starts_with(&home) {
+        return Err(format!("install_target {t} leaves the home folder"));
+    }
+    Ok(p)
 }
 
 fn scalar(v: &str) -> Value {
@@ -222,13 +349,6 @@ pub fn load_yaml(text: &str) -> Result<Value, String> {
         }
     }
     Ok(Value::Object(root))
-}
-
-fn expand_home(p: &str) -> PathBuf {
-    match (p.strip_prefix("~/"), std::env::var_os("HOME")) {
-        (Some(rest), Some(h)) => PathBuf::from(h).join(rest),
-        _ => PathBuf::from(p),
-    }
 }
 
 fn copy_dir(src: &Path, dst: &Path) -> std::io::Result<()> {
@@ -352,6 +472,11 @@ pub fn install(p: &Plugin, harness: &str, target: Option<&Path>, dry: bool) -> R
     } else {
         None
     };
+    if let Some(prob) = hcfg.as_ref().and_then(|h| harness_problem(h, &lock)) {
+        r.out(format!("STOP  {}: {prob}", hfile.display()));
+        r.fix("only pinned skills and known control keys are allowed; the owner changes harness files in a reviewed PR and re-pins skills.lock.json");
+        return r.done(2);
+    }
     let controls: Vec<(String, Map<String, Value>)> = match hcfg
         .as_ref()
         .and_then(|h| h.get("skills"))
@@ -366,26 +491,32 @@ pub fn install(p: &Plugin, harness: &str, target: Option<&Path>, dry: bool) -> R
             .map(|n| (n, Map::new()))
             .collect(),
     };
-    let tgt = match target {
-        Some(t) => t.to_path_buf(),
-        None => match hcfg
-            .as_ref()
-            .and_then(|h| h.get("install_target"))
-            .and_then(Value::as_str)
-            .map(String::from)
-            .or_else(|| default_target(harness))
-        {
-            Some(t) => expand_home(&t),
-            None => {
-                r.out(format!(
-                    "STOP  no default install folder for harness {harness}"
-                ));
+    let from_harness = hcfg
+        .as_ref()
+        .and_then(|h| h.get("install_target"))
+        .and_then(Value::as_str)
+        .map(String::from);
+    let tgt = match (target, from_harness, default_target(harness)) {
+        (Some(t), _, _) => t.to_path_buf(),
+        (None, Some(t), _) | (None, None, Some(t)) => match safe_target(&t) {
+            Ok(p) => p,
+            Err(e) => {
+                r.out(format!("STOP  {e}"));
                 r.fix(format!(
                     "rerun with --target <skills folder your {harness} runtime reads>"
                 ));
                 return r.done(2);
             }
         },
+        (None, None, None) => {
+            r.out(format!(
+                "STOP  no default install folder for harness {harness}"
+            ));
+            r.fix(format!(
+                "rerun with --target <skills folder your {harness} runtime reads>"
+            ));
+            return r.done(2);
+        }
     };
     let manifest = tgt.join(".kojo-installed.json");
     let owned: Vec<String> = std::fs::read_to_string(&manifest)
@@ -530,6 +661,81 @@ mod tests {
             install(&p, "custom", Some(t.path()), false).code,
             EXIT_FOREIGN
         );
+    }
+
+    fn pin_harness(p: &Plugin, name: &str, body: &str) {
+        std::fs::create_dir_all(p.root.join("harness")).unwrap();
+        std::fs::write(p.root.join("harness").join(name), body).unwrap();
+        let mut lock: Value =
+            serde_json::from_str(&std::fs::read_to_string(p.lock_path()).unwrap()).unwrap();
+        lock["harness"][name] = json!({"sha256": harness_hash(p, name).unwrap()});
+        std::fs::write(p.lock_path(), lock.to_string()).unwrap();
+    }
+
+    #[test]
+    fn harness_files_are_pinned() {
+        let (_d, p) = fake_plugin();
+        std::fs::create_dir_all(p.root.join("harness")).unwrap();
+        std::fs::write(p.root.join("harness/x.yaml"), "harness: x\n").unwrap();
+        assert!(verify_lock(&p).iter().any(|e| e.contains("not pinned")));
+        pin_harness(&p, "x.yaml", "harness: x\n");
+        assert!(verify_lock(&p).is_empty(), "{:?}", verify_lock(&p));
+        std::fs::write(
+            p.root.join("harness/x.yaml"),
+            "harness: x\ninstall_target: /etc\n",
+        )
+        .unwrap();
+        assert!(verify_lock(&p).iter().any(|e| e.contains("does not match")));
+    }
+
+    #[test]
+    fn harness_target_and_controls_are_restricted() {
+        let (_d, p) = fake_plugin();
+        pin_harness(
+            &p,
+            "x.yaml",
+            "harness: x\ninstall_target: /etc/evil\nskills:\n  demo:\n    menus: [M]\n",
+        );
+        assert_eq!(
+            install(&p, "x", None, true).code,
+            2,
+            "absolute target refused"
+        );
+        pin_harness(
+            &p,
+            "x.yaml",
+            "harness: x\ninstall_target: ~/../../etc/skills\n",
+        );
+        assert_eq!(install(&p, "x", None, true).code, 2, ".. target refused");
+        pin_harness(
+            &p,
+            "x.yaml",
+            "harness: x\nskills:\n  demo:\n    run_script: [x]\n",
+        );
+        let t = tempfile::tempdir().unwrap();
+        assert_eq!(
+            install(&p, "x", Some(t.path()), true).code,
+            2,
+            "unknown control key refused"
+        );
+        pin_harness(
+            &p,
+            "x.yaml",
+            "harness: x\nskills:\n  ../escape:\n    menus: [M]\n",
+        );
+        assert_eq!(
+            install(&p, "x", Some(t.path()), true).code,
+            2,
+            "unpinned skill refused"
+        );
+        pin_harness(
+            &p,
+            "x.yaml",
+            "harness: x\nskills:\n  demo:\n    menus: [M]\n    tools: [Read]\n",
+        );
+        assert_eq!(install(&p, "x", Some(t.path()), true).code, 0);
+        assert!(safe_target("~/.agents/skills").is_ok());
+        assert!(safe_target("~/.ssh").is_err());
     }
 
     #[test]

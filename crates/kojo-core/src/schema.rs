@@ -33,23 +33,81 @@ pub fn starter() -> Value {
 }
 
 const FORBIDDEN_COMMAND: [(&str, &str); 7] = [
-    (r"\bgit\s+(-\S+\s+)*(push|tag)\b", "git push or tag"),
-    (r"\bgh\s+pr\s+merge\b", "a CLI PR merge"),
-    (r"\b(gh|glab)\s+api\b[^|;&]*\bmerge\b", "an API merge"),
-    (r"--no-verify\b", "--no-verify"),
-    (r"\bgit\s+merge\b", "git merge"),
-    (r"--force(-with-lease)?\b", "force flag"),
-    (r"\bcurl\b[^|;&]*\|\s*(ba|z)?sh\b", "pipe to shell"),
+    (
+        r"(^|[^A-Za-z0-9_-])git\s+(-\S+\s+)*(push|tag)([^A-Za-z0-9_-]|$)",
+        "git push or tag",
+    ),
+    (
+        r"(^|[^A-Za-z0-9_-])gh\s+pr\s+merge([^A-Za-z0-9_-]|$)",
+        "a CLI PR merge",
+    ),
+    (
+        r"(^|[^A-Za-z0-9_-])(gh|glab)\s+api([^A-Za-z0-9_-][^|;&]*)?merge",
+        "an API merge",
+    ),
+    (r"--no-verify([^A-Za-z0-9_-]|$)", "--no-verify"),
+    (
+        r"(^|[^A-Za-z0-9_-])git\s+merge([^A-Za-z0-9_-]|$)",
+        "git merge",
+    ),
+    (r"--force(-with-lease)?([^A-Za-z0-9_-]|$)", "force flag"),
+    (
+        r"(^|[^A-Za-z0-9_-])curl([^A-Za-z0-9_-][^|;&]*)?\|\s*(ba|z)?sh([^A-Za-z0-9_-]|$)",
+        "pipe to shell",
+    ),
 ];
 
-const SECRET_PATTERNS: [(&str, &str); 7] = [
-    (r"\bsk-[A-Za-z0-9_-]{16,}", "API key (sk-)"),
-    (r"\bwhsec_[A-Za-z0-9]{8,}", "webhook secret (whsec_)"),
-    (r"\bgh[pousr]_[A-Za-z0-9]{20,}", "VCS token"),
-    (r"\bxox[abprs]-[A-Za-z0-9-]{10,}", "chat token"),
-    (r"\bAKIA[0-9A-Z]{16}\b", "cloud access key"),
+/// Secret shapes. No word-boundary escapes: the left edge is "start or a non-alphanumeric",
+/// so a token glued to an underscore or a dash is still caught.
+const SECRET_PATTERNS: [(&str, &str); 15] = [
+    (r"(^|[^A-Za-z0-9])sk-[A-Za-z0-9_-]{16,}", "API key (sk-)"),
     (
-        r"(postgres(ql)?|mysql|mongodb(\+srv)?|redis)://[^\s/:@]+:[^\s/@]+@",
+        r"(^|[^A-Za-z0-9])[sr]k_(live|test)_[A-Za-z0-9]{10,}",
+        "payment API key",
+    ),
+    (
+        r"(^|[^A-Za-z0-9])whsec_[A-Za-z0-9]{8,}",
+        "webhook secret (whsec_)",
+    ),
+    (r"(^|[^A-Za-z0-9])gh[pousr]_[A-Za-z0-9]{20,}", "VCS token"),
+    (
+        r"(^|[^A-Za-z0-9])github_pat_[A-Za-z0-9_]{20,}",
+        "VCS fine-grained token",
+    ),
+    (
+        r"(^|[^A-Za-z0-9])glpat-[A-Za-z0-9_-]{20,}",
+        "VCS token (glpat-)",
+    ),
+    (
+        r"(^|[^A-Za-z0-9])xox[abprs]-[A-Za-z0-9-]{10,}",
+        "chat token",
+    ),
+    (
+        r"hooks\.slack\.com/(services|workflows|triggers)/[A-Za-z0-9/_-]{16,}",
+        "chat webhook URL",
+    ),
+    (
+        r"(^|[^A-Za-z0-9])(AKIA|ASIA)[0-9A-Z]{16}([^A-Za-z0-9]|$)",
+        "cloud access key",
+    ),
+    (
+        r"(^|[^A-Za-z0-9])AIza[0-9A-Za-z_-]{35}",
+        "cloud API key (AIza)",
+    ),
+    (
+        r"(^|[^A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}",
+        "JWT",
+    ),
+    (
+        r"(^|[^A-Za-z0-9])[Bb][Ee][Aa][Rr][Ee][Rr]\s+[A-Za-z0-9._~+/=-]{16,}",
+        "bearer token",
+    ),
+    (
+        r"(^|[^A-Za-z0-9])npm_[A-Za-z0-9]{30,}",
+        "package registry token",
+    ),
+    (
+        r"(postgres(ql)?|mysql|mongodb(\+srv)?|redis|amqps?)://[^\s/:@]+:[^\s/@]+@",
         "URL with password",
     ),
     (r"-----BEGIN [A-Z ]*PRIVATE KEY-----", "private key"),
@@ -79,8 +137,95 @@ pub fn secret_problem(s: &str) -> Option<&'static str> {
         .map(|(_, l)| *l)
 }
 
-/// Why a gate command is unsafe, if it is.
+/// A string safe to print in a message: secrets redacted, long values cut.
+pub fn shown(s: &str) -> String {
+    if let Some(l) = secret_problem(s) {
+        return format!("<redacted {l}>");
+    }
+    let mut out: String = s.chars().take(80).collect();
+    if s.chars().count() > 80 {
+        out.push_str("...");
+    }
+    out
+}
+
+fn shown_v(v: &Value) -> String {
+    match v {
+        Value::String(s) => format!("\"{}\"", shown(s)),
+        other => shown(&js(other)),
+    }
+}
+
+/// Every string value and object key in `v` that looks like a secret: (path, label).
+pub fn secret_scan(v: &Value, path: &str, out: &mut Vec<(String, &'static str)>) {
+    match v {
+        Value::String(s) => {
+            if let Some(l) = secret_problem(s) {
+                out.push((path.to_string(), l));
+            }
+        }
+        Value::Array(a) => {
+            for (i, it) in a.iter().enumerate() {
+                secret_scan(it, &format!("{path}[{i}]"), out);
+            }
+        }
+        Value::Object(o) => {
+            for (k, it) in o {
+                if let Some(l) = secret_problem(k) {
+                    out.push((format!("{path}.<redacted key>"), l));
+                    secret_scan(it, &format!("{path}.<redacted key>"), out);
+                } else {
+                    secret_scan(it, &format!("{path}.{k}"), out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Why one parsed command is unsafe as a gate command, if it is.
+fn structured_command_problem(c: &crate::shell::SimpleCmd) -> Option<&'static str> {
+    if c.name() == "<too-deep>" || c.name() == "<too-long>" {
+        return Some("a command too nested or too long to check");
+    }
+    if c.argv
+        .iter()
+        .any(|w| w == "--no-verify" || w.starts_with("--no-verify="))
+    {
+        return Some("--no-verify");
+    }
+    if c.argv.iter().any(|w| w.starts_with("--force")) {
+        return Some("force flag");
+    }
+    if c.name() == "git" {
+        let g = crate::shell::git_call(&c.argv);
+        if g.configs
+            .iter()
+            .any(|k| k.to_ascii_lowercase().starts_with("core.hookspath"))
+        {
+            return Some("a git hooks override");
+        }
+        match g.sub.as_deref() {
+            Some("push") | Some("tag") => return Some("git push or tag"),
+            Some("merge") => return Some("git merge"),
+            _ => {}
+        }
+    }
+    crate::shell::merge_problem(c)
+}
+
+/// Why a gate command is unsafe, if it is. The command is split shell-style first (git
+/// global options such as -C and -c are skipped, nested commands are followed), then the
+/// raw pattern rules run too.
 pub fn command_problem(c: &str) -> Option<String> {
+    if let Some(l) = crate::shell::parse(c)
+        .iter()
+        .find_map(structured_command_problem)
+    {
+        return Some(format!(
+            "contains {l} (Kojo never pushes, merges, tags or skips hooks from a gate command)"
+        ));
+    }
     if let Some((_, l)) = forbidden_rx().iter().find(|(r, _)| r.is_match(c)) {
         return Some(format!(
             "contains {l} (Kojo never pushes, merges, tags or skips hooks from a gate command)"
@@ -228,7 +373,7 @@ impl<'a> Validator<'a> {
                 } else {
                     errs.push(Diag::error(
                         path,
-                        format!("must be {}, got {}", js(c), js(inst)),
+                        format!("must be {}, got {}", js(c), shown_v(inst)),
                         format!("set {path} to {}", js(c)),
                     ));
                 }
@@ -241,14 +386,14 @@ impl<'a> Validator<'a> {
                     .iter()
                     .map(|e| e.as_str().map(String::from).unwrap_or_else(|| js(e)))
                     .collect();
-                let word = inst.as_str().map(String::from).unwrap_or_else(|| js(inst));
+                let word = inst.as_str().map(shown).unwrap_or_else(|| shown_v(inst));
                 let hint = closest(&word, names.iter().map(String::as_str))
                     .map(|c| format!(" (closest: \"{c}\")"))
                     .unwrap_or_default();
                 let all: Vec<String> = en.iter().map(js).collect();
                 errs.push(Diag::error(
                     path,
-                    format!("{} is not allowed", js(inst)),
+                    format!("{} is not allowed", shown_v(inst)),
                     format!("set {path} to one of {}{hint}", all.join(", ")),
                 ));
                 return;
@@ -324,7 +469,7 @@ impl<'a> Validator<'a> {
             if !self.rx_match(p, s) {
                 errs.push(Diag::error(
                     path,
-                    format!("\"{s}\" does not match the required pattern"),
+                    format!("\"{}\" does not match the required pattern", shown(s)),
                     format!("change {path} to match {p}"),
                 ));
             }
@@ -333,7 +478,7 @@ impl<'a> Validator<'a> {
         if flag("x-kojo-relpath") && has_dotdot(s) {
             errs.push(Diag::error(
                 path,
-                format!("\"{s}\" climbs out of the repo (..)"),
+                format!("\"{}\" climbs out of the repo (..)", shown(s)),
                 format!("make {path} a path inside the repo, no .. segments"),
             ));
         }
@@ -341,7 +486,7 @@ impl<'a> Validator<'a> {
             if let Some(p) = glob_problem(s) {
                 errs.push(Diag::error(
                     path,
-                    format!("bad glob \"{s}\": {p}"),
+                    format!("bad glob \"{}\": {p}", shown(s)),
                     format!(
                         "rewrite {path} as a valid repo-relative glob, for example src/**/*.ts"
                     ),
@@ -352,7 +497,7 @@ impl<'a> Validator<'a> {
             if let Some(p) = regex_problem(s) {
                 errs.push(Diag::error(
                     path,
-                    format!("bad regex \"{s}\": {p}"),
+                    format!("bad regex \"{}\": {p}", shown(s)),
                     format!("rewrite {path} as a portable regex (RE2 syntax)"),
                 ));
             }
@@ -470,12 +615,25 @@ impl<'a> Validator<'a> {
             .and_then(|p| p.get("pattern"))
             .and_then(Value::as_str);
         for (k, v) in o {
-            let sp = format!("{path}.{k}");
+            let key_secret = secret_problem(k);
+            let ks = shown(k);
+            let sp = if key_secret.is_some() {
+                format!("{path}.<redacted key>")
+            } else {
+                format!("{path}.{k}")
+            };
+            if let Some(l) = key_secret {
+                errs.push(Diag::error(
+                    &sp,
+                    format!("key name looks like a secret ({l})"),
+                    format!("rename the key under {path}. Store only env var NAMES, never values"),
+                ));
+            }
             if let Some(p) = pn {
                 if !self.rx_match(p, k) {
                     errs.push(Diag::error(
                         &sp,
-                        format!("key name \"{k}\" is not allowed"),
+                        format!("key name \"{ks}\" is not allowed"),
                         format!("rename the key to match {p}"),
                     ));
                 }
@@ -484,15 +642,15 @@ impl<'a> Validator<'a> {
                 self.validate(v, ps, &sp, errs);
             } else if ap == Some(&Value::Bool(false)) {
                 let mut keys: Vec<&str> = props.keys().map(String::as_str).collect();
-                let hint = closest(k, keys.iter().copied())
+                let hint = closest(&ks, keys.iter().copied())
                     .map(|c| format!(" Did you mean \"{c}\"?"))
                     .unwrap_or_default();
                 keys.sort_unstable();
                 errs.push(Diag::error(
                     &sp,
-                    format!("unknown key \"{k}\".{hint}"),
+                    format!("unknown key \"{ks}\".{hint}"),
                     format!(
-                        "remove \"{k}\" or fix the spelling. Allowed keys here: {}",
+                        "remove \"{ks}\" or fix the spelling. Allowed keys here: {}",
                         keys.join(", ")
                     ),
                 ));
@@ -576,6 +734,88 @@ mod tests {
         assert!(regex_problem("(?=x)").is_some());
         assert!(regex_problem("(?i)x").is_some());
         assert!(regex_problem("^[A-Z]+-[0-9]+$").is_none());
+    }
+
+    #[test]
+    fn gate_commands_are_tokenized() {
+        for c in [
+            "git -C . push origin x",
+            "git -c a=b push",
+            "git -C sub tag v1",
+            "/usr/bin/git merge x",
+            "bash -c 'git push'",
+            "npm test && $(git push)",
+            "gh api -X PUT repos/o/r/pulls/1/merge",
+            "curl -X PUT https://h/repos/o/r/pulls/1/merge",
+            "gh api graphql -F query=@q.graphql",
+            "git commit --no-verify",
+            "git -c core.hooksPath=/x commit",
+        ] {
+            assert!(command_problem(c).is_some(), "{c}");
+        }
+        for c in [
+            "npm test",
+            "cargo test --workspace",
+            "git diff --stat",
+            "npx tsc --noEmit",
+        ] {
+            assert!(command_problem(c).is_none(), "{c}");
+        }
+    }
+
+    #[test]
+    fn more_secret_shapes_and_edges() {
+        let samples = [
+            format!("AIza{}", "B".repeat(35)),
+            format!("sk_{}_{}", "live", "C".repeat(24)),
+            format!("rk_{}_{}", "live", "C".repeat(24)),
+            format!("github_{}_{}", "pat", "D".repeat(30)),
+            format!("AS{}{}", "IA", "E".repeat(16)),
+            format!(
+                "eyJ{}.eyJ{}.{}",
+                "a".repeat(12),
+                "b".repeat(12),
+                "c".repeat(12)
+            ),
+            format!(
+                "https://hooks.{}.com/services/{}",
+                "slack",
+                "T0/B0/".repeat(4)
+            ),
+            format!("Authorization: Bearer {}", "f".repeat(24)),
+            format!("x_gh{}_{}", "p", "a".repeat(26)),
+            format!("id-AK{}{}", "IA", "G".repeat(16)),
+        ];
+        for s in &samples {
+            assert!(secret_problem(s).is_some(), "{s}");
+            assert!(shown(s).starts_with("<redacted"), "{s}");
+        }
+        assert!(secret_problem("Bearer ${TOKEN}").is_none());
+    }
+
+    #[test]
+    fn diag_messages_never_echo_secrets() {
+        let fake = format!("gh{}_{}", "p", "a".repeat(26));
+        let s = json!({"type":"object","properties":{"g":{"type":"string","x-kojo-glob":true},"e":{"enum":["a"]}},"additionalProperties":false});
+        let v = Validator::new(&s);
+        let mut errs = Vec::new();
+        let mut inst = json!({"g": format!("/{fake}"), "e": fake.clone()});
+        inst[fake.as_str()] = json!(1);
+        v.validate(&inst, &s, "$", &mut errs);
+        assert!(errs.len() >= 3, "{errs:?}");
+        for e in &errs {
+            assert!(
+                !e.msg.contains(&fake) && !e.fix.contains(&fake) && !e.path.contains(&fake),
+                "{e:?}"
+            );
+        }
+        let mut hits = Vec::new();
+        secret_scan(
+            &json!({"notes": [fake.clone()], fake.clone(): "x"}),
+            "$",
+            &mut hits,
+        );
+        assert_eq!(hits.len(), 2, "{hits:?}");
     }
 
     #[test]

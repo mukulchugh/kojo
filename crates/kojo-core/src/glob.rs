@@ -43,6 +43,9 @@ pub fn glob_problem(g: &str) -> Option<&'static str> {
     if depth != 0 {
         return Some("unbalanced braces");
     }
+    if let Some(p) = brace_limit_problem(g) {
+        return Some(p);
+    }
     let mut in_cls = false;
     for ch in g.chars() {
         if ch == '[' && !in_cls {
@@ -75,13 +78,79 @@ pub fn glob_problem(g: &str) -> Option<&'static str> {
     None
 }
 
+/// Most alternatives one glob may expand to.
+pub const MAX_BRACE_EXPANSIONS: u64 = 256;
+/// Deepest brace nesting allowed.
+pub const MAX_BRACE_DEPTH: usize = 3;
+/// Most brace groups in one glob.
+pub const MAX_BRACE_GROUPS: usize = 16;
+
+/// (groups, deepest nesting, expansions) of a glob's braces, counted without expanding.
+/// Expansions saturate, so a hostile glob costs linear time.
+pub fn brace_stats(g: &str) -> (usize, usize, u64) {
+    fn seq(b: &[u8], i: &mut usize, depth: usize, groups: &mut usize, maxd: &mut usize) -> u64 {
+        let mut prod: u64 = 1;
+        while *i < b.len() {
+            match b[*i] {
+                b'{' => {
+                    *i += 1;
+                    *groups += 1;
+                    *maxd = (*maxd).max(depth + 1);
+                    let mut sum: u64 = 0;
+                    loop {
+                        sum = sum.saturating_add(seq(b, i, depth + 1, groups, maxd));
+                        if *i < b.len() && b[*i] == b',' {
+                            *i += 1;
+                            continue;
+                        }
+                        if *i < b.len() && b[*i] == b'}' {
+                            *i += 1;
+                        }
+                        break;
+                    }
+                    prod = prod.saturating_mul(sum.max(1));
+                }
+                b',' | b'}' if depth > 0 => return prod,
+                _ => *i += 1,
+            }
+        }
+        prod
+    }
+    let (mut groups, mut maxd, mut i) = (0, 0, 0);
+    let n = seq(g.as_bytes(), &mut i, 0, &mut groups, &mut maxd);
+    (groups, maxd, n)
+}
+
+/// Why a glob's braces are over the limits, or None.
+pub fn brace_limit_problem(g: &str) -> Option<&'static str> {
+    let (groups, depth, n) = brace_stats(g);
+    if groups > MAX_BRACE_GROUPS {
+        return Some("too many brace groups (max 16)");
+    }
+    if depth > MAX_BRACE_DEPTH {
+        return Some("braces nest too deep (max 3)");
+    }
+    if n > MAX_BRACE_EXPANSIONS {
+        return Some("braces expand to too many globs (max 256)");
+    }
+    None
+}
+
 /// True when any path segment is `..`.
 pub fn has_dotdot(p: &str) -> bool {
     p.split('/').any(|s| s == "..")
 }
 
 /// Expand the first innermost `{a,b}` group recursively: `src/*.{ts,tsx}` -> two globs.
+/// A glob over the brace limits is not expanded (it stays literal and matches nothing).
 pub fn expand_braces(g: &str) -> Vec<String> {
+    if brace_limit_problem(g).is_some() {
+        return vec![g.to_string()];
+    }
+    expand_unchecked(g)
+}
+
+fn expand_unchecked(g: &str) -> Vec<String> {
     let bytes = g.as_bytes();
     let mut open = None;
     for (i, &c) in bytes.iter().enumerate() {
@@ -92,7 +161,12 @@ pub fn expand_braces(g: &str) -> Vec<String> {
                 let inner = &g[o + 1..i];
                 let mut out = Vec::new();
                 for alt in inner.split(',') {
-                    out.extend(expand_braces(&format!("{}{}{}", &g[..o], alt, &g[i + 1..])));
+                    out.extend(expand_unchecked(&format!(
+                        "{}{}{}",
+                        &g[..o],
+                        alt,
+                        &g[i + 1..]
+                    )));
                 }
                 return out;
             }
@@ -247,5 +321,22 @@ mod tests {
     fn braces() {
         assert_eq!(expand_braces("a.{x,y}"), vec!["a.x", "a.y"]);
         assert_eq!(expand_braces("{a,b}/{c,d}").len(), 4);
+    }
+
+    #[test]
+    fn brace_bombs_are_rejected_fast() {
+        let bomb = "{a,b}".repeat(20);
+        let t = std::time::Instant::now();
+        assert!(glob_problem(&bomb).is_some());
+        assert_eq!(expand_braces(&bomb).len(), 1);
+        assert!(!GlobSet::new([bomb.as_str()]).is_match("aaaaaaaaaaaaaaaaaaaa"));
+        assert!(t.elapsed() < std::time::Duration::from_secs(1));
+        assert_eq!(brace_stats("{a,b}/{c,{d,e}}"), (3, 2, 6));
+        assert!(glob_problem("{a,{b,{c,{d,e}}}}").is_some(), "depth 4");
+        assert!(
+            glob_problem(&"{a,b,c,d}".repeat(5)).is_some(),
+            "1024 expansions"
+        );
+        assert_eq!(glob_problem("src/{a,b}/{c,d}.ts"), None);
     }
 }

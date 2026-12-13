@@ -22,7 +22,7 @@ use crate::baseline::tree_counts;
 use crate::config::{cget, KojoConfig};
 use crate::git::{git, git_ok};
 use crate::glob::GlobSet;
-use crate::protocol::PrSnapshot;
+use crate::protocol::{GateVerdict, PrSnapshot};
 use crate::report::Report;
 use regex::Regex;
 use serde_json::Value;
@@ -51,42 +51,125 @@ fn rx(cell: &'static OnceLock<Regex>, p: &str) -> &'static Regex {
     cell.get_or_init(|| Regex::new(p).expect("static regex"))
 }
 
-/// Where a gate runs and the repo config it reads (None when missing: gates fail closed).
+/// Where a gate runs and the repo config it reads.
+///
+/// `cfg` is the trusted config: `kojo.json` as committed at the merge-base of the base
+/// branch and HEAD, read with `git show`. A branch cannot loosen its own gates by editing
+/// `kojo.json`, because the working-tree copy is never read for gate rules. When it cannot be
+/// read, `cfg` is None and every gate that needs it fails closed.
+/// `local` is the working-tree copy, used only for names (branch prefix, team key, default
+/// base for the fresh and ready gates), never for a pass/fail rule.
 pub struct Ctx {
     pub root: PathBuf,
     pub cfg: Option<KojoConfig>,
+    pub local: Option<KojoConfig>,
+    /// The base ref `cfg` was read against.
+    pub base_ref: String,
+    cfg_err: Option<String>,
+}
+
+/// The base ref used when no --base is given: origin/staging first; when the trusted config
+/// there names another base branch, that branch. Without origin/staging, the working-tree
+/// default is used only if the config at its merge-base agrees.
+fn default_base(root: &Path, local: Option<&KojoConfig>) -> String {
+    let boot = "origin/staging".to_string();
+    if git_ok(root, &["rev-parse", "--verify", "--quiet", &boot]) {
+        return match trusted_config(root, &boot) {
+            Ok(c) if c.base_branch() != "staging" => format!("origin/{}", c.base_branch()),
+            _ => boot,
+        };
+    }
+    format!(
+        "origin/{}",
+        local
+            .map(|c| c.base_branch())
+            .unwrap_or_else(|| "staging".into())
+    )
+}
+
+/// `kojo.json` at the merge-base of `base` and HEAD. Never the working tree.
+pub fn trusted_config(root: &Path, base: &str) -> Result<KojoConfig, String> {
+    let mb = merge_base(root, base)?;
+    let short = &mb[..mb.len().min(12)];
+    let text = git(root, &["show", &format!("{mb}:{}", crate::CONFIG_NAME)]).map_err(|_| {
+        format!(
+            "no {} committed at the merge-base {short} of {base}",
+            crate::CONFIG_NAME
+        )
+    })?;
+    match serde_json::from_str::<Value>(&text) {
+        Ok(v) if v.is_object() => Ok(KojoConfig::from_value(v, root.join(crate::CONFIG_NAME))),
+        _ => Err(format!(
+            "{} at the merge-base {short} of {base} is not a JSON object",
+            crate::CONFIG_NAME
+        )),
+    }
 }
 
 impl Ctx {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        let root = root.into();
-        let cfg = crate::config::load(&root).ok();
-        Self { root, cfg }
+        Self::for_base(root, None)
     }
-    /// --base wins, then origin/<repo.defaultBaseBranch>, then origin/staging.
+    /// Context for a gate run against `base` (or the default base).
+    pub fn for_base(root: impl Into<PathBuf>, base: Option<&str>) -> Self {
+        let root = root.into();
+        let local = crate::config::load(&root).ok();
+        let base_ref = base
+            .map(String::from)
+            .unwrap_or_else(|| default_base(&root, local.as_ref()));
+        let (mut cfg, mut cfg_err) = match trusted_config(&root, &base_ref) {
+            Ok(c) => (Some(c), None),
+            Err(e) => (None, Some(e)),
+        };
+        if base.is_none() {
+            if let Some(c) = &cfg {
+                let want = format!("origin/{}", c.base_branch());
+                if want != base_ref {
+                    cfg_err = Some(format!(
+                        "the base kojo.json names {want}, but the gates ran against {base_ref}; pass --base"
+                    ));
+                    cfg = None;
+                }
+            }
+        }
+        Self {
+            root,
+            cfg,
+            local,
+            base_ref,
+            cfg_err,
+        }
+    }
+    /// --base wins, else the base the trusted config was read against.
     pub fn base(&self, given: Option<&str>) -> String {
-        given.map(String::from).unwrap_or_else(|| {
-            format!(
-                "origin/{}",
-                self.cfg
-                    .as_ref()
-                    .map(|c| c.base_branch())
-                    .unwrap_or_else(|| "staging".into())
-            )
-        })
+        given
+            .map(String::from)
+            .unwrap_or_else(|| self.base_ref.clone())
+    }
+    /// Config for names only (never pass/fail rules): trusted first, then the working tree.
+    pub fn names_cfg(&self) -> Option<&KojoConfig> {
+        self.cfg.as_ref().or(self.local.as_ref())
     }
     fn cfg_or_report(&self, label: &str, code: i32, why: &str) -> Result<&KojoConfig, Report> {
         match &self.cfg {
             Some(c) => Ok(c),
             None => {
-                let mut r = crate::config::load(&self.root).err().unwrap_or_default();
+                let mut r = Report::new();
                 r.out(format!(
-                    "{label} unknown: no readable kojo.json, so {why}. Unknown is never a pass."
+                    "{label} unknown: {}, so {why}. Gate rules come only from the kojo.json committed on the base. Unknown is never a pass.",
+                    self.cfg_err.as_deref().unwrap_or("no trusted kojo.json")
                 ));
+                r.fix("run: kojo init   (writes kojo.json), get it merged to the base branch, then rerun with --base <base>");
                 Err(r.done(code))
             }
         }
     }
+}
+
+/// Paths no config can unprotect: the repo config itself. A branch that deletes or edits
+/// kojo.json, or drops it from protectedPaths or tier0BlockedPaths, is caught anyway.
+fn always_protected(p: &str) -> bool {
+    p == crate::CONFIG_NAME
 }
 
 fn excluded(p: &str) -> bool {
@@ -102,12 +185,25 @@ fn merge_base(root: &Path, base: &str) -> Result<String, String> {
     git(root, &["merge-base", base, "HEAD"]).map(|s| s.trim().to_string())
 }
 
-/// (path, changed lines) between merge-base and HEAD.
+/// NUL-separated paths from a `git diff -z --name-only` style listing.
+fn nul_paths(out: &str) -> Vec<String> {
+    out.split('\0')
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+/// (path, changed lines) between merge-base and HEAD. Renames are split into a delete and
+/// an add (--no-renames), so a moved file is checked at both its old and its new path.
 pub fn changed(root: &Path, base: &str) -> Result<Vec<(String, u64)>, String> {
     let mb = merge_base(root, base)?;
-    let out = git(root, &["diff", "--numstat", &mb, "HEAD"])?;
+    let out = git(
+        root,
+        &["diff", "--numstat", "--no-renames", "-z", &mb, "HEAD"],
+    )?;
     Ok(out
-        .lines()
+        .split('\0')
+        .filter(|l| !l.is_empty())
         .filter_map(|l| {
             let p: Vec<&str> = l.splitn(3, '\t').collect();
             if p.len() != 3 {
@@ -123,6 +219,19 @@ pub fn changed(root: &Path, base: &str) -> Result<Vec<(String, u64)>, String> {
         .collect())
 }
 
+/// Every path touched between merge-base and the working tree (both sides of a rename),
+/// plus untracked files.
+pub fn touched(root: &Path, mb: &str) -> Result<BTreeSet<String>, String> {
+    let mut files: BTreeSet<String> = nul_paths(&git(
+        root,
+        &["diff", "--name-only", "--no-renames", "-z", mb],
+    )?)
+    .into_iter()
+    .collect();
+    files.extend(untracked(root)?);
+    Ok(files)
+}
+
 fn counted(rows: &[(String, u64)]) -> u64 {
     rows.iter()
         .filter(|(p, _)| !excluded(p))
@@ -133,7 +242,19 @@ fn counted(rows: &[(String, u64)]) -> u64 {
 /// (path, '+' or '-', line) between merge-base and the working tree.
 pub fn added_removed(root: &Path, base: &str) -> Result<Rows, String> {
     let mb = merge_base(root, base)?;
-    let out = git(root, &["diff", "-U0", "--no-color", &mb])?;
+    let out = git(
+        root,
+        &[
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "-U0",
+            "--no-color",
+            "--no-renames",
+            "--no-ext-diff",
+            &mb,
+        ],
+    )?;
     let mut cur: Option<String> = None;
     let mut rows = Vec::new();
     for line in out.lines() {
@@ -167,10 +288,10 @@ pub fn added_removed(root: &Path, base: &str) -> Result<Rows, String> {
 }
 
 fn untracked(root: &Path) -> Result<Vec<String>, String> {
-    Ok(git(root, &["ls-files", "--others", "--exclude-standard"])?
-        .lines()
-        .map(String::from)
-        .collect())
+    Ok(nul_paths(&git(
+        root,
+        &["ls-files", "-z", "--others", "--exclude-standard"],
+    )?))
 }
 
 // ---------- naming and freshness ----------
@@ -179,13 +300,12 @@ fn untracked(root: &Path) -> Result<Vec<String>, String> {
 pub fn branch_name(ctx: &Ctx, name: &str, key: Option<&str>) -> Report {
     let mut r = Report::new();
     let prefix = ctx
-        .cfg
-        .as_ref()
+        .names_cfg()
         .map(|c| c.branch_prefix())
         .unwrap_or_else(|| "kojo/".into());
     let key = key
         .map(String::from)
-        .or_else(|| ctx.cfg.as_ref().and_then(|c| c.team_key()));
+        .or_else(|| ctx.names_cfg().and_then(|c| c.team_key()));
     let re = Regex::new(&format!(
         r"^{}([A-Z][A-Z0-9]{{1,9}})-([0-9]+)-((?:proto-)?[a-z0-9]+(?:-[a-z0-9]+)*)$",
         regex::escape(&prefix)
@@ -233,8 +353,7 @@ pub fn branch_name(ctx: &Ctx, name: &str, key: Option<&str>) -> Report {
 pub fn fresh(ctx: &Ctx, base: Option<&str>, remote: &str, no_fetch: bool) -> Report {
     let mut r = Report::new();
     let base = base.map(String::from).unwrap_or_else(|| {
-        ctx.cfg
-            .as_ref()
+        ctx.names_cfg()
             .map(|c| c.base_branch())
             .unwrap_or_else(|| "staging".into())
     });
@@ -338,16 +457,22 @@ pub fn tier0(ctx: &Ctx, base: Option<&str>) -> Report {
             return r.done(EXIT_TIER);
         }
     };
+    let Some(cfg) = &ctx.cfg else {
+        r.out(format!(
+            "tier:1  unknown: {}. Gate rules come only from the kojo.json committed on the base. Unknown is never tier:0.",
+            ctx.cfg_err.as_deref().unwrap_or("no trusted kojo.json")
+        ));
+        r.fix(format!(
+            "commit kojo.json to the base branch, then rerun kojo check tier0 --base {base}"
+        ));
+        return r.done(EXIT_TIER);
+    };
     if rows.is_empty() {
         r.out("tier:1  empty diff. Unknown is never tier:0.");
         r.fix("commit the change first, then rerun kojo check tier0");
         return r.done(EXIT_TIER);
     }
-    let cap = ctx
-        .cfg
-        .as_ref()
-        .map(|c| c.max_slice_lines())
-        .unwrap_or(crate::config::MAX_SLICE_LINES);
+    let cap = cfg.max_slice_lines();
     let paths: Vec<&str> = rows.iter().map(|(p, _)| p.as_str()).collect();
     let rules: Vec<(&str, Regex)> = vec![
         ("no protobuf change", Regex::new(r"\.proto$").expect("re")),
@@ -394,7 +519,22 @@ pub fn tier0(ctx: &Ctx, base: Option<&str>) -> Report {
             },
         );
     }
-    if let Some(cfg) = &ctx.cfg {
+    {
+        let hits: Vec<&str> = paths
+            .iter()
+            .copied()
+            .filter(|p| always_protected(p))
+            .collect();
+        line(
+            &mut r,
+            hits.is_empty(),
+            "no kojo.json change (always blocked)".into(),
+            if hits.is_empty() {
+                "none".into()
+            } else {
+                hits.join(", ")
+            },
+        );
         let blocked = cfg.strings("boundaries.tier0BlockedPaths");
         let bset = GlobSet::new(blocked.iter().map(String::as_str));
         let hits: Vec<&str> = paths.iter().copied().filter(|p| bset.is_match(p)).collect();
@@ -590,10 +730,26 @@ pub struct ReadyArgs<'a> {
     pub sha: &'a str,
     pub base: &'a str,
     pub stop_label: &'a str,
+    /// Optional cross-checks: when given, each must equal the head SHA. They never stand in
+    /// for a structured verdict.
     pub critic_sha: Option<&'a str>,
     pub witness_sha: Option<&'a str>,
     pub sentinel_sha: Option<&'a str>,
+    /// Additive only: true forces a Sentinel verdict. A `flag:*` label on the PR does too,
+    /// and false never removes that requirement.
     pub flagged: bool,
+    /// Structured gate verdicts. Critic, Witness (and Sentinel when flagged) each need a
+    /// PASS verdict on the head SHA.
+    pub verdicts: &'a [GateVerdict],
+}
+
+/// A PASS verdict from `station` on `sha`, matched by gate name or actor station.
+fn has_pass(verdicts: &[GateVerdict], station: &str, sha: &str) -> bool {
+    verdicts.iter().any(|v| {
+        v.passes_on(sha)
+            && (v.gate.eq_ignore_ascii_case(station)
+                || v.actor.station.eq_ignore_ascii_case(station))
+    })
 }
 
 /// Ready for the owner: head, base, fresh, green, no threads, no conflict, no stop flag,
@@ -684,38 +840,50 @@ pub fn ready(snapshot: Result<PrSnapshot, String>, a: &ReadyArgs) -> Report {
             "wait: only the owner clears the stop flag".into(),
         ));
     }
-    for (gate, val, required, fix) in [
+    let flagged = a.flagged || pr.labels.iter().any(|l| l.starts_with("flag:"));
+    for (gate, station, val, required, fix) in [
         (
             "Critic proceed",
+            "critic",
             a.critic_sha,
             true,
-            "run the Critic review (fresh context) on the head SHA",
+            "run the Critic review (fresh context) on the head SHA and record its PASS verdict",
         ),
         (
             "Witness PASS",
+            "witness",
             a.witness_sha,
             true,
-            "run Witness blind proof on the head SHA",
+            "run Witness blind proof on the head SHA and record its PASS verdict",
         ),
         (
             "Sentinel clear",
+            "sentinel",
             a.sentinel_sha,
-            a.flagged,
-            "run the Sentinel security pass on the head SHA",
+            flagged,
+            "run the Sentinel security pass on the head SHA and record its PASS verdict",
         ),
     ] {
-        if required && val != Some(a.sha) {
+        if !required {
+            continue;
+        }
+        if let Some(v) = val.filter(|v| *v != a.sha) {
+            why.push((
+                format!("{gate} is on {}, not the head", short(v)),
+                fix.into(),
+            ));
+        } else if !has_pass(a.verdicts, station, a.sha) {
             why.push((
                 format!(
-                    "{gate} is on {}, not the head",
-                    short(val.unwrap_or("none"))
+                    "{gate}: no structured PASS verdict on the head {}",
+                    short(a.sha)
                 ),
                 fix.into(),
             ));
         }
     }
     if why.is_empty() {
-        r.out(format!("READY {} on {}: head, base, fresh, green, no threads, no conflict, no stop flag, gates on SHA", short(a.sha), a.base));
+        r.out(format!("READY {} on {}: head, base, fresh, green, no threads, no conflict, no stop flag, PASS verdicts on SHA", short(a.sha), a.base));
         return r.done(0);
     }
     r.out("NOT READY");
@@ -871,14 +1039,16 @@ pub fn ratchet(ctx: &Ctx, base: Option<&str>) -> Report {
         let mb = merge_base(&ctx.root, &base)?;
         let del = git(
             &ctx.root,
-            &["diff", "--name-status", "--diff-filter=D", &mb],
+            &[
+                "diff",
+                "--name-only",
+                "--no-renames",
+                "-z",
+                "--diff-filter=D",
+                &mb,
+            ],
         )?;
-        Ok((
-            rows,
-            del.lines()
-                .filter_map(|l| l.split_once('\t').map(|(_, p)| p.to_string()))
-                .collect(),
-        ))
+        Ok((rows, nul_paths(&del)))
     })();
     let (rows, deleted) = match res {
         Ok(x) => x,
@@ -1077,15 +1247,7 @@ pub fn scope(ctx: &Ctx, spec: Option<&Path>, allowed: &[String], base: Option<&s
     }
     let res = (|| -> Result<(String, BTreeSet<String>), String> {
         let mb = merge_base(&ctx.root, &base)?;
-        let mut files: BTreeSet<String> = git(&ctx.root, &["diff", "--name-only", &mb])?
-            .lines()
-            .map(String::from)
-            .collect();
-        files.extend(
-            git(&ctx.root, &["ls-files", "--others", "--exclude-standard"])?
-                .lines()
-                .map(String::from),
-        );
+        let files = touched(&ctx.root, &mb)?;
         Ok((mb, files))
     })();
     let (mb, files) = match res {
@@ -1104,7 +1266,10 @@ pub fn scope(ctx: &Ctx, spec: Option<&Path>, allowed: &[String], base: Option<&s
             .iter()
             .map(String::as_str),
     );
-    let protected: Vec<&String> = files.iter().filter(|f| prot.is_match(f)).collect();
+    let protected: Vec<&String> = files
+        .iter()
+        .filter(|f| prot.is_match(f) || always_protected(f))
+        .collect();
     if !protected.is_empty() {
         r.out(format!(
             "DRIFT {} protected file(s) changed (boundaries.protectedPaths in kojo.json)",
@@ -1304,11 +1469,7 @@ pub fn tokens(ctx: &Ctx, base: Option<&str>) -> Report {
     let res = (|| -> Result<Inputs, String> {
         let rows = added_removed(&ctx.root, &base)?;
         let mb = merge_base(&ctx.root, &base)?;
-        let mut files: BTreeSet<String> = git(&ctx.root, &["diff", "--name-only", &mb])?
-            .lines()
-            .map(String::from)
-            .collect();
-        files.extend(untracked(&ctx.root)?);
+        let files = touched(&ctx.root, &mb)?;
         Ok((
             rows,
             files,

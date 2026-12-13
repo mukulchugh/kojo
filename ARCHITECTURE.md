@@ -46,6 +46,9 @@ Six data contracts. Every station and adapter speaks only these (`kojo_core::pro
 - **Blind proof.** The proving session must differ from the reviewer session.
 - **`LIVE != PASS`.** `ProofStatus::Live` never counts as a pass.
 - **Tamper-proof guard.** `kojo guard` denies everything when the binary does not match its pinned `<exe>.sha256`.
+- **The guard is a guardrail, not the lock.** It splits commands shell-style (nested `sh -c`, `eval`, `$(...)`, wrappers, argv[0] basename), parses git argv and canonicalizes paths, but a determined process can still route around a hook. Branch protection on the VCS host (no direct push to the base, required reviews, no auto-merge) is the real lock; set it up on every repo.
+- **Gates trust only the base.** Gate rules come from `kojo.json` committed at the merge-base with the base branch (`git show <merge-base>:kojo.json`), never from the working tree. `kojo.json` itself is always protected in `scope` and always blocked in `tier0`. Diffs run with `--no-renames -z`, so a rename is checked at both paths.
+- **Ready needs verdicts, not SHAs.** `kojo check ready --verdicts <file>` needs a structured PASS verdict on the head SHA from Critic and Witness, and from Sentinel when `--flagged` or any `flag:*` label is set.
 - **Hard caps.** `maxWipPrs <= 5`, `maxSliceLines <= 1000`. Configs can tighten, never loosen.
 - **Owner-only config.** `kojo.json` must sit in `protectedPaths` and `tier0BlockedPaths`. Edits need the owner's yes.
 

@@ -130,6 +130,21 @@ pub fn validate_value(cfg: &Value) -> Vec<Diag> {
     let v = Validator::new(schema());
     let mut errs = Vec::new();
     v.validate(cfg, schema(), "$", &mut errs);
+    // Every key and string, notes and unknown subtrees included, is scanned for secrets.
+    let mut hits = Vec::new();
+    crate::schema::secret_scan(cfg, "$", &mut hits);
+    for (path, l) in hits {
+        if !errs
+            .iter()
+            .any(|e| e.path == path && e.msg.contains("secret"))
+        {
+            errs.push(Diag::error(
+                &path,
+                format!("value looks like a secret ({l})"),
+                format!("remove it from {path}. Store only env var NAMES, never values"),
+            ));
+        }
+    }
     if cfg.is_object() && errs.is_empty() {
         errs.extend(invariants(cfg));
         errs.extend(semantic(cfg));

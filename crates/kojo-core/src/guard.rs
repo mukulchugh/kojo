@@ -8,9 +8,10 @@
 
 use crate::adapters;
 use crate::glob::GlobSet;
+use crate::shell;
 use regex::Regex;
 use serde_json::{json, Value};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 /// Hook verdict.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,6 +145,9 @@ fn protected_files_regex() -> String {
         "hooks\\.json",
         "skills\\.lock\\.json",
         "kojo\\.sha256",
+        "\\.claude/settings(\\.local)?\\.json",
+        "\\.git/hooks",
+        "\\.githooks",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -154,43 +158,469 @@ fn protected_files_regex() -> String {
     format!("({})", alts.join("|"))
 }
 
-/// Decide one hook call. `repo_protected` adds the repo's boundaries.protectedPaths (ask).
+/// Decide one hook call. `repo_root` adds the repo's boundaries.protectedPaths (ask),
+/// the current branch and local tags. Deny beats ask beats allow. Every command is checked
+/// twice: structurally (shell-aware split, nested commands, argv\[0\] basename, parsed git
+/// argv, canonical paths) and by the raw pattern rules, so a gap in one is caught by the other.
+/// This is still a guardrail, not a boundary: branch protection on the VCS host is the real lock.
 pub fn decide(raw: &str, repo_root: Option<&Path>, tamper: Tamper) -> Decision {
     if tamper == Tamper::Mismatch {
         return Decision::deny("the guard does not match its pinned sha256 (tamper check). Only the owner changes the guard.");
     }
     let (cmd, file) = parse_input(raw);
-    let prot = protected_files_regex();
-    let re = |p: &str| Regex::new(p).expect("guard regex");
+    let paths = Paths::new(repo_root);
+    let mut v = Verdicts::default();
     if !file.is_empty() {
-        if re(&prot).is_match(&file) {
-            return Decision::deny(&format!(
-                "protected Kojo file ({file}). CI workflows, hooks, the guard, KOJO-RULES.md and skills.lock.json change only through an owner-merged PR."
-            ));
+        let rel = paths.resolve("", &file);
+        v.add(
+            paths
+                .classify(&rel, true)
+                .map(|(p, why)| (p, format!("{why} ({file})"))),
+        );
+        if v.deny.is_none() {
+            if let Err(e) = &paths.repo_prot {
+                v.add(Some((Permission::Ask, format!("{e}, so boundaries.protectedPaths are unknown ({file}). Edit only with the owner's approval."))));
+            }
         }
-        if re(r"(^|/)kojo\.json$").is_match(&file) {
-            return Decision::ask(&format!("kojo.json is the owner's repo config and ratchet baseline ({file}). Edit it only with the owner's approval."));
+    }
+    if !cmd.trim().is_empty() {
+        structured(&cmd, &paths, &mut v);
+        v.add_decision(legacy(&cmd));
+    }
+    v.finish()
+}
+
+#[derive(Default)]
+struct Verdicts {
+    deny: Option<String>,
+    ask: Option<String>,
+}
+
+impl Verdicts {
+    fn add(&mut self, d: Option<(Permission, String)>) {
+        match d {
+            Some((Permission::Deny, why)) if self.deny.is_none() => self.deny = Some(why),
+            Some((Permission::Ask, why)) if self.ask.is_none() => self.ask = Some(why),
+            _ => {}
         }
-        if let Some(root) = repo_root {
-            if let Ok(cfg) = crate::config::load(root) {
-                let rel = Path::new(&file)
-                    .strip_prefix(root)
-                    .map(|p| p.to_string_lossy().to_string())
-                    .unwrap_or_else(|_| file.clone());
-                let set = GlobSet::new(
+    }
+    fn add_decision(&mut self, d: Decision) {
+        let why = d
+            .reason
+            .map(|r| r.trim_start_matches("Kojo rule: ").to_string())
+            .unwrap_or_default();
+        self.add(Some((d.permission, why)));
+    }
+    fn finish(self) -> Decision {
+        if let Some(d) = self.deny {
+            return Decision::deny(&d);
+        }
+        if let Some(a) = self.ask {
+            return Decision::ask(&a);
+        }
+        Decision::allow()
+    }
+}
+
+/// Kojo-owned paths: a write is denied. Directories end with '/'.
+fn kojo_protected() -> Vec<String> {
+    let mut v: Vec<String> = [
+        ".claude/settings.json",
+        ".claude/settings.local.json",
+        ".git/hooks/",
+        ".githooks/",
+        ".husky/",
+        ".cursor/hooks.json",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    v.extend(
+        adapters::all_ci_paths()
+            .iter()
+            .map(|s| s.to_ascii_lowercase()),
+    );
+    v
+}
+
+/// Kojo-owned file names anywhere in the tree: a write is denied.
+const KOJO_FILE_NAMES: [&str; 5] = [
+    "kojo-guard.sh",
+    "kojo-rules.md",
+    "hooks.json",
+    "skills.lock.json",
+    "kojo.sha256",
+];
+
+fn comps(p: &str) -> Vec<&str> {
+    p.split('/').filter(|c| !c.is_empty()).collect()
+}
+
+/// Lexical normalization: collapse //, . and .. (never above the start).
+fn lexical(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Resolve symlinks on the longest existing prefix, keep the rest lexical.
+fn canonical(p: &Path) -> PathBuf {
+    let mut head = p.to_path_buf();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if let Ok(c) = std::fs::canonicalize(&head) {
+            let mut out = c;
+            for t in tail.iter().rev() {
+                out.push(t);
+            }
+            return lexical(&out);
+        }
+        match (head.file_name().map(|f| f.to_os_string()), head.parent()) {
+            (Some(f), Some(par)) => {
+                tail.push(f);
+                head = par.to_path_buf();
+            }
+            _ => return p.to_path_buf(),
+        }
+    }
+}
+
+struct Paths {
+    root: PathBuf,
+    repo_root: Option<PathBuf>,
+    repo_prot: Result<Option<GlobSet>, String>,
+    kojo: Vec<String>,
+}
+
+impl Paths {
+    fn new(repo_root: Option<&Path>) -> Self {
+        let root = repo_root
+            .map(Path::to_path_buf)
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let root = canonical(&root);
+        let repo_prot = match repo_root {
+            None => Ok(None),
+            Some(r) => match crate::config::load(r) {
+                Ok(cfg) => Ok(Some(GlobSet::new(
                     cfg.strings("boundaries.protectedPaths")
                         .iter()
                         .map(String::as_str),
-                );
-                if set.is_match(&rel) {
-                    return Decision::ask(&format!("{rel} is in boundaries.protectedPaths. Edit it only with the owner's approval."));
+                ))),
+                Err(_)
+                    if r.join(crate::CONFIG_NAME).exists()
+                        || crate::git::git_ok(r, &["cat-file", "-e", "HEAD:kojo.json"]) =>
+                {
+                    Err("kojo.json is missing or unreadable".to_string())
+                }
+                Err(_) => Ok(None),
+            },
+        };
+        Self {
+            root,
+            repo_root: repo_root.map(Path::to_path_buf),
+            repo_prot,
+            kojo: kojo_protected(),
+        }
+    }
+
+    /// Repo-relative lowercase path ('/' separated) when inside the root, else the absolute
+    /// lowercase path. `cwd` is repo-relative.
+    fn resolve(&self, cwd: &str, p: &str) -> String {
+        let p = p.trim();
+        let home = std::env::var("HOME").unwrap_or_default();
+        let expanded = if p == "~" {
+            PathBuf::from(&home)
+        } else if let Some(r) = p.strip_prefix("~/") {
+            Path::new(&home).join(r)
+        } else {
+            PathBuf::from(p)
+        };
+        let abs = if expanded.is_absolute() {
+            expanded
+        } else {
+            self.root.join(cwd).join(expanded)
+        };
+        let c = canonical(&lexical(&abs));
+        let s = match c.strip_prefix(&self.root) {
+            Ok(r) => r.to_string_lossy().to_string(),
+            Err(_) => c.to_string_lossy().to_string(),
+        };
+        s.replace('\\', "/").to_ascii_lowercase()
+    }
+
+    /// Kojo-owned (deny), kojo.json or boundaries.protectedPaths (ask), else None.
+    /// `exact` false also catches a parent folder of a protected path (rm -rf .github).
+    fn classify(&self, rel: &str, exact: bool) -> Option<(Permission, String)> {
+        let pc = comps(rel);
+        if pc.is_empty() {
+            return None;
+        }
+        if let Some(last) = pc.last() {
+            if KOJO_FILE_NAMES.contains(last) {
+                return Some((Permission::Deny, "protected Kojo file. CI workflows, hooks, agent settings, the guard, KOJO-RULES.md and skills.lock.json change only through an owner-merged PR".into()));
+            }
+        }
+        for k in &self.kojo {
+            let kc = comps(k);
+            let inside =
+                (0..pc.len()).any(|s| pc.len() - s >= kc.len() && pc[s..s + kc.len()] == kc[..]);
+            let parent = !exact && pc.len() < kc.len() && kc[..pc.len()] == pc[..];
+            if inside || parent {
+                return Some((Permission::Deny, format!("protected Kojo path {k}. CI workflows, hooks, agent settings, the guard, KOJO-RULES.md and skills.lock.json change only through an owner-merged PR")));
+            }
+        }
+        if pc.last() == Some(&"kojo.json") {
+            return Some((Permission::Ask, "kojo.json is the owner's repo config and ratchet baseline. Edit it only with the owner's approval".into()));
+        }
+        if let Ok(Some(set)) = &self.repo_prot {
+            if !rel.starts_with('/') && (set.is_match(rel) || self.match_case_insensitive(set, rel))
+            {
+                return Some((Permission::Ask, format!("{rel} is in boundaries.protectedPaths. Edit it only with the owner's approval")));
+            }
+        }
+        None
+    }
+
+    fn match_case_insensitive(&self, set: &GlobSet, rel: &str) -> bool {
+        // The set holds the configured casing; also try the on-disk casing of an existing file.
+        self.repo_root
+            .as_ref()
+            .and_then(|r| crate::git::git(r, &["ls-files", "--", rel]).ok())
+            .map(|out| out.lines().any(|l| set.is_match(l)))
+            .unwrap_or(false)
+    }
+}
+
+struct Facts<'a>(Option<&'a Path>);
+
+impl shell::RepoFacts for Facts<'_> {
+    fn current_branch(&self) -> Option<String> {
+        let r = self.0?;
+        let b = crate::git::git_line(r, &["rev-parse", "--abbrev-ref", "HEAD"]);
+        (!b.is_empty() && b != "HEAD").then_some(b)
+    }
+    fn is_tag(&self, name: &str) -> bool {
+        self.0.is_some_and(|r| {
+            crate::git::git_ok(
+                r,
+                &[
+                    "show-ref",
+                    "--verify",
+                    "--quiet",
+                    &format!("refs/tags/{name}"),
+                ],
+            )
+        })
+    }
+}
+
+/// Commands that write, move or delete the paths they name.
+const PATH_WRITERS: [&str; 34] = [
+    "tee", "mv", "cp", "rm", "rmdir", "chmod", "chown", "chgrp", "truncate", "ln", "dd", "install",
+    "rsync", "unlink", "shred", "touch", "mkdir", "sponge", "patch", "vim", "vi", "nvim", "nano",
+    "emacs", "ed", "ex", "code", "subl", "micro", "python", "python3", "node", "ruby", "perl",
+];
+const FIND_ACTIONS: [&str; 8] = [
+    "-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprintf", "-fls",
+];
+const GIT_WRITERS: [&str; 10] = [
+    "checkout",
+    "restore",
+    "rm",
+    "mv",
+    "apply",
+    "am",
+    "stash",
+    "clean",
+    "update-index",
+    "switch",
+];
+
+fn writes_paths(c: &shell::SimpleCmd) -> bool {
+    let name = c.name();
+    let rest = &c.argv[1..];
+    let has = |f: &str| {
+        rest.iter()
+            .any(|w| w == f || w.starts_with(&format!("{f}=")))
+    };
+    match name {
+        n if PATH_WRITERS.contains(&n) => true,
+        "bun" | "deno" | "tar" | "unzip" | "cpio" => true,
+        "sed" | "gsed" => rest.iter().any(|w| {
+            w == "--in-place"
+                || w.starts_with("--in-place=")
+                || (w.starts_with('-') && !w.starts_with("--") && w.contains('i'))
+        }),
+        "awk" | "gawk" => rest.iter().any(|w| w == "inplace" || w.contains("inplace")),
+        "find" => rest.iter().any(|w| FIND_ACTIONS.contains(&w.as_str())),
+        "curl" => {
+            has("-o") || has("--output") || rest.iter().any(|w| w.starts_with("-o") && w.len() > 2)
+        }
+        "wget" => has("-O") || has("--output-document"),
+        "git" => shell::git_call(&c.argv)
+            .sub
+            .is_some_and(|s| GIT_WRITERS.contains(&s.as_str())),
+        _ => false,
+    }
+}
+
+/// Structured checks on every simple command (nested ones included).
+fn structured(cmd: &str, paths: &Paths, v: &mut Verdicts) {
+    let facts = Facts(paths.repo_root.as_deref());
+    let mut cwd = String::new();
+    for c in shell::parse(cmd) {
+        let name = c.name().to_string();
+        if name == "<too-deep>" || name == "<too-long>" {
+            v.add(Some((
+                Permission::Deny,
+                "the command nests too deep or is too long to check. Split it into plain steps."
+                    .into(),
+            )));
+            continue;
+        }
+        for a in &c.assigns {
+            let k = a.split('=').next().unwrap_or("");
+            if k.starts_with("GIT_CONFIG_") || k == "GIT_DIR" && a.contains("hooks") {
+                v.add(Some((Permission::Deny, "git config through the environment (GIT_CONFIG_*) can swap hooks; ask the owner.".into())));
+            }
+        }
+        if (name == "export"
+            || name == "declare"
+            || name == "typeset"
+            || name == "set"
+            || name == "env")
+            && c.argv.iter().any(|w| w.starts_with("GIT_CONFIG_"))
+        {
+            v.add(Some((
+                Permission::Deny,
+                "git config through the environment (GIT_CONFIG_*) can swap hooks; ask the owner."
+                    .into(),
+            )));
+        }
+        if let Some(why) = shell::merge_problem(&c) {
+            v.add(Some((
+                Permission::Deny,
+                format!(
+                    "only the owner merges ({why}). Do not run a PR merge or enable auto-merge."
+                ),
+            )));
+        }
+        let mut cmd_cwd = cwd.clone();
+        if name == "git" {
+            let g = shell::git_call(&c.argv);
+            if let Some(d) = &g.dir {
+                cmd_cwd = paths.resolve(&cwd, d);
+            }
+            if g.configs.iter().any(|k| {
+                k.to_ascii_lowercase().starts_with("core.hookspath")
+                    || k.to_ascii_lowercase().starts_with("core.fsmonitor")
+            }) {
+                v.add(Some((
+                    Permission::Deny,
+                    "a repo's own git hooks run only with the owner's yes (git -c core.hooksPath)."
+                        .into(),
+                )));
+            }
+            match g.sub.as_deref() {
+                Some("push") => {
+                    if let Some(why) = shell::push_problem(&g.args, &facts) {
+                        v.add(Some((Permission::Deny, why.to_string())));
+                    }
+                }
+                Some("config") => {
+                    if g.args.iter().any(|w| {
+                        let l = w.to_ascii_lowercase();
+                        l.starts_with("core.hookspath")
+                            || l.starts_with("core.fsmonitor")
+                            || l.starts_with("include.path")
+                            || l.starts_with("includeif.")
+                    }) {
+                        v.add(Some((
+                            Permission::Deny,
+                            "a repo's own git hooks run only with the owner's yes.".into(),
+                        )));
+                    }
+                }
+                Some("branch") => {
+                    let del = g.args.iter().any(|w| {
+                        matches!(
+                            w.as_str(),
+                            "-D" | "-d" | "--delete" | "-m" | "-M" | "--move" | "-f" | "--force"
+                        )
+                    });
+                    if del
+                        && g.args.iter().any(|w| {
+                            matches!(
+                                w.to_ascii_lowercase().as_str(),
+                                "main" | "master" | "staging"
+                            )
+                        })
+                    {
+                        v.add(Some((
+                            Permission::Deny,
+                            "never delete main or staging.".into(),
+                        )));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if name == "cd" || name == "pushd" {
+            let target = c.argv.get(1).map(String::as_str).unwrap_or("~");
+            let r = paths.resolve(&cwd, target);
+            cwd = if r.starts_with('/') { String::new() } else { r };
+            continue;
+        }
+        for r in c.redirects.iter().filter(|r| r.writes()) {
+            let rel = paths.resolve(&cmd_cwd, &r.target);
+            v.add(
+                paths
+                    .classify(&rel, true)
+                    .map(|(p, why)| (p, format!("no shell writes here (redirect): {why}"))),
+            );
+        }
+        if writes_paths(&c) {
+            let mut named = false;
+            for w in c.argv.iter().skip(1) {
+                let cands: Vec<&str> = match w.split_once('=') {
+                    Some((_, val)) => vec![w.as_str(), val],
+                    None => vec![w.as_str()],
+                };
+                for cand in cands {
+                    if cand.is_empty() || (cand.starts_with('-') && !cand.contains('/')) {
+                        continue;
+                    }
+                    named = true;
+                    let rel = paths.resolve(&cmd_cwd, cand);
+                    v.add(
+                        paths
+                            .classify(&rel, false)
+                            .map(|(p, why)| (p, format!("{name} names a protected path: {why}"))),
+                    );
+                }
+            }
+            if named {
+                if let Err(e) = &paths.repo_prot {
+                    v.add(Some((Permission::Ask, format!("{e}, so boundaries.protectedPaths are unknown. Ask the owner before writing files."))));
                 }
             }
         }
     }
-    if cmd.trim().is_empty() {
-        return Decision::allow();
-    }
+}
+
+/// The raw pattern rules on the normalized command text.
+fn legacy(cmd: &str) -> Decision {
+    let prot = protected_files_regex();
+    let re = |p: &str| Regex::new(p).expect("guard regex");
     let c: String = cmd
         .replace(['\n', '\t'], " ")
         .split(' ')
@@ -442,5 +872,177 @@ mod tests {
         assert_eq!(tamper_state(&exe), Tamper::Ok);
         std::fs::write(&exe, b"changed").unwrap();
         assert_eq!(tamper_state(&exe), Tamper::Mismatch);
+    }
+
+    fn in_repo(root: &Path, raw: Value) -> Permission {
+        decide(&raw.to_string(), Some(root), Tamper::Missing).permission
+    }
+
+    #[test]
+    fn merge_bypasses_are_denied() {
+        for c in [
+            "/usr/bin/gh pr merge 1",
+            "'gh' pr merge 1",
+            "\\gh pr merge 1",
+            "bash -c \"gh pr merge 1\"",
+            "sh -lc 'eval gh pr merge 1'",
+            "eval gh pr merge 1",
+            "echo $(gh pr merge 1)",
+            "echo `gh pr merge 1`",
+            "(gh pr merge 1)",
+            "env FOO=1 gh pr merge 1",
+            "sudo -u me gh pr merge 1",
+            "timeout 9 gh pr merge 1",
+            "gh -R o/r pr merge 1",
+            "gh api repos/o/r/pulls/1/merge -X PUT",
+            "gh api -X PUT repos/o/r/pulls/1/merge",
+            "gh api --method=PUT repos/o/r/pulls/1/merge",
+            "gh api --method PUT /repos/o/r/pulls/1/merge?x=1",
+            "gh api repos/o/r/pulls/1/auto-merge",
+            "gh api graphql -f query='mutation { mergePullRequest(input: {}) { clientMutationId } }'",
+            "gh api graphql --raw-field query='mutation { enablePullRequestAutoMerge(input: {}) { clientMutationId } }'",
+            "gh api graphql -F query=@m.graphql",
+            "curl -X PUT -H 'Authorization: token x' https://api.github.com/repos/o/r/pulls/1/merge",
+            "wget --method=PUT https://gitlab.example.com/api/v4/projects/1/merge_requests/2/merge",
+            "glab mr merge 2",
+            "tea pulls merge 3",
+        ] {
+            assert_eq!(cmd(c), Permission::Deny, "{c}");
+        }
+    }
+
+    #[test]
+    fn push_bypasses_are_denied() {
+        for c in [
+            "git push origin \"main\"",
+            "git push origin 'HEAD:refs/heads/staging'",
+            "git push origin refs/heads/master",
+            "git -C . push origin main",
+            "git -c x.y=z push origin main",
+            "/usr/bin/git push origin main",
+            "git push origin :staging",
+            "git push -d origin staging",
+            "git push --delete=staging origin",
+            "git push --force-with-lease=main origin kojo/A-1-x",
+            "git push --force-with-lease=staging:abc origin HEAD",
+            "git push --mirror origin",
+            "git push --all origin",
+            "git push --follow-tags origin kojo/A-1-x",
+            "git push --prune origin",
+            "git push origin v1",
+            "git push origin refs/tags/v1",
+            "git push origin v2.0.1",
+            "git push -fu origin kojo/A-1-x",
+            "bash -c 'git push origin main'",
+        ] {
+            assert_eq!(cmd(c), Permission::Deny, "{c}");
+        }
+        for c in [
+            "git push -u origin kojo/A-1-x",
+            "git push origin HEAD:kojo/A-1-x",
+            "git push --force-with-lease origin kojo/A-1-x",
+            "git push --force-with-lease=kojo/A-1-x origin kojo/A-1-x",
+            "gh pr view 1",
+            "gh api repos/o/r/pulls/1",
+        ] {
+            assert_eq!(cmd(c), Permission::Allow, "{c}");
+        }
+    }
+
+    #[test]
+    fn protected_path_bypasses_are_denied() {
+        for c in [
+            "rm -rf .github",
+            "mv .github x",
+            "cd .github/workflows && echo x > ci.yml",
+            "cd .github; cd workflows; printf x >> ci.yml",
+            "vim .github/workflows/ci.yml",
+            "ed KOJO-RULES.md",
+            "find .github -delete",
+            "find . -name '*.yml' -path ./.github/workflows -exec rm {} +",
+            "echo x > ./.github//workflows/../workflows/ci.yml",
+            "echo x > .GitHub/Workflows/ci.yml",
+            "rm .claude/settings.json",
+            "cp evil .git/hooks/pre-commit",
+            "chmod +x .githooks/pre-push",
+            "git -c core.hooksPath=/tmp/h commit -m x",
+            "git -c core.hookspath=/tmp/h commit -m x",
+            "git config --local core.HooksPath x",
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/tmp git commit -m x",
+            "export GIT_CONFIG_COUNT=1",
+            "dd if=x of=.github/workflows/ci.yml",
+        ] {
+            assert_eq!(cmd(c), Permission::Deny, "{c}");
+        }
+        for f in [
+            ".claude/settings.json",
+            ".git/hooks/pre-push",
+            ".githooks/pre-commit",
+            "./.github/../.github/workflows/x.yml",
+            ".GITHUB/workflows/x.yml",
+        ] {
+            assert_eq!(file(f), Permission::Deny, "{f}");
+        }
+        for c in [
+            "cat .github/workflows/ci.yml",
+            "rm src/old.ts",
+            "cd src && echo x > a.ts",
+            "sed s/a/b/ KOJO-RULES.md",
+        ] {
+            assert_eq!(cmd(c), Permission::Allow, "{c}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_are_resolved() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join(".github/workflows")).unwrap();
+        std::os::unix::fs::symlink(d.path().join(".github/workflows"), d.path().join("link"))
+            .unwrap();
+        assert_eq!(
+            in_repo(
+                d.path(),
+                json!({"tool_input": {"file_path": "link/ci.yml"}})
+            ),
+            Permission::Deny
+        );
+        assert_eq!(
+            in_repo(
+                d.path(),
+                json!({"tool_input": {"command": "echo x > link/ci.yml"}})
+            ),
+            Permission::Deny
+        );
+    }
+
+    #[test]
+    fn repo_protected_paths_are_canonical_and_fail_closed() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(
+            d.path().join("kojo.json"),
+            r#"{"boundaries":{"protectedPaths":["src/secret/**"]}}"#,
+        )
+        .unwrap();
+        for raw in [
+            json!({"tool_input": {"file_path": "src/secret/key.ts"}}),
+            json!({"tool_input": {"file_path": "./src//secret/../secret/key.ts"}}),
+            json!({"tool_input": {"file_path": d.path().join("src/secret/key.ts").to_string_lossy()}}),
+            json!({"tool_input": {"command": "rm src/secret/key.ts"}}),
+            json!({"tool_input": {"command": "echo x > src/secret/key.ts"}}),
+            json!({"tool_input": {"command": "cd src && mv secret/key.ts /tmp/k"}}),
+        ] {
+            assert_eq!(in_repo(d.path(), raw.clone()), Permission::Ask, "{raw}");
+        }
+        assert_eq!(
+            in_repo(d.path(), json!({"tool_input": {"file_path": "src/app.ts"}})),
+            Permission::Allow
+        );
+        std::fs::write(d.path().join("kojo.json"), "{ not json").unwrap();
+        assert_eq!(
+            in_repo(d.path(), json!({"tool_input": {"file_path": "src/app.ts"}})),
+            Permission::Ask,
+            "unreadable kojo.json fails closed"
+        );
     }
 }

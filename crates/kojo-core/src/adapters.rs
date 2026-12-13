@@ -132,7 +132,7 @@ pub const CATALOG: &[AdapterSpec] = &[
     spec!(Runtime, "custom", "Custom runner (command or webhook)", needs_endpoint: true),
     // vcs
     spec!(Vcs, "github", "GitHub", ci_paths: &[".github/workflows/"], remote_hosts: &["github.com"],
-        merge_cli: &[r"gh +pr +merge( |$)", r"gh +api .*(-X|--method)[ =]*(PUT|POST).*(/merge|/auto-merge)", r"gh +api +graphql.*(mergePullRequest|enablePullRequestAutoMerge)"]),
+        merge_cli: &[r"gh +pr +merge( |$)", r"gh +api( +[^ ]+)* +[^ ]*/(auto-)?merge([ ?#/]|$)", r"gh +api .*(mergePullRequest|enablePullRequestAutoMerge)"]),
     spec!(Vcs, "gitlab", "GitLab", ci_paths: &[".gitlab-ci.yml", ".gitlab/"], remote_hosts: &["gitlab"],
         merge_cli: &[r"glab +mr +merge( |$)", r"glab +api .*merge"]),
     spec!(Vcs, "bitbucket", "Bitbucket", ci_paths: &["bitbucket-pipelines.yml"], remote_hosts: &["bitbucket.org"]),
@@ -501,6 +501,51 @@ impl LocalQueue {
     }
 }
 
+/// A per-branch lock file held for one read-modify-write of a lease. Created with
+/// create_new (atomic on every local filesystem), removed on drop. A lock older than
+/// LOCK_STALE_SECS is from a crashed holder and is broken.
+struct LeaseLock(PathBuf);
+
+const LOCK_STALE_SECS: u64 = 30;
+const LOCK_WAIT_MS: u64 = 5_000;
+
+impl LeaseLock {
+    fn take(lease: &Path) -> AdapterResult<Self> {
+        let p = lease.with_extension("json.lock");
+        let start = std::time::Instant::now();
+        loop {
+            match fs::OpenOptions::new().write(true).create_new(true).open(&p) {
+                Ok(mut f) => {
+                    let _ = writeln!(f, "{}", std::process::id());
+                    return Ok(Self(p));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let stale = fs::metadata(&p)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .is_some_and(|age| age.as_secs() > LOCK_STALE_SECS);
+                    if stale {
+                        let _ = fs::remove_file(&p);
+                        continue;
+                    }
+                    if start.elapsed().as_millis() as u64 > LOCK_WAIT_MS {
+                        return Err(AdapterError(format!("lease lock {} is busy", p.display())));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                Err(e) => return Err(io(e)),
+            }
+        }
+    }
+}
+
+impl Drop for LeaseLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
 fn io(e: std::io::Error) -> AdapterError {
     AdapterError(e.to_string())
 }
@@ -522,32 +567,43 @@ impl Queue for LocalQueue {
             .map_err(io)?;
         writeln!(f, "{payload}").map_err(io)
     }
+    /// Takeover is atomic: under a per-branch lock file, read the lease, write a temp file,
+    /// rename it over the lease, then re-read and confirm this holder won.
     fn acquire_lease(&self, lease: &BranchLease, now: i64) -> AdapterResult<bool> {
         let p = self.lease_path(&lease.branch);
         fs::create_dir_all(p.parent().unwrap_or(Path::new("."))).map_err(io)?;
         let body = serde_json::to_string(lease).map_err(|e| AdapterError(e.to_string()))?;
-        match fs::OpenOptions::new().write(true).create_new(true).open(&p) {
-            Ok(mut f) => f.write_all(body.as_bytes()).map(|_| true).map_err(io),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                let cur: Option<BranchLease> = fs::read_to_string(&p)
-                    .ok()
-                    .and_then(|s| serde_json::from_str(&s).ok());
-                match cur {
-                    Some(c) if c.holder == lease.holder || c.is_expired(now) => {
-                        fs::write(&p, body).map(|_| true).map_err(io)
-                    }
-                    Some(_) => Ok(false),
-                    None => Err(AdapterError(format!(
-                        "unreadable lease file {}",
-                        p.display()
-                    ))),
-                }
+        let _lock = LeaseLock::take(&p)?;
+        let cur: Option<Option<BranchLease>> = match fs::read_to_string(&p) {
+            Ok(s) => Some(serde_json::from_str(&s).ok()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(io(e)),
+        };
+        match cur {
+            None => {}
+            Some(Some(c)) if c.holder == lease.holder || c.is_expired(now) => {}
+            Some(Some(_)) => return Ok(false),
+            Some(None) => {
+                return Err(AdapterError(format!(
+                    "unreadable lease file {}",
+                    p.display()
+                )))
             }
-            Err(e) => Err(io(e)),
         }
+        let tmp = p.with_extension(format!("json.{}.tmp", std::process::id()));
+        fs::write(&tmp, &body).map_err(io)?;
+        fs::rename(&tmp, &p).map_err(io)?;
+        let after: Option<BranchLease> = fs::read_to_string(&p)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok());
+        Ok(after.is_some_and(|a| a.holder == lease.holder))
     }
     fn release_lease(&self, branch: &str, holder: &str) -> AdapterResult<()> {
         let p = self.lease_path(branch);
+        if !p.exists() {
+            return Ok(());
+        }
+        let _lock = LeaseLock::take(&p)?;
         let cur: Option<BranchLease> = fs::read_to_string(&p)
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok());
@@ -668,6 +724,41 @@ mod tests {
         let (a, derived) = AdaptersConfig::from_config(&json!({"preview":{"provider":"netlify"}}));
         assert_eq!(a.preview.kind, "netlify");
         assert_eq!(derived.len(), 6);
+    }
+
+    #[test]
+    fn local_queue_expired_takeover_has_one_winner() {
+        let d = tempfile::tempdir().unwrap();
+        let q = LocalQueue::new(d.path());
+        let old = BranchLease {
+            branch: "kojo/A-1-x".into(),
+            holder: "dead".into(),
+            work_item_id: "A-1".into(),
+            base_sha: "abc".into(),
+            acquired_at: 0,
+            expires_at: 1,
+        };
+        assert!(q.acquire_lease(&old, 0).unwrap());
+        let wins = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for n in 0..20 {
+                let (q, wins) = (&q, &wins);
+                s.spawn(move || {
+                    let l = BranchLease {
+                        branch: "kojo/A-1-x".into(),
+                        holder: format!("w{n}"),
+                        work_item_id: "A-1".into(),
+                        base_sha: "abc".into(),
+                        acquired_at: 100,
+                        expires_at: 10_000,
+                    };
+                    if q.acquire_lease(&l, 100).unwrap() {
+                        wins.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                });
+            }
+        });
+        assert_eq!(wins.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]

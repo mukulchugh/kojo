@@ -199,9 +199,14 @@ enum Gate {
         witness_sha: Option<String>,
         #[arg(long)]
         sentinel_sha: Option<String>,
-        /// The card carries a security or migration flag (Sentinel required).
+        /// The card carries a security or migration flag (Sentinel required). Additive:
+        /// a flag:* label on the PR also requires Sentinel.
         #[arg(long)]
         flagged: bool,
+        /// GateVerdict JSON (an array, or {"verdicts": [...]}). Critic and Witness, and
+        /// Sentinel when flagged, each need a PASS verdict on --sha.
+        #[arg(long)]
+        verdicts: Option<PathBuf>,
     },
 }
 
@@ -239,9 +244,26 @@ fn read_snapshot(p: &Path) -> Result<kojo_core::protocol::PrSnapshot, String> {
     serde_json::from_str(&text).map_err(|e| format!("snapshot is not a PrSnapshot: {e}"))
 }
 
+fn read_verdicts(p: &Path) -> Result<Vec<kojo_core::protocol::GateVerdict>, String> {
+    let text =
+        std::fs::read_to_string(p).map_err(|e| format!("cannot read {}: {e}", p.display()))?;
+    let v: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("verdicts are not JSON: {e}"))?;
+    let list = v.get("verdicts").cloned().unwrap_or(v);
+    serde_json::from_value(list).map_err(|e| format!("verdicts are not GateVerdicts: {e}"))
+}
+
 fn run_check(a: CheckArgs) -> i32 {
     let root = resolve_root(a.repo_root.as_deref());
-    let ctx = Ctx::new(&root);
+    let gate_base = match &a.gate {
+        Gate::SliceSize { base, .. }
+        | Gate::Tier0 { base }
+        | Gate::Ratchet { base }
+        | Gate::Tokens { base }
+        | Gate::Scope { base, .. } => base.clone(),
+        _ => None,
+    };
+    let ctx = Ctx::for_base(&root, gate_base.as_deref());
     let r = match a.gate {
         Gate::BranchName { name, key } => gates::branch_name(&ctx, &name, key.as_deref()),
         Gate::SliceSize { base, cap } => gates::slice_size(&ctx, base.as_deref(), cap),
@@ -330,13 +352,22 @@ fn run_check(a: CheckArgs) -> i32 {
             witness_sha,
             sentinel_sha,
             flagged,
+            verdicts,
         } => {
             let base = base.unwrap_or_else(|| {
-                ctx.cfg
-                    .as_ref()
+                ctx.names_cfg()
                     .map(|c| c.base_branch())
                     .unwrap_or_else(|| "staging".into())
             });
+            let verdicts = match verdicts.as_deref().map(read_verdicts).transpose() {
+                Ok(v) => v.unwrap_or_default(),
+                Err(e) => {
+                    let mut r = Report::new();
+                    r.out(format!("UNKNOWN {e}. Unknown counts as not ready."));
+                    r.fix("pass the recorded gate verdicts as JSON with --verdicts <file>");
+                    return emit(&r.done(3), a.json);
+                }
+            };
             gates::ready(
                 read_snapshot(&snapshot),
                 &gates::ReadyArgs {
@@ -347,6 +378,7 @@ fn run_check(a: CheckArgs) -> i32 {
                     witness_sha: witness_sha.as_deref(),
                     sentinel_sha: sentinel_sha.as_deref(),
                     flagged,
+                    verdicts: &verdicts,
                 },
             )
         }

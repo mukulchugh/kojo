@@ -807,25 +807,20 @@ fn gate_ready_from_snapshot() {
         "checks": [{"name": "ci", "state": "pass"}], "unresolvedThreads": 0, "labels": []
     });
     write(d.path(), "snap.json", &snap.to_string());
-    let args = [
-        "check",
-        "ready",
-        "--snapshot",
-        "snap.json",
-        "--sha",
-        &sha,
-        "--base",
-        "staging",
-        "--critic-sha",
-        &sha,
-        "--witness-sha",
-        &sha,
-    ];
-    let r = kojo(d.path(), &args);
-    assert_eq!(r.code, 0, "{}", r.out);
-    let r = kojo(
-        d.path(),
-        &[
+    let verdict = |gate: &str, status: &str, on: &str| {
+        serde_json::json!({"gate": gate, "sha": on, "status": status, "exitCode": 0,
+            "actor": {"station": gate, "session": format!("s-{gate}")}})
+    };
+    let write_v = |name: &str, v: Vec<Value>| write(d.path(), name, &Value::Array(v).to_string());
+    write_v(
+        "v.json",
+        vec![
+            verdict("critic", "pass", &sha),
+            verdict("witness", "pass", &sha),
+        ],
+    );
+    let ready = |extra: &[&str]| {
+        let mut args = vec![
             "check",
             "ready",
             "--snapshot",
@@ -834,14 +829,52 @@ fn gate_ready_from_snapshot() {
             &sha,
             "--base",
             "staging",
-            "--critic-sha",
-            &sha,
-            "--witness-sha",
-            &sha,
-            "--flagged",
+        ];
+        args.extend_from_slice(extra);
+        kojo(d.path(), &args)
+    };
+    let r = ready(&["--verdicts", "v.json"]);
+    assert_eq!(r.code, 0, "{}", r.out);
+    let r = ready(&["--critic-sha", &sha, "--witness-sha", &sha]);
+    assert_eq!(r.code, 1, "bare SHAs are not verdicts: {}", r.out);
+    assert!(r.out.contains("no structured PASS verdict"));
+    let r = ready(&["--verdicts", "v.json", "--flagged"]);
+    assert_eq!(r.code, 1, "flagged cards need Sentinel");
+    let mut flagged = snap.clone();
+    flagged["labels"] = serde_json::json!(["flag:security"]);
+    write(d.path(), "snap.json", &flagged.to_string());
+    let r = ready(&["--verdicts", "v.json"]);
+    assert_eq!(
+        r.code, 1,
+        "a flag:* label requires Sentinel even without --flagged: {}",
+        r.out
+    );
+    assert!(r.out.contains("Sentinel"));
+    write_v(
+        "v3.json",
+        vec![
+            verdict("critic", "pass", &sha),
+            verdict("witness", "pass", &sha),
+            verdict("sentinel", "pass", &sha),
         ],
     );
-    assert_eq!(r.code, 1, "flagged cards need Sentinel");
+    assert_eq!(ready(&["--verdicts", "v3.json"]).code, 0);
+    write(d.path(), "snap.json", &snap.to_string());
+    write_v(
+        "old.json",
+        vec![
+            verdict("critic", "pass", &"b".repeat(40)),
+            verdict("witness", "fail", &sha),
+        ],
+    );
+    let r = ready(&["--verdicts", "old.json"]);
+    assert_eq!(
+        r.code, 1,
+        "stale or failing verdicts are not PASS: {}",
+        r.out
+    );
+    write(d.path(), "bad-v.json", "[{\"gate\": 1}]");
+    assert_eq!(ready(&["--verdicts", "bad-v.json"]).code, 3);
     let mut s2 = snap.clone();
     s2["checks"][0]["state"] = "fail".into();
     s2["labels"] = serde_json::json!(["kojo:stop"]);
@@ -856,10 +889,8 @@ fn gate_ready_from_snapshot() {
             &sha,
             "--base",
             "staging",
-            "--critic-sha",
-            &sha,
-            "--witness-sha",
-            &sha,
+            "--verdicts",
+            "v.json",
         ],
         Some(&s2.to_string()),
     );
@@ -874,6 +905,119 @@ fn gate_ready_from_snapshot() {
         .code,
         3
     );
+}
+
+#[test]
+fn gates_read_config_from_the_merge_base_not_the_branch() {
+    // Deleting kojo.json: tier0 13, scope 15.
+    let d = repo_with_config(None);
+    write(d.path(), "docs/a.md", "a\n");
+    commit_all(d.path(), "docs");
+    assert_eq!(
+        kojo(d.path(), &["check", "tier0", "--base", "staging"]).code,
+        0
+    );
+    git(d.path(), &["rm", "-q", "kojo.json"]);
+    commit_all(d.path(), "drop config");
+    let t = kojo(d.path(), &["check", "tier0", "--base", "staging"]);
+    assert_eq!(t.code, 13, "{}", t.out);
+    assert!(t.out.contains("kojo.json"));
+    let s = kojo(
+        d.path(),
+        &["check", "scope", "--base", "staging", "--allowed", "**"],
+    );
+    assert_eq!(s.code, 15, "{}", s.out);
+    let rt = kojo(d.path(), &["check", "ratchet", "--base", "staging"]);
+    assert_eq!(
+        rt.code, 0,
+        "rules still come from the base copy: {}",
+        rt.out
+    );
+
+    // Loosening kojo.json on the branch: the base copy still rules, kojo.json is caught.
+    let d = repo_with_config(None);
+    let mut cfg = read_json(&d.path().join("kojo.json"));
+    cfg["boundaries"]["protectedPaths"] = serde_json::json!([]);
+    cfg["boundaries"]["tier0BlockedPaths"] = serde_json::json!([]);
+    std::fs::write(d.path().join("kojo.json"), cfg.to_string()).unwrap();
+    commit_all(d.path(), "loosen");
+    let s = kojo(
+        d.path(),
+        &["check", "scope", "--base", "staging", "--allowed", "**"],
+    );
+    assert_eq!(s.code, 15, "{}", s.out);
+    assert!(s.out.contains("kojo.json"));
+    let t = kojo(d.path(), &["check", "tier0", "--base", "staging"]);
+    assert_eq!(t.code, 13, "{}", t.out);
+    assert!(t.out.contains("MISS  no kojo.json change"));
+
+    // A protected path added on the base is enforced even if the branch removes it.
+    let d = repo();
+    let r = kojo(d.path(), &["init", "--non-interactive", "--team", "ABC"]);
+    assert_eq!(r.code, 0, "{}", r.out);
+    let mut cfg = read_json(&d.path().join("kojo.json"));
+    cfg["boundaries"]["protectedPaths"]
+        .as_array_mut()
+        .unwrap()
+        .push("src/secret/**".into());
+    std::fs::write(d.path().join("kojo.json"), cfg.to_string()).unwrap();
+    commit_all(d.path(), "kojo");
+    git(d.path(), &["checkout", "-q", "-b", "kojo/ABC-2-x"]);
+    let mut loose = cfg.clone();
+    loose["boundaries"]["protectedPaths"] = serde_json::json!([]);
+    std::fs::write(d.path().join("kojo.json"), loose.to_string()).unwrap();
+    write(d.path(), "src/secret/k.ts", "x\n");
+    let s = kojo(
+        d.path(),
+        &["check", "scope", "--base", "staging", "--allowed", "**"],
+    );
+    assert_eq!(s.code, 15, "{}", s.out);
+    assert!(s.out.contains("src/secret/k.ts"), "{}", s.out);
+}
+
+#[test]
+fn gates_see_both_sides_of_a_rename() {
+    let d = repo();
+    let r = kojo(d.path(), &["init", "--non-interactive", "--team", "ABC"]);
+    assert_eq!(r.code, 0, "{}", r.out);
+    let mut cfg = read_json(&d.path().join("kojo.json"));
+    cfg["boundaries"]["protectedPaths"]
+        .as_array_mut()
+        .unwrap()
+        .push("src/secret/**".into());
+    std::fs::write(d.path().join("kojo.json"), cfg.to_string()).unwrap();
+    write(d.path(), "src/secret/key.ts", "export const k = 1;\n");
+    write(
+        d.path(),
+        "db/migrations/001.sql",
+        "create table t(id int);\n",
+    );
+    commit_all(d.path(), "base");
+    git(d.path(), &["checkout", "-q", "-b", "kojo/ABC-3-mv"]);
+    std::fs::create_dir_all(d.path().join("src/public")).unwrap();
+    git(d.path(), &["mv", "src/secret/key.ts", "src/public/key.ts"]);
+    commit_all(d.path(), "move protected file out");
+    let s = kojo(
+        d.path(),
+        &[
+            "check",
+            "scope",
+            "--base",
+            "staging",
+            "--allowed",
+            "src/public/**",
+        ],
+    );
+    assert_eq!(s.code, 15, "{}", s.out);
+    assert!(s.out.contains("src/secret/key.ts"), "{}", s.out);
+    git(d.path(), &["checkout", "-q", "staging"]);
+    git(d.path(), &["checkout", "-q", "-b", "kojo/ABC-4-mig"]);
+    std::fs::create_dir_all(d.path().join("db/old")).unwrap();
+    git(d.path(), &["mv", "db/migrations/001.sql", "db/old/001.txt"]);
+    commit_all(d.path(), "move migration out");
+    let t = kojo(d.path(), &["check", "tier0", "--base", "staging"]);
+    assert_eq!(t.code, 13, "{}", t.out);
+    assert!(t.out.contains("MISS  no DB migration"), "{}", t.out);
 }
 
 // ---------- guard ----------

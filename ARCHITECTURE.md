@@ -123,11 +123,13 @@ kojo init  ->  kojo init --baseline  ->  kojo doctor  ->  kojo try  ->  kojo ins
 2. **Ask 5 questions** (only what detection cannot decide): runtime, tracker, preview, guardrails (base branch, WIP cap), signals.
    - Terminal: a short prompt per question, Enter keeps the detected default.
    - Agents: `kojo init --json` lists the questions with options and defaults. The agent asks in chat, then reruns with flags (`--runtime`, `--tracker`, `--preview`, `--base`, `--signals`, `--team`).
+   - It also asks for the app repo (`--app-repo`) and the tracker team key (`--team`, with `--tracker-url`), checks both are reachable and refuses to write when they are not (`--skip-reachability` records the skip). It wires `kojo mcp` for Claude Code (`.mcp.json`) and Cursor (`.cursor/mcp.json`) and offers routines (`--routines <runtime>`).
 3. **Generate**: writes `kojo.json` (schema 2.0.0) once.
    - **Never overwrites.** A rerun prints a diff. Same answers give `changes: 0`.
    - `--dry-run` writes nothing. `--baseline` updates ONLY `ratchet.baseline` (owner approves).
 4. **Verify**: `kojo doctor` checks git, config, invariants, paths, baseline, all 6 adapters, guard pin and skills lock. One `FIX:` per problem.
 5. **Rehearse**: `kojo try` walks one synthetic card locally and proves every gate before a real one runs.
+   - **Fresh clone: run `kojo init` first.** The hook files `.claude/settings.local.json` and `.cursor/hooks.json` are per machine and gitignored, so a fresh clone has no guard wiring until `kojo init` (or `kojo init --non-interactive`) writes it. `kojo try` stops at preflight until then.
    - Temp clone that shares objects with the repo (no refs, files or branches written in the repo), synthetic branch `<branchPrefix><KEY>-<id>-kojo-try` with a key derived from `repo.issueKeyPattern`, a 1-line smoke note.
    - Runs `branch-name`, `fresh`, `slice-size`, `tier0`, `pr-body` (generated 5-part body), `scope`, `tokens`, `ratchet`, `guard` (pin check plus a probe the guard must deny).
    - One table row per step with exit code and ms, `FIX:` lines on failures, `--json` for agents. Always deletes the clone (`--keep` to debug, `--dry-run` for the plan). Never pushes or merges.
@@ -159,6 +161,12 @@ kojo init  ->  kojo init --baseline  ->  kojo doctor  ->  kojo try  ->  kojo ins
 | `kojo guard --post` | 0 no protected change | 2 restored and blocked |
 | `kojo try [--json] [--keep] [--dry-run]` | 0 (warnings allowed) | 1 gate failed, 2 preflight stop (kojo.json or doctor), 3 unknown |
 | `kojo install --harness NAME` | 0 | 4 lock drift, 5 foreign folder |
+| `kojo install --verify` / `--write-lock` | 0 | 4 lock drift / 1 write failed |
+| `kojo validate` / `kojo lint skills` | 0 | 1 errors (missing shellcheck is an error) |
+| `kojo doctor --station NAME` | 0 | 1 a station need is missing or unreachable |
+| `kojo station list\|print NAME` | 0 | 1 unknown station |
+| `kojo routines list\|print\|prompt\|install` | 0 | 1 unknown runtime or routine |
+| `kojo mcp` | stdio JSON-RPC server (read-only tools) | |
 
 - `kojo check ready` reads a normalized `PrSnapshot` from the vcs adapter. Gates never call a vendor API.
 

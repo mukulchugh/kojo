@@ -14,7 +14,8 @@ This repository is structured in two layers:
 2. **Copy `examples/sample-app/`** to `examples/<your-org>/` and fill in your target app repo, Linear team key, Owner, and connectors.
 3. **Follow [`SETUP.md`](SETUP.md)** step by step to create your Linear labels, GitHub branch protections, Upstash QStash account, bots, and connectors.
 4. **Paste [`shared-template.md`](shared-template.md)** at the top of every station bot's system prompt, followed by its card from [`stations/`](stations/).
-5. **Run the first 20 cards manually** (each station moves its own `station:*` label) before enabling automated Conveyor routing and Foreman retros.
+5. **In each fresh clone of the app repo, run `kojo init` before `kojo try`.** Hook files are per machine and gitignored, so `kojo init` (or `kojo init --non-interactive`) rewires the guard, MCP and routines. Then `kojo doctor` and `kojo try`.
+6. **Run the first 20 cards manually** (each station moves its own `station:*` label) before enabling automated Conveyor routing and Foreman retros.
 
 ---
 

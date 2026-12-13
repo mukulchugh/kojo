@@ -15,6 +15,7 @@ Follow these steps in order to stand up a new Kojo instance for your team.
   - Any protected paths or modules
 - [ ] Verify GitHub Actions is enabled so `.github/workflows/check.yml` runs on every push and PR.
 - [ ] Protect `main` in your config repo: require pull requests and disallow direct pushes.
+- [ ] In every fresh clone of the app repo, run `kojo init` before `kojo try` (hook files are per machine and gitignored), then `kojo doctor`.
 
 ---
 

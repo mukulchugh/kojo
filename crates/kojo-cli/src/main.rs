@@ -1,0 +1,451 @@
+//! `kojo`: one binary for the Kojo software factory.
+//! Simple outside (`kojo init`, `kojo doctor`, one `kojo.json`), deterministic inside.
+
+mod doctor;
+mod init;
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use kojo_core::gates::{self, Ctx};
+use kojo_core::report::Report;
+use kojo_core::{config, guard, install};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+#[derive(Parser)]
+#[command(
+    name = "kojo",
+    version,
+    about = "Kojo: a universal, vendor-free software factory. Every failure prints one exact FIX line."
+)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Onboard a repo: detect, ask 5 questions, write kojo.json (never overwrites).
+    Init(init::InitArgs),
+    /// Check that the repo, kojo.json, adapters, guard and skills are ready.
+    Doctor {
+        #[arg(long)]
+        repo_root: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Validate kojo.json (schema, invariants, adapters; paths with --repo-root).
+    Config {
+        path: Option<PathBuf>,
+        #[arg(long)]
+        repo_root: Option<PathBuf>,
+        #[arg(long)]
+        print_effective: bool,
+    },
+    /// Run one deterministic gate. Fixed exit codes, FIX lines on failure.
+    Check(CheckArgs),
+    /// PreToolUse hook: reads hook JSON on stdin, answers allow, ask or deny.
+    Guard {
+        /// Check the binary against its pinned <exe>.sha256.
+        #[arg(long)]
+        verify: bool,
+    },
+    /// Install hash-pinned skills for a runtime.
+    Install {
+        #[arg(long, required_unless_present = "verify")]
+        harness: Option<String>,
+        #[arg(long)]
+        target: Option<PathBuf>,
+        /// Skills plugin folder (skills/, skills.lock.json). Default: found from the current dir.
+        #[arg(long)]
+        source: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        /// Only verify skills.lock.json against the skills folder.
+        #[arg(long)]
+        verify: bool,
+    },
+}
+
+#[derive(Args)]
+struct CheckArgs {
+    #[arg(long, global = true)]
+    repo_root: Option<PathBuf>,
+    /// Print the report as JSON.
+    #[arg(long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    gate: Gate,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum HashKind {
+    Spec,
+    Contract,
+}
+
+#[derive(Subcommand)]
+enum Gate {
+    /// Branch is <prefix><KEY>-<id>-<slug>. 0 ok, 1 invalid.
+    BranchName {
+        name: String,
+        #[arg(long)]
+        key: Option<String>,
+    },
+    /// Changed lines under the cap. 0 ok, 12 over.
+    SliceSize {
+        #[arg(long)]
+        base: Option<String>,
+        #[arg(long)]
+        cap: Option<u64>,
+    },
+    /// Tier 0 decided by code. 0 tier:0, 13 tier:1.
+    Tier0 {
+        #[arg(long)]
+        base: Option<String>,
+    },
+    /// No new skips, suppressions, deleted tests, loosened thresholds. 0 ok, 21 worse.
+    Ratchet {
+        #[arg(long)]
+        base: Option<String>,
+    },
+    /// Design tokens and forbidden patterns in added lines. 0 ok, 19 findings.
+    Tokens {
+        #[arg(long)]
+        base: Option<String>,
+    },
+    /// Changed files inside allowed paths, outside protected paths. 0 ok, 15 drift.
+    Scope {
+        #[arg(long)]
+        spec: Option<PathBuf>,
+        #[arg(long)]
+        allowed: Vec<String>,
+        #[arg(long)]
+        base: Option<String>,
+    },
+    /// Daily proactive card cap per station. 0 under, 16 at cap.
+    Cap {
+        #[arg(long)]
+        station: String,
+        #[arg(long)]
+        state: PathBuf,
+        #[arg(long)]
+        cap: Option<u64>,
+        #[arg(long)]
+        record: bool,
+        #[arg(long)]
+        card: Option<String>,
+        /// YYYY-MM-DD (default: today).
+        #[arg(long)]
+        date: Option<String>,
+        /// Day boundary offset like +05:30 (default: local time).
+        #[arg(long)]
+        utc_offset: Option<String>,
+    },
+    /// HEAD contains the latest base tip. 0 fresh, 10 stale.
+    Fresh {
+        #[arg(long)]
+        base: Option<String>,
+        #[arg(long, default_value = "origin")]
+        remote: String,
+        #[arg(long)]
+        no_fetch: bool,
+    },
+    /// sha256 of a frozen spec body or criteria contract. 0, 1 on missing markers.
+    #[command(alias = "hashes")]
+    Hash {
+        #[arg(value_enum)]
+        kind: HashKind,
+        file: PathBuf,
+    },
+    /// Same failure on the same SHA is sent once. 0 new, 20 seen.
+    Failsig {
+        #[arg(long)]
+        card: String,
+        #[arg(long)]
+        sha: String,
+        #[arg(long)]
+        check: String,
+        #[arg(long)]
+        status: String,
+        #[arg(long)]
+        log: Option<PathBuf>,
+        #[arg(long)]
+        state: Option<PathBuf>,
+        #[arg(long)]
+        record: bool,
+    },
+    /// PR body has every required part. 0 ok, 14 missing.
+    PrBody {
+        file: PathBuf,
+        #[arg(long)]
+        docs: bool,
+        #[arg(long, default_value_t = 40)]
+        max_lines: usize,
+    },
+    /// Ready for the owner, from a normalized PR snapshot (vcs adapter JSON). 0 ready, 1 not, 3 unknown.
+    Ready {
+        /// PrSnapshot JSON file, or - for stdin.
+        #[arg(long)]
+        snapshot: PathBuf,
+        #[arg(long)]
+        sha: String,
+        #[arg(long)]
+        base: Option<String>,
+        #[arg(long, default_value = "kojo:stop")]
+        stop_label: String,
+        #[arg(long)]
+        critic_sha: Option<String>,
+        #[arg(long)]
+        witness_sha: Option<String>,
+        #[arg(long)]
+        sentinel_sha: Option<String>,
+        /// The card carries a security or migration flag (Sentinel required).
+        #[arg(long)]
+        flagged: bool,
+    },
+}
+
+/// --repo-root, else the git top level of the current dir, else the current dir.
+pub fn resolve_root(given: Option<&Path>) -> PathBuf {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    match given {
+        Some(p) => std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()),
+        None => kojo_core::git::toplevel(&cwd).unwrap_or(cwd),
+    }
+}
+
+fn emit(r: &Report, json: bool) -> i32 {
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&r.to_json()).unwrap_or_default()
+        );
+    } else {
+        print!("{}", r.text());
+    }
+    r.code
+}
+
+fn read_snapshot(p: &Path) -> Result<kojo_core::protocol::PrSnapshot, String> {
+    let text = if p == Path::new("-") {
+        let mut s = String::new();
+        std::io::stdin()
+            .read_to_string(&mut s)
+            .map_err(|e| e.to_string())?;
+        s
+    } else {
+        std::fs::read_to_string(p).map_err(|e| format!("cannot read {}: {e}", p.display()))?
+    };
+    serde_json::from_str(&text).map_err(|e| format!("snapshot is not a PrSnapshot: {e}"))
+}
+
+fn run_check(a: CheckArgs) -> i32 {
+    let root = resolve_root(a.repo_root.as_deref());
+    let ctx = Ctx::new(&root);
+    let r = match a.gate {
+        Gate::BranchName { name, key } => gates::branch_name(&ctx, &name, key.as_deref()),
+        Gate::SliceSize { base, cap } => gates::slice_size(&ctx, base.as_deref(), cap),
+        Gate::Tier0 { base } => gates::tier0(&ctx, base.as_deref()),
+        Gate::Ratchet { base } => gates::ratchet(&ctx, base.as_deref()),
+        Gate::Tokens { base } => gates::tokens(&ctx, base.as_deref()),
+        Gate::Scope {
+            spec,
+            allowed,
+            base,
+        } => gates::scope(&ctx, spec.as_deref(), &allowed, base.as_deref()),
+        Gate::Cap {
+            station,
+            state,
+            cap,
+            record,
+            card,
+            date,
+            utc_offset,
+        } => {
+            let date = match (date, utc_offset) {
+                (Some(d), _) => Some(d),
+                (None, Some(o)) => match gates::today(Some(&o)) {
+                    Ok(d) => Some(d),
+                    Err(e) => {
+                        let mut r = Report::new();
+                        r.out(format!("CAP   unknown: {e}"));
+                        r.fix("pass --utc-offset like +05:30, or --date YYYY-MM-DD");
+                        return emit(&r.done(gates::EXIT_CAP), a.json);
+                    }
+                },
+                _ => None,
+            };
+            gates::cap(
+                &ctx,
+                &gates::CapArgs {
+                    station: &station,
+                    state: &state,
+                    cap,
+                    record,
+                    card: card.as_deref(),
+                    date,
+                },
+            )
+        }
+        Gate::Fresh {
+            base,
+            remote,
+            no_fetch,
+        } => gates::fresh(&ctx, base.as_deref(), &remote, no_fetch),
+        Gate::Hash { kind, file } => gates::hash(
+            match kind {
+                HashKind::Spec => "spec",
+                HashKind::Contract => "contract",
+            },
+            &file,
+        ),
+        Gate::Failsig {
+            card,
+            sha,
+            check,
+            status,
+            log,
+            state,
+            record,
+        } => gates::failsig(&gates::FailsigArgs {
+            card: &card,
+            sha: &sha,
+            check: &check,
+            status: &status,
+            log: log.as_deref(),
+            state: state.as_deref(),
+            record,
+        }),
+        Gate::PrBody {
+            file,
+            docs,
+            max_lines,
+        } => gates::pr_body(&file, docs, max_lines),
+        Gate::Ready {
+            snapshot,
+            sha,
+            base,
+            stop_label,
+            critic_sha,
+            witness_sha,
+            sentinel_sha,
+            flagged,
+        } => {
+            let base = base.unwrap_or_else(|| {
+                ctx.cfg
+                    .as_ref()
+                    .map(|c| c.base_branch())
+                    .unwrap_or_else(|| "staging".into())
+            });
+            gates::ready(
+                read_snapshot(&snapshot),
+                &gates::ReadyArgs {
+                    sha: &sha,
+                    base: &base,
+                    stop_label: &stop_label,
+                    critic_sha: critic_sha.as_deref(),
+                    witness_sha: witness_sha.as_deref(),
+                    sentinel_sha: sentinel_sha.as_deref(),
+                    flagged,
+                },
+            )
+        }
+    };
+    emit(&r, a.json)
+}
+
+fn run_guard(verify: bool) -> i32 {
+    let exe = std::env::current_exe().ok();
+    let tamper = exe
+        .as_deref()
+        .map(guard::tamper_state)
+        .unwrap_or(guard::Tamper::Missing);
+    if verify {
+        println!("kojo-guard: {}", tamper.name());
+        if tamper == guard::Tamper::Ok {
+            return 0;
+        }
+        eprintln!("FIX: the owner pins the binary: sha256sum \"$(command -v kojo)\" | cut -d' ' -f1 > \"$(command -v kojo).sha256\"");
+        return 3;
+    }
+    let mut raw = String::new();
+    let _ = std::io::stdin().read_to_string(&mut raw);
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let root = kojo_core::git::toplevel(&cwd);
+    let d = guard::decide(&raw, root.as_deref(), tamper);
+    if let Some(reason) = &d.reason {
+        eprintln!("{reason}");
+    }
+    println!("{}", d.to_json());
+    d.exit_code()
+}
+
+fn run_install(
+    harness: Option<String>,
+    target: Option<PathBuf>,
+    source: Option<PathBuf>,
+    dry_run: bool,
+    verify: bool,
+) -> i32 {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let plugin = match source {
+        Some(s) => Some(install::Plugin { root: s }),
+        None => install::find_plugin(&cwd),
+    };
+    let Some(plugin) = plugin else {
+        let mut r = Report::new();
+        r.out("STOP  no skills plugin found (skills/ and skills.lock.json)");
+        r.fix("pass --source <plugin dir> or set KOJO_PLUGIN_DIR");
+        return emit(&r.done(2), false);
+    };
+    if verify {
+        return emit(&install::verify(&plugin), false);
+    }
+    let h = harness.unwrap_or_default();
+    let known = install::HARNESSES.contains(&h.as_str())
+        || kojo_core::adapters::find(kojo_core::adapters::Slot::Runtime, &h).is_some();
+    if !known {
+        let mut r = Report::new();
+        r.out(format!("STOP  unknown harness {h}"));
+        r.fix(format!(
+            "use one of {} (or custom with --target)",
+            install::HARNESSES.join(", ")
+        ));
+        return emit(&r.done(2), false);
+    }
+    emit(
+        &install::install(&plugin, &h, target.as_deref(), dry_run),
+        false,
+    )
+}
+
+fn main() {
+    let cli = Cli::parse();
+    let code = match cli.cmd {
+        Cmd::Init(a) => init::run(a),
+        Cmd::Doctor { repo_root, json } => doctor::run(&resolve_root(repo_root.as_deref()), json),
+        Cmd::Config {
+            path,
+            repo_root,
+            print_effective,
+        } => {
+            let root = repo_root.as_deref().map(|r| resolve_root(Some(r)));
+            let path = path.unwrap_or_else(|| {
+                root.clone()
+                    .unwrap_or_else(|| resolve_root(None))
+                    .join(kojo_core::CONFIG_NAME)
+            });
+            emit(&config::run(&path, root.as_deref(), print_effective), false)
+        }
+        Cmd::Check(a) => run_check(a),
+        Cmd::Guard { verify } => run_guard(verify),
+        Cmd::Install {
+            harness,
+            target,
+            source,
+            dry_run,
+            verify,
+        } => run_install(harness, target, source, dry_run, verify),
+    };
+    std::process::exit(code);
+}

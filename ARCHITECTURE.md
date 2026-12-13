@@ -1,0 +1,144 @@
+# Kojo Architecture
+
+Kojo turns asks into reviewed pull requests. A human merges every one.
+
+**Read this in 2 minutes.** Each section is a few bullets. Detail lives in code: `crates/kojo-core`.
+
+---
+
+## 1. Design principle
+
+**Simple outside. Serious inside.**
+
+| Outside (what people touch) | Inside (what makes it safe) |
+|---|---|
+| One binary: `kojo` | Rust core: deterministic gates, guard, installer |
+| One file: `kojo.json` | Embedded JSON Schema + hard invariants in code |
+| One command: `kojo init` | Detection, 5-question interview, `FIX:` on every failure |
+| Any tools you already use | 6 adapter slots, vendor knowledge as data only |
+
+- **Core is vendor-free.** No core logic branches on a vendor name. Tools live in one data table: `adapters::CATALOG`.
+- **Edge is TypeScript.** Webhook relay, queue workers and tracker sync run as a thin typed control plane that calls `kojo`.
+- **Git is the only assumption.** Hosting, tracking, previews, queues and agents are all adapters.
+- **Unknown is never a pass.** Every gate fails closed with an exact next step.
+
+---
+
+## 2. Universal core protocol
+
+Six data contracts. Every station and adapter speaks only these (`kojo_core::protocol`).
+
+| Contract | What it is | Key fields |
+|---|---|---|
+| `WorkItem` | One unit of work, tracker-neutral | `id`, `kind`, `state`, `size`, `flags` |
+| `FrozenSpec` | Spec locked by hash | `specHash`, `contractHash`, `criteria`, `allowedPaths` |
+| `BranchLease` | Exclusive right to push one branch | `branch`, `holder`, `baseSha`, `expiresAt` |
+| `GateVerdict` | One gate or review result on one SHA | `gate`, `sha`, `status`, `actor`, `fixes` |
+| `ProofArtifact` | Evidence for one criterion on one SHA | `criterionId`, `sha`, `evidence`, `status` |
+| `MergePacket` | The one screen the owner reads | `headSha`, `verdicts`, `proofs`, `tier`, `allowAutoMerge` |
+
+**Hard invariants** (enforced in types and code, not in prompts):
+
+- **`allowAutoMerge: false`** The type `AutoMergeOff` can only serialize `false` and rejects `true`. The `Vcs` adapter has no merge method.
+- **Staging target.** PRs target `repo.defaultBaseBranch` (staging). The guard denies pushes to and PRs into main.
+- **SHA-bound verdicts.** A verdict on an old SHA does not count. A new SHA reruns every gate.
+- **Fresh-context review.** The reviewer session must differ from the maker session (`MergePacket::validate`).
+- **Blind proof.** The proving session must differ from the reviewer session.
+- **`LIVE != PASS`.** `ProofStatus::Live` never counts as a pass.
+- **Tamper-proof guard.** `kojo guard` denies everything when the binary does not match its pinned `<exe>.sha256`.
+- **Hard caps.** `maxWipPrs <= 5`, `maxSliceLines <= 1000`. Configs can tighten, never loosen.
+- **Owner-only config.** `kojo.json` must sit in `protectedPaths` and `tier0BlockedPaths`. Edits need the owner's yes.
+
+---
+
+## 3. Six pluggable adapter contracts
+
+Each slot is a Rust trait (`kojo_core::adapters`). Pick one per slot in `kojo.json` under `adapters`.
+
+| Slot | Contract (minimal) | Supported now | Zero-infra default |
+|---|---|---|---|
+| `runtime` | `dispatch(job) -> run id` | claude-code, codex, cursor, grok, pi, opencode, manual | `manual` |
+| `vcs` | `open_pr`, `snapshot`, `comment` (**no merge**) | github, gitlab, bitbucket, forgejo, gitea, git | `git` |
+| `tracker` | `get`, `post`, `set_state` | linear, github-issues, gitlab-issues, jira, shortcut, plane, none | `none` (PR-only) |
+| `preview` | `url_for(pr, sha) -> url?` | vercel, netlify, cloudflare, fly, render, docker, local-playwright, url-template, none | `none` |
+| `queue` | `publish`, `acquire_lease`, `release_lease`, `stopped` | local, upstash, redis, postgres, sqs, temporal | `local` (files) |
+| `signals` | `poll(since) -> signals` (read-only) | posthog, datadog, sentry, grafana, slack, teams, webhook, none | `none` |
+
+**Escape hatch for any tool:** `"kind": "custom"` plus one of:
+
+- `command`: reads one JSON request on stdin `{"slot","op","payload"}`, writes `{"ok":true,"result":...}` on stdout.
+- `webhook`: an HTTPS endpoint with the same JSON contract.
+
+```json
+"adapters": {
+  "runtime": { "kind": "custom", "command": "my-runner --json" },
+  "vcs":     { "kind": "gitlab" },
+  "tracker": { "kind": "jira", "envVars": ["TRACKER_TOKEN"] },
+  "preview": { "kind": "url-template" },
+  "queue":   { "kind": "local" },
+  "signals": { "kind": "none" }
+}
+```
+
+- **Secrets never live in `kojo.json`.** Only env var NAMES (`envVars`). The schema rejects token-shaped values.
+- **Adding a tool is one catalog row.** No core change. Guard rules (CI paths, merge commands) come from the same row.
+- **Old files keep working.** Schema `1.0.0` and `1.1.0` load as-is; adapters are derived from legacy fields.
+
+---
+
+## 4. Onboarding flow
+
+**Install to first reviewed PR in minutes.**
+
+```
+kojo init  ->  kojo init --baseline  ->  kojo doctor  ->  kojo install  ->  first tiny card
+```
+
+1. **Auto-detect** (no obvious questions): stack (Node with npm, pnpm, yarn or bun; Rust; Go; Python with uv, poetry or pip), monorepo layout, base branch, commands (`test`, `lint`, `typecheck`, `build`, `e2e`), docs (`AGENTS.md`, `CLAUDE.md`, `DESIGN.md`, `docs/decisions/`), token files, migration dirs, VCS host from the remote, preview host from config files, installed runtimes.
+2. **Ask 5 questions** (only what detection cannot decide): runtime, tracker, preview, guardrails (base branch, WIP cap), signals.
+   - Terminal: a short prompt per question, Enter keeps the detected default.
+   - Agents: `kojo init --json` lists the questions with options and defaults. The agent asks in chat, then reruns with flags (`--runtime`, `--tracker`, `--preview`, `--base`, `--signals`, `--team`).
+3. **Generate**: writes `kojo.json` (schema 2.0.0) once.
+   - **Never overwrites.** A rerun prints a diff. Same answers give `changes: 0`.
+   - `--dry-run` writes nothing. `--baseline` updates ONLY `ratchet.baseline` (owner approves).
+4. **Verify**: `kojo doctor` checks git, config, invariants, paths, baseline, all 6 adapters, guard pin and skills lock. One `FIX:` per problem.
+5. **Install skills**: `kojo install --harness <runtime>` verifies `skills.lock.json` SHA-256 pins, then installs portable skills.
+6. **First PR**: walk one tiny card from intake to a reviewed PR. The owner merges.
+
+---
+
+## 5. Commands and exit codes
+
+| Command | Pass | Fail |
+|---|---|---|
+| `kojo config [PATH] [--repo-root DIR] [--print-effective]` | 0 | 1 invalid, 2 unreadable |
+| `kojo doctor [--json]` | 0 | 1 |
+| `kojo check branch-name` | 0 | 1 |
+| `kojo check fresh` | 0 | 10 stale |
+| `kojo check slice-size` | 0 | 12 over cap |
+| `kojo check tier0` | 0 | 13 tier:1 |
+| `kojo check pr-body` | 0 | 14 |
+| `kojo check scope` | 0 | 15 drift |
+| `kojo check cap` | 0 | 16 at cap |
+| `kojo check tokens` | 0 | 19 |
+| `kojo check failsig` | 0 new | 20 seen |
+| `kojo check ratchet` | 0 | 21 worse |
+| `kojo check hash spec\|contract` | 0 | 1 |
+| `kojo check ready --snapshot FILE` | 0 | 1 not ready, 3 unknown |
+| `kojo guard` | 0 allow or ask | 2 deny |
+| `kojo install --harness NAME` | 0 | 4 lock drift, 5 foreign folder |
+
+- `kojo check ready` reads a normalized `PrSnapshot` from the vcs adapter. Gates never call a vendor API.
+
+---
+
+## 6. Layout
+
+| Path | What |
+|---|---|
+| `crates/kojo-core` | Protocol, adapters, config, detect, baseline, gates, guard, install |
+| `crates/kojo-core/schema` | `kojo.schema.json` (2.0.0) and `starter.kojo.json`, embedded in the binary |
+| `crates/kojo-cli` | The `kojo` binary |
+| `plugins/kojo-skills` | Portable skills, hash-pinned by `skills.lock.json` |
+
+**Next:** TypeScript edge control plane (relay, queue workers, tracker sync) calling `kojo` for every decision.

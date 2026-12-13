@@ -1,0 +1,730 @@
+//! The 6 pluggable adapter slots.
+//!
+//! Core logic never branches on a vendor. Everything Kojo knows about a specific tool is
+//! plain data in [`CATALOG`] (names, config files, CI paths, merge commands to block).
+//! Any tool not listed plugs in through `kind: "custom"` with a `command` (JSON on stdin,
+//! JSON on stdout) or an HTTPS `webhook` speaking the same contract.
+
+use crate::protocol::{BranchLease, PrSnapshot, WorkItem, WorkState};
+use crate::report::{closest, Diag, Level};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+/// One of the six adapter slots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Slot {
+    Runtime,
+    Vcs,
+    Tracker,
+    Preview,
+    Queue,
+    Signals,
+}
+
+impl Slot {
+    pub const ALL: [Slot; 6] = [
+        Slot::Runtime,
+        Slot::Vcs,
+        Slot::Tracker,
+        Slot::Preview,
+        Slot::Queue,
+        Slot::Signals,
+    ];
+    pub fn name(self) -> &'static str {
+        match self {
+            Slot::Runtime => "runtime",
+            Slot::Vcs => "vcs",
+            Slot::Tracker => "tracker",
+            Slot::Preview => "preview",
+            Slot::Queue => "queue",
+            Slot::Signals => "signals",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Slot> {
+        Slot::ALL.into_iter().find(|x| x.name() == s)
+    }
+    /// What the slot does, in one line.
+    pub fn purpose(self) -> &'static str {
+        match self {
+            Slot::Runtime => "runs station agents (writes, reviews, proves)",
+            Slot::Vcs => "hosts branches and pull requests",
+            Slot::Tracker => "holds work items and handoff posts",
+            Slot::Preview => "gives a URL per PR or SHA for blind proof",
+            Slot::Queue => "durable events, branch leases, WIP caps, stop switch",
+            Slot::Signals => "read-only production signals for proactive cards",
+        }
+    }
+    /// Zero-infra default used when a config does not name an adapter.
+    pub fn default_kind(self) -> &'static str {
+        match self {
+            Slot::Runtime => "manual",
+            Slot::Vcs => "git",
+            Slot::Tracker => "none",
+            Slot::Preview => "none",
+            Slot::Queue => "local",
+            Slot::Signals => "none",
+        }
+    }
+}
+
+/// Catalog data for one adapter. Data only: no behavior.
+#[derive(Debug, Clone, Copy)]
+pub struct AdapterSpec {
+    pub slot: Slot,
+    pub kind: &'static str,
+    pub label: &'static str,
+    /// Repo files that suggest this adapter (detection and tier-0 infra rules).
+    pub config_files: &'static [&'static str],
+    /// CI definition paths this host runs (protected by the guard).
+    pub ci_paths: &'static [&'static str],
+    /// Regex fragments for CLI merge or auto-merge commands the guard blocks.
+    pub merge_cli: &'static [&'static str],
+    /// Remote URL host fragments that identify this VCS host.
+    pub remote_hosts: &'static [&'static str],
+    /// Executables or repo paths that show this runtime is installed.
+    pub detect_bins: &'static [&'static str],
+    pub detect_paths: &'static [&'static str],
+    /// Default skills folder for a runtime (installer).
+    pub skills_target: Option<&'static str>,
+    /// Needs a command or webhook (custom escape hatch).
+    pub needs_endpoint: bool,
+}
+
+impl AdapterSpec {
+    const fn new(slot: Slot, kind: &'static str, label: &'static str) -> Self {
+        Self {
+            slot,
+            kind,
+            label,
+            config_files: &[],
+            ci_paths: &[],
+            merge_cli: &[],
+            remote_hosts: &[],
+            detect_bins: &[],
+            detect_paths: &[],
+            skills_target: None,
+            needs_endpoint: false,
+        }
+    }
+}
+
+macro_rules! spec {
+    ($slot:ident, $kind:expr, $label:expr $(, $f:ident : $v:expr)* $(,)?) => {
+        AdapterSpec { $($f: $v,)* ..AdapterSpec::new(Slot::$slot, $kind, $label) }
+    };
+}
+
+/// Every adapter Kojo knows by name. Add a row to support a tool; Core code never changes.
+pub const CATALOG: &[AdapterSpec] = &[
+    // runtime
+    spec!(Runtime, "claude-code", "Claude Code", detect_bins: &["claude"], detect_paths: &[".claude", "CLAUDE.md"], skills_target: Some("~/.claude/skills")),
+    spec!(Runtime, "codex", "Codex", detect_bins: &["codex"], detect_paths: &[".codex"], skills_target: Some("~/.codex/skills")),
+    spec!(Runtime, "cursor", "Cursor", detect_bins: &["cursor-agent", "cursor"], detect_paths: &[".cursor", ".cursorrules"], skills_target: Some("~/.cursor/skills")),
+    spec!(Runtime, "grok", "Grok", detect_bins: &["grok"], detect_paths: &[".grok"], skills_target: Some("~/.agents/skills")),
+    spec!(Runtime, "pi", "Pi", detect_bins: &["pi"], detect_paths: &[".pi"], skills_target: Some("~/.pi/agent/skills")),
+    spec!(Runtime, "opencode", "OpenCode", detect_bins: &["opencode"], detect_paths: &[".opencode", "opencode.json"], skills_target: Some("~/.config/opencode/skills")),
+    spec!(Runtime, "manual", "Manual (a human runs each station)"),
+    spec!(Runtime, "custom", "Custom runner (command or webhook)", needs_endpoint: true),
+    // vcs
+    spec!(Vcs, "github", "GitHub", ci_paths: &[".github/workflows/"], remote_hosts: &["github.com"],
+        merge_cli: &[r"gh +pr +merge( |$)", r"gh +api .*(-X|--method)[ =]*(PUT|POST).*(/merge|/auto-merge)", r"gh +api +graphql.*(mergePullRequest|enablePullRequestAutoMerge)"]),
+    spec!(Vcs, "gitlab", "GitLab", ci_paths: &[".gitlab-ci.yml", ".gitlab/"], remote_hosts: &["gitlab"],
+        merge_cli: &[r"glab +mr +merge( |$)", r"glab +api .*merge"]),
+    spec!(Vcs, "bitbucket", "Bitbucket", ci_paths: &["bitbucket-pipelines.yml"], remote_hosts: &["bitbucket.org"]),
+    spec!(Vcs, "forgejo", "Forgejo", ci_paths: &[".forgejo/workflows/"], remote_hosts: &["codeberg.org"], merge_cli: &[r"(tea|fj) +(pr|pulls) +merge"]),
+    spec!(Vcs, "gitea", "Gitea", ci_paths: &[".gitea/workflows/"], merge_cli: &[r"tea +pulls +merge"]),
+    spec!(Vcs, "git", "Plain git (local branches, no hosted PRs)"),
+    spec!(Vcs, "custom", "Custom VCS host", needs_endpoint: true),
+    // tracker
+    spec!(Tracker, "linear", "Linear"),
+    spec!(Tracker, "github-issues", "GitHub Issues"),
+    spec!(Tracker, "gitlab-issues", "GitLab Issues"),
+    spec!(Tracker, "jira", "Jira"),
+    spec!(Tracker, "shortcut", "Shortcut"),
+    spec!(Tracker, "plane", "Plane"),
+    spec!(Tracker, "none", "None (PR-only)"),
+    spec!(Tracker, "custom", "Custom tracker", needs_endpoint: true),
+    // preview
+    spec!(Preview, "vercel", "Vercel", config_files: &["vercel.json"]),
+    spec!(Preview, "netlify", "Netlify", config_files: &["netlify.toml"]),
+    spec!(Preview, "cloudflare", "Cloudflare", config_files: &["wrangler.toml", "wrangler.jsonc"]),
+    spec!(Preview, "fly", "Fly", config_files: &["fly.toml"]),
+    spec!(Preview, "render", "Render", config_files: &["render.yaml"]),
+    spec!(Preview, "docker", "Docker (local container)", config_files: &["docker-compose.yml", "compose.yaml"]),
+    spec!(Preview, "local-playwright", "Local browser run"),
+    spec!(
+        Preview,
+        "url-template",
+        "Any URL template (preview.urlPattern)"
+    ),
+    spec!(Preview, "none", "None"),
+    spec!(Preview, "custom", "Custom preview", needs_endpoint: true),
+    // queue
+    spec!(Queue, "local", "Local files (zero infra)"),
+    spec!(Queue, "upstash", "Upstash QStash + Redis"),
+    spec!(Queue, "redis", "Redis"),
+    spec!(Queue, "postgres", "Postgres"),
+    spec!(Queue, "sqs", "SQS"),
+    spec!(Queue, "temporal", "Temporal"),
+    spec!(Queue, "custom", "Custom queue", needs_endpoint: true),
+    // signals
+    spec!(Signals, "posthog", "PostHog"),
+    spec!(Signals, "datadog", "Datadog"),
+    spec!(Signals, "sentry", "Sentry"),
+    spec!(Signals, "grafana", "Grafana"),
+    spec!(Signals, "slack", "Slack (read-only)"),
+    spec!(Signals, "teams", "Teams (read-only)"),
+    spec!(Signals, "webhook", "Generic webhook", needs_endpoint: true),
+    spec!(Signals, "none", "None"),
+    spec!(Signals, "custom", "Custom signals", needs_endpoint: true),
+];
+
+/// Catalog rows for one slot.
+pub fn catalog(slot: Slot) -> impl Iterator<Item = &'static AdapterSpec> {
+    CATALOG.iter().filter(move |s| s.slot == slot)
+}
+
+/// Kind names for one slot.
+pub fn kinds(slot: Slot) -> Vec<&'static str> {
+    catalog(slot).map(|s| s.kind).collect()
+}
+
+/// Catalog row for a slot and kind.
+pub fn find(slot: Slot, kind: &str) -> Option<&'static AdapterSpec> {
+    catalog(slot).find(|s| s.kind == kind)
+}
+
+/// CI definition paths of every known VCS host (the guard protects them all).
+pub fn all_ci_paths() -> Vec<&'static str> {
+    CATALOG
+        .iter()
+        .flat_map(|s| s.ci_paths.iter().copied())
+        .collect()
+}
+
+/// Merge command fragments of every known VCS host (the guard blocks them all).
+pub fn all_merge_cli() -> Vec<&'static str> {
+    CATALOG
+        .iter()
+        .flat_map(|s| s.merge_cli.iter().copied())
+        .collect()
+}
+
+/// Host config files of every known preview host (infra for the tier-0 rule).
+pub fn all_host_config_files() -> Vec<&'static str> {
+    CATALOG
+        .iter()
+        .filter(|s| s.slot == Slot::Preview && s.kind != "docker")
+        .flat_map(|s| s.config_files.iter().copied())
+        .collect()
+}
+
+/// One configured adapter.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdapterRef {
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_vars: Vec<String>,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub options: Map<String, Value>,
+}
+
+impl AdapterRef {
+    pub fn kind(kind: &str) -> Self {
+        Self {
+            kind: kind.into(),
+            command: None,
+            webhook: None,
+            env_vars: vec![],
+            options: Map::new(),
+        }
+    }
+}
+
+/// The six slots as configured (or derived for 1.x files).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AdaptersConfig {
+    pub runtime: AdapterRef,
+    pub vcs: AdapterRef,
+    pub tracker: AdapterRef,
+    pub preview: AdapterRef,
+    pub queue: AdapterRef,
+    pub signals: AdapterRef,
+}
+
+impl Default for AdaptersConfig {
+    fn default() -> Self {
+        Self {
+            runtime: AdapterRef::kind(Slot::Runtime.default_kind()),
+            vcs: AdapterRef::kind(Slot::Vcs.default_kind()),
+            tracker: AdapterRef::kind(Slot::Tracker.default_kind()),
+            preview: AdapterRef::kind(Slot::Preview.default_kind()),
+            queue: AdapterRef::kind(Slot::Queue.default_kind()),
+            signals: AdapterRef::kind(Slot::Signals.default_kind()),
+        }
+    }
+}
+
+impl AdaptersConfig {
+    pub fn get(&self, slot: Slot) -> &AdapterRef {
+        match slot {
+            Slot::Runtime => &self.runtime,
+            Slot::Vcs => &self.vcs,
+            Slot::Tracker => &self.tracker,
+            Slot::Preview => &self.preview,
+            Slot::Queue => &self.queue,
+            Slot::Signals => &self.signals,
+        }
+    }
+    pub fn get_mut(&mut self, slot: Slot) -> &mut AdapterRef {
+        match slot {
+            Slot::Runtime => &mut self.runtime,
+            Slot::Vcs => &mut self.vcs,
+            Slot::Tracker => &mut self.tracker,
+            Slot::Preview => &mut self.preview,
+            Slot::Queue => &mut self.queue,
+            Slot::Signals => &mut self.signals,
+        }
+    }
+
+    /// Adapters from a config value: `adapters` when present, else derived from 1.x fields.
+    pub fn from_config(cfg: &Value) -> (Self, Vec<Slot>) {
+        let mut out = Self::default();
+        let mut derived = Vec::new();
+        let given = cfg.get("adapters").and_then(Value::as_object);
+        for slot in Slot::ALL {
+            match given
+                .and_then(|g| g.get(slot.name()))
+                .and_then(|v| serde_json::from_value::<AdapterRef>(v.clone()).ok())
+            {
+                Some(a) => *out.get_mut(slot) = a,
+                None => {
+                    derived.push(slot);
+                    if slot == Slot::Preview {
+                        if let Some(p) = cfg.pointer("/preview/provider").and_then(Value::as_str) {
+                            out.preview = AdapterRef::kind(p);
+                        }
+                    }
+                }
+            }
+        }
+        (out, derived)
+    }
+
+    pub fn to_value(&self) -> Value {
+        serde_json::to_value(self).unwrap_or(Value::Null)
+    }
+}
+
+/// Cross-field checks for the `adapters` block.
+pub fn check(cfg: &Value) -> Vec<Diag> {
+    let mut errs = Vec::new();
+    let version = cfg
+        .get("schemaVersion")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let Some(ad) = cfg.get("adapters").and_then(Value::as_object) else {
+        return errs;
+    };
+    if version != "2.0.0" {
+        errs.push(Diag::error(
+            "$.adapters",
+            format!("adapters needs schemaVersion 2.0.0 (file says {version})"),
+            "set schemaVersion to \"2.0.0\", or remove adapters to stay on 1.x",
+        ));
+    }
+    for (name, v) in ad {
+        let Some(slot) = Slot::parse(name) else {
+            continue;
+        };
+        let path = format!("$.adapters.{name}");
+        let kind = v.get("kind").and_then(Value::as_str).unwrap_or("");
+        let names = kinds(slot);
+        match find(slot, kind) {
+            None => {
+                let hint = closest(kind, names.iter().copied())
+                    .map(|c| format!(" (closest: \"{c}\")"))
+                    .unwrap_or_default();
+                errs.push(Diag::error(
+                    format!("{path}.kind"),
+                    format!("\"{kind}\" is not a known {name} adapter"),
+                    format!("set {path}.kind to one of {}{hint}, or use \"custom\" with a command or webhook", names.join(", ")),
+                ));
+            }
+            Some(spec) if spec.needs_endpoint => {
+                let has = |k: &str| {
+                    v.get(k)
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.is_empty())
+                };
+                if !has("command") && !has("webhook") {
+                    errs.push(Diag::error(
+                        &path,
+                        format!("{kind} adapter has no command or webhook"),
+                        format!("add {path}.command (JSON on stdin, JSON on stdout) or {path}.webhook (https URL)"),
+                    ));
+                }
+            }
+            Some(_) => {}
+        }
+        if slot == Slot::Preview
+            && kind == "url-template"
+            && cfg
+                .pointer("/preview/urlPattern")
+                .and_then(Value::as_str)
+                .is_none()
+        {
+            errs.push(Diag::error(
+                &path,
+                "url-template preview needs preview.urlPattern",
+                "set preview.urlPattern, for example https://pr-{pr}.preview.example.com",
+            ));
+        }
+        if slot == Slot::Preview {
+            if let Some(p) = cfg.pointer("/preview/provider").and_then(Value::as_str) {
+                if p != kind && p != "none" && p != "custom" {
+                    errs.push(Diag {
+                        level: Level::Warn,
+                        path: "$.preview.provider".into(),
+                        msg: format!("preview.provider \"{p}\" differs from adapters.preview.kind \"{kind}\""),
+                        fix: format!("set preview.provider to \"{kind}\" (adapters.preview wins)"),
+                    });
+                }
+            }
+        }
+    }
+    errs
+}
+
+/// Adapter call failure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdapterError(pub String);
+
+impl std::fmt::Display for AdapterError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for AdapterError {}
+
+pub type AdapterResult<T> = Result<T, AdapterError>;
+
+/// A job for one station run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StationJob {
+    pub station: String,
+    pub work_item_id: String,
+    #[serde(default)]
+    pub sha: Option<String>,
+    /// Fresh context required (review and proof stations).
+    pub fresh_context: bool,
+}
+
+/// One read-only signal from production.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Signal {
+    pub source: String,
+    pub title: String,
+    pub link: String,
+}
+
+/// runtime: runs a station agent. Returns an opaque run id.
+pub trait Runtime {
+    fn dispatch(&self, job: &StationJob) -> AdapterResult<String>;
+}
+
+/// vcs: branches and PRs. There is deliberately no merge method: a human merges.
+pub trait Vcs {
+    fn open_pr(&self, branch: &str, base: &str, title: &str, body: &str) -> AdapterResult<String>;
+    fn snapshot(&self, pr_ref: &str) -> AdapterResult<PrSnapshot>;
+    fn comment(&self, pr_ref: &str, body: &str) -> AdapterResult<()>;
+}
+
+/// tracker: work items and handoff posts.
+pub trait Tracker {
+    fn get(&self, id: &str) -> AdapterResult<WorkItem>;
+    fn post(&self, id: &str, body: &str) -> AdapterResult<()>;
+    fn set_state(&self, id: &str, state: WorkState) -> AdapterResult<()>;
+}
+
+/// preview: a URL per PR or SHA, or None when not deployed yet.
+pub trait Preview {
+    fn url_for(&self, pr_ref: &str, sha: &str) -> AdapterResult<Option<String>>;
+}
+
+/// queue: durable events, branch leases and the global stop switch.
+pub trait Queue {
+    fn publish(&self, topic: &str, payload: &Value) -> AdapterResult<()>;
+    fn acquire_lease(&self, lease: &BranchLease, now: i64) -> AdapterResult<bool>;
+    fn release_lease(&self, branch: &str, holder: &str) -> AdapterResult<()>;
+    fn stopped(&self) -> AdapterResult<bool>;
+}
+
+/// signals: read-only production signals.
+pub trait Signals {
+    fn poll(&self, since_unix: i64) -> AdapterResult<Vec<Signal>>;
+}
+
+/// Zero-infra queue on the local disk: JSONL topics, lease files, a STOP file.
+pub struct LocalQueue {
+    dir: PathBuf,
+}
+
+impl LocalQueue {
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        Self { dir: dir.into() }
+    }
+    fn lease_path(&self, branch: &str) -> PathBuf {
+        let safe: String = branch
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '.' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        self.dir.join("leases").join(format!("{safe}.json"))
+    }
+}
+
+fn io(e: std::io::Error) -> AdapterError {
+    AdapterError(e.to_string())
+}
+
+impl Queue for LocalQueue {
+    fn publish(&self, topic: &str, payload: &Value) -> AdapterResult<()> {
+        if !topic
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_')
+        {
+            return Err(AdapterError(format!("bad topic name {topic}")));
+        }
+        let d = self.dir.join("topics");
+        fs::create_dir_all(&d).map_err(io)?;
+        let mut f = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(d.join(format!("{topic}.jsonl")))
+            .map_err(io)?;
+        writeln!(f, "{payload}").map_err(io)
+    }
+    fn acquire_lease(&self, lease: &BranchLease, now: i64) -> AdapterResult<bool> {
+        let p = self.lease_path(&lease.branch);
+        fs::create_dir_all(p.parent().unwrap_or(Path::new("."))).map_err(io)?;
+        let body = serde_json::to_string(lease).map_err(|e| AdapterError(e.to_string()))?;
+        match fs::OpenOptions::new().write(true).create_new(true).open(&p) {
+            Ok(mut f) => f.write_all(body.as_bytes()).map(|_| true).map_err(io),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let cur: Option<BranchLease> = fs::read_to_string(&p)
+                    .ok()
+                    .and_then(|s| serde_json::from_str(&s).ok());
+                match cur {
+                    Some(c) if c.holder == lease.holder || c.is_expired(now) => {
+                        fs::write(&p, body).map(|_| true).map_err(io)
+                    }
+                    Some(_) => Ok(false),
+                    None => Err(AdapterError(format!(
+                        "unreadable lease file {}",
+                        p.display()
+                    ))),
+                }
+            }
+            Err(e) => Err(io(e)),
+        }
+    }
+    fn release_lease(&self, branch: &str, holder: &str) -> AdapterResult<()> {
+        let p = self.lease_path(branch);
+        let cur: Option<BranchLease> = fs::read_to_string(&p)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok());
+        match cur {
+            Some(c) if c.holder == holder => fs::remove_file(p).map_err(io),
+            Some(c) => Err(AdapterError(format!(
+                "lease on {branch} is held by {}",
+                c.holder
+            ))),
+            None => Ok(()),
+        }
+    }
+    fn stopped(&self) -> AdapterResult<bool> {
+        Ok(self.dir.join("STOP").exists())
+    }
+}
+
+/// The escape hatch: any tool behind a command that reads one JSON request on stdin and
+/// writes one JSON reply on stdout: `{"slot","op","payload"}` in, `{"ok":true,"result":...}` out.
+pub struct CommandAdapter {
+    pub slot: Slot,
+    pub command: String,
+}
+
+impl CommandAdapter {
+    pub fn call(&self, op: &str, payload: Value) -> AdapterResult<Value> {
+        let req = json!({"slot": self.slot.name(), "op": op, "payload": payload});
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg(&self.command)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(io)?;
+        if let Some(mut si) = child.stdin.take() {
+            si.write_all(req.to_string().as_bytes()).map_err(io)?;
+        }
+        let out = child.wait_with_output().map_err(io)?;
+        if !out.status.success() {
+            return Err(AdapterError(format!(
+                "adapter command exited {}: {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
+        }
+        let v: Value = serde_json::from_slice(&out.stdout)
+            .map_err(|e| AdapterError(format!("adapter reply is not JSON: {e}")))?;
+        if v.get("ok") != Some(&Value::Bool(true)) {
+            return Err(AdapterError(format!("adapter said not ok: {v}")));
+        }
+        Ok(v.get("result").cloned().unwrap_or(Value::Null))
+    }
+}
+
+impl Runtime for CommandAdapter {
+    fn dispatch(&self, job: &StationJob) -> AdapterResult<String> {
+        let r = self.call(
+            "dispatch",
+            serde_json::to_value(job).map_err(|e| AdapterError(e.to_string()))?,
+        )?;
+        r.as_str()
+            .map(String::from)
+            .ok_or_else(|| AdapterError("dispatch result must be a run id string".into()))
+    }
+}
+
+impl Preview for CommandAdapter {
+    fn url_for(&self, pr_ref: &str, sha: &str) -> AdapterResult<Option<String>> {
+        let r = self.call("url_for", json!({"pr": pr_ref, "sha": sha}))?;
+        Ok(r.as_str().map(String::from))
+    }
+}
+
+/// Preview from `preview.urlPattern` with `{pr}` and `{sha}` placeholders.
+pub struct UrlTemplatePreview {
+    pub pattern: String,
+}
+
+impl Preview for UrlTemplatePreview {
+    fn url_for(&self, pr_ref: &str, sha: &str) -> AdapterResult<Option<String>> {
+        Ok(Some(
+            self.pattern.replace("{pr}", pr_ref).replace("{sha}", sha),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_slot_has_custom_or_endpoint_escape_hatch() {
+        for slot in Slot::ALL {
+            assert!(
+                catalog(slot).any(|s| s.needs_endpoint),
+                "{slot:?} has no escape hatch"
+            );
+            assert!(
+                find(slot, slot.default_kind()).is_some(),
+                "{slot:?} default missing"
+            );
+        }
+    }
+
+    #[test]
+    fn check_flags_unknown_and_endpointless() {
+        let cfg = json!({"schemaVersion":"2.0.0","adapters":{"tracker":{"kind":"jria"},"runtime":{"kind":"custom"}}});
+        let errs = check(&cfg);
+        assert!(errs.iter().any(|e| e.fix.contains("\"jira\"")), "{errs:?}");
+        assert!(errs.iter().any(|e| e.msg.contains("no command or webhook")));
+        let old = json!({"schemaVersion":"1.1.0","adapters":{}});
+        assert!(check(&old).iter().any(|e| e.msg.contains("2.0.0")));
+    }
+
+    #[test]
+    fn derives_from_legacy() {
+        let (a, derived) = AdaptersConfig::from_config(&json!({"preview":{"provider":"netlify"}}));
+        assert_eq!(a.preview.kind, "netlify");
+        assert_eq!(derived.len(), 6);
+    }
+
+    #[test]
+    fn local_queue_leases_are_exclusive() {
+        let d = tempfile::tempdir().unwrap();
+        let q = LocalQueue::new(d.path());
+        let mut l = BranchLease {
+            branch: "kojo/A-1-x".into(),
+            work_item_id: "A-1".into(),
+            holder: "m1".into(),
+            base_sha: "s".into(),
+            acquired_at: 0,
+            expires_at: 100,
+        };
+        assert!(q.acquire_lease(&l, 1).unwrap());
+        l.holder = "m2".into();
+        assert!(!q.acquire_lease(&l, 50).unwrap());
+        assert!(
+            q.acquire_lease(&l, 100).unwrap(),
+            "expired lease can be taken over"
+        );
+        assert!(q.release_lease("kojo/A-1-x", "m1").is_err());
+        q.release_lease("kojo/A-1-x", "m2").unwrap();
+        q.publish("kojo.intake", &json!({"id": 1})).unwrap();
+        assert!(!q.stopped().unwrap());
+        fs::write(d.path().join("STOP"), "").unwrap();
+        assert!(q.stopped().unwrap());
+    }
+
+    #[test]
+    fn command_adapter_round_trip() {
+        let a = CommandAdapter {
+            slot: Slot::Runtime,
+            command: r#"cat >/dev/null; echo '{"ok":true,"result":"run-1"}'"#.into(),
+        };
+        let job = StationJob {
+            station: "maker".into(),
+            work_item_id: "A-1".into(),
+            sha: None,
+            fresh_context: false,
+        };
+        assert_eq!(a.dispatch(&job).unwrap(), "run-1");
+        let bad = CommandAdapter {
+            slot: Slot::Runtime,
+            command: "exit 3".into(),
+        };
+        assert!(bad.dispatch(&job).is_err());
+    }
+
+    #[test]
+    fn url_template() {
+        let p = UrlTemplatePreview {
+            pattern: "https://pr-{pr}.example.com/{sha}".into(),
+        };
+        assert_eq!(
+            p.url_for("7", "abc").unwrap().unwrap(),
+            "https://pr-7.example.com/abc"
+        );
+    }
+}

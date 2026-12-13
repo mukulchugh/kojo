@@ -1,0 +1,999 @@
+//! End-to-end tests of the `kojo` binary.
+
+use serde_json::Value;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+fn bin() -> &'static str {
+    env!("CARGO_BIN_EXE_kojo")
+}
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap()
+}
+
+/// Every example config shipped in the repo (examples/*/kojo.json).
+fn example_configs() -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = std::fs::read_dir(repo_root().join("examples"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path().join("kojo.json"))
+        .filter(|p| p.is_file())
+        .collect();
+    v.sort();
+    assert!(!v.is_empty(), "no examples/*/kojo.json found");
+    v
+}
+
+fn plugin_dir() -> PathBuf {
+    repo_root().join("plugins").join("kojo-skills")
+}
+
+struct Run {
+    code: i32,
+    out: String,
+    err: String,
+}
+
+impl Run {
+    fn json(&self) -> Value {
+        serde_json::from_str(&self.out).unwrap_or_else(|e| panic!("not JSON ({e}): {}", self.out))
+    }
+    fn fixes(&self) -> usize {
+        self.out.lines().filter(|l| l.starts_with("FIX: ")).count()
+    }
+}
+
+fn kojo_in(dir: &Path, args: &[&str], stdin: Option<&str>) -> Run {
+    let mut c = Command::new(bin());
+    c.args(args)
+        .current_dir(dir)
+        .env_remove("KOJO_PLUGIN_DIR")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = c.spawn().unwrap();
+    {
+        let mut si = child.stdin.take().unwrap();
+        if let Some(s) = stdin {
+            si.write_all(s.as_bytes()).unwrap();
+        }
+    }
+    let o = child.wait_with_output().unwrap();
+    Run {
+        code: o.status.code().unwrap_or(-1),
+        out: String::from_utf8_lossy(&o.stdout).into(),
+        err: String::from_utf8_lossy(&o.stderr).into(),
+    }
+}
+
+fn kojo(dir: &Path, args: &[&str]) -> Run {
+    kojo_in(dir, args, None)
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let o = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@example.com")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@example.com")
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+}
+
+fn write(dir: &Path, rel: &str, body: &str) {
+    let p = dir.join(rel);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(p, body).unwrap();
+}
+
+fn commit_all(dir: &Path, msg: &str) {
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-q", "-m", msg]);
+}
+
+/// A repo on branch staging with AGENTS.md, a decisions index and package.json.
+fn repo() -> tempfile::TempDir {
+    let d = tempfile::tempdir().unwrap();
+    git(d.path(), &["init", "-q", "-b", "staging"]);
+    write(d.path(), "AGENTS.md", "# Agents\n");
+    write(d.path(), "docs/decisions/README.md", "# Decisions\n");
+    write(
+        d.path(),
+        "package.json",
+        r#"{"scripts":{"test":"vitest","lint":"eslint ."}}"#,
+    );
+    write(d.path(), "package-lock.json", "{}");
+    write(d.path(), "src/app.ts", "export const a = 1;\n");
+    commit_all(d.path(), "init");
+    d
+}
+
+/// A repo with kojo.json committed on staging and a work branch checked out.
+fn repo_with_config(cfg: Option<&Path>) -> tempfile::TempDir {
+    let d = repo();
+    match cfg {
+        Some(p) => {
+            std::fs::copy(p, d.path().join("kojo.json")).unwrap();
+        }
+        None => {
+            let r = kojo(d.path(), &["init", "--non-interactive", "--team", "ABC"]);
+            assert_eq!(r.code, 0, "{}", r.out);
+        }
+    }
+    commit_all(d.path(), "kojo");
+    git(d.path(), &["checkout", "-q", "-b", "kojo/ABC-1-work"]);
+    d
+}
+
+fn read_json(p: &Path) -> Value {
+    serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()
+}
+
+// ---------- config ----------
+
+#[test]
+fn config_accepts_every_shipped_example() {
+    for ex in example_configs() {
+        let r = kojo(&repo_root(), &["config", ex.to_str().unwrap()]);
+        assert_eq!(r.code, 0, "{}: {}", ex.display(), r.out);
+        assert!(r.out.starts_with("OK: "));
+        let e = kojo(
+            &repo_root(),
+            &["config", ex.to_str().unwrap(), "--print-effective"],
+        );
+        assert!(
+            e.out.contains("\"adapters\""),
+            "effective view shows adapters"
+        );
+    }
+}
+
+#[test]
+fn config_reports_every_error_with_a_fix() {
+    let d = tempfile::tempdir().unwrap();
+    let mut cfg = read_json(&example_configs()[0]);
+    cfg["repo"]["allowAutoMerge"] = Value::Bool(true);
+    cfg["repo"]["maxWipPrs"] = 7.into();
+    cfg["repo"]["maxSliceLines"] = 2000.into();
+    cfg["boundaries"]["protectedPaths"] = serde_json::json!([".github/workflows/**"]);
+    cfg["boundaries"]["forbiddenPatterns"][0]["pattern"] = "(?<=x)y".into();
+    let p = d.path().join("kojo.json");
+    std::fs::write(&p, cfg.to_string()).unwrap();
+    let r = kojo(d.path(), &["config", p.to_str().unwrap()]);
+    assert_eq!(r.code, 1, "{}", r.out);
+    for needle in [
+        "INVARIANT",
+        "maximum 5",
+        "maximum 1000",
+        "kojo.json",
+        "bad regex",
+        "FAIL: 5 error(s)",
+    ] {
+        assert!(r.out.contains(needle), "missing {needle}: {}", r.out);
+    }
+    assert_eq!(r.fixes(), 5);
+    assert_eq!(kojo(d.path(), &["config", "nope.json"]).code, 2);
+    std::fs::write(&p, "{ not json").unwrap();
+    assert_eq!(kojo(d.path(), &["config", p.to_str().unwrap()]).code, 1);
+}
+
+#[test]
+fn config_v2_adapters_are_validated() {
+    let d = tempfile::tempdir().unwrap();
+    let mut cfg = read_json(&example_configs()[0]);
+    cfg["adapters"] = serde_json::json!({"tracker": {"kind": "jira"}});
+    let p = d.path().join("kojo.json");
+    std::fs::write(&p, cfg.to_string()).unwrap();
+    let r = kojo(d.path(), &["config", p.to_str().unwrap()]);
+    assert_eq!(r.code, 1, "adapters on a 1.x file need 2.0.0: {}", r.out);
+    cfg["schemaVersion"] = "2.0.0".into();
+    cfg["adapters"] = serde_json::json!({"runtime": {"kind": "custom", "command": "my-runner --json"}, "tracker": {"kind": "jira", "envVars": ["TRACKER_TOKEN"]}});
+    std::fs::write(&p, cfg.to_string()).unwrap();
+    assert_eq!(kojo(d.path(), &["config", p.to_str().unwrap()]).code, 0);
+    cfg["adapters"]["runtime"]["command"] = "my-runner && git push origin x".into();
+    std::fs::write(&p, cfg.to_string()).unwrap();
+    assert_eq!(
+        kojo(d.path(), &["config", p.to_str().unwrap()]).code,
+        1,
+        "adapter commands never push"
+    );
+}
+
+// ---------- init ----------
+
+#[test]
+fn init_fresh_writes_a_valid_v2_config() {
+    let d = repo();
+    let r = kojo(
+        d.path(),
+        &[
+            "init",
+            "--non-interactive",
+            "--tracker",
+            "jira",
+            "--team",
+            "ABC",
+            "--preview",
+            "netlify",
+            "--preview-url",
+            "https://pr-{pr}.example.com",
+        ],
+    );
+    assert_eq!(r.code, 0, "{}", r.out);
+    let cfg = read_json(&d.path().join("kojo.json"));
+    assert_eq!(cfg["schemaVersion"], "2.0.0");
+    assert_eq!(cfg["adapters"]["tracker"]["kind"], "jira");
+    assert_eq!(cfg["adapters"]["preview"]["kind"], "netlify");
+    assert_eq!(cfg["repo"]["issueKeyPattern"], "^ABC-[0-9]+$");
+    assert_eq!(cfg["repo"]["allowAutoMerge"], false);
+    assert_eq!(cfg["commands"]["unitTest"], "npm run test");
+    assert_eq!(kojo(d.path(), &["config"]).code, 0);
+}
+
+#[test]
+fn init_is_idempotent_and_never_overwrites() {
+    let d = repo();
+    assert_eq!(kojo(d.path(), &["init", "--non-interactive"]).code, 0);
+    let again = kojo(d.path(), &["init", "--non-interactive", "--json"]);
+    assert_eq!(again.code, 0);
+    let j = again.json();
+    assert_eq!(j["status"], "exists");
+    assert_eq!(j["changes"], 0, "rerun is a no-op");
+
+    let p = d.path().join("kojo.json");
+    let mut cfg = read_json(&p);
+    cfg["repo"]["maxWipPrs"] = 3.into();
+    let edited = serde_json::to_string_pretty(&cfg).unwrap() + "\n";
+    std::fs::write(&p, &edited).unwrap();
+    let r = kojo(d.path(), &["init", "--non-interactive"]);
+    assert_eq!(r.code, 0);
+    assert!(r.out.contains("not overwritten"), "{}", r.out);
+    assert!(
+        r.out.contains("\"maxWipPrs\": 3"),
+        "diff shows the owner's edit: {}",
+        r.out
+    );
+    assert_eq!(
+        std::fs::read_to_string(&p).unwrap(),
+        edited,
+        "file untouched"
+    );
+}
+
+#[test]
+fn init_json_dry_run_lists_five_questions_and_writes_nothing() {
+    let d = repo();
+    let r = kojo(
+        d.path(),
+        &["init", "--dry-run", "--non-interactive", "--json"],
+    );
+    assert_eq!(r.code, 0, "{}", r.out);
+    let j = r.json();
+    assert_eq!(j["status"], "would-create");
+    let ids: Vec<&str> = j["questions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|q| q["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["runtime", "tracker", "preview", "base", "signals"]);
+    assert_eq!(j["config"]["schemaVersion"], "2.0.0");
+    assert_eq!(j["detected"]["packageManager"], "npm");
+    assert!(!d.path().join("kojo.json").exists());
+}
+
+#[test]
+fn init_rejects_unknown_adapter_with_closest_match() {
+    let d = repo();
+    let r = kojo(
+        d.path(),
+        &["init", "--non-interactive", "--tracker", "jria"],
+    );
+    assert_eq!(r.code, 2);
+    assert!(r.out.contains("closest: jira"), "{}", r.out);
+    assert!(!d.path().join("kojo.json").exists());
+}
+
+#[test]
+fn init_baseline_updates_only_the_baseline() {
+    let d = repo();
+    assert_eq!(kojo(d.path(), &["init", "--non-interactive"]).code, 0);
+    write(
+        d.path(),
+        "src/a.test.ts",
+        "it.skip('later', () => {});\n// @ts-ignore\n",
+    );
+    commit_all(d.path(), "skip");
+    let p = d.path().join("kojo.json");
+    let before = read_json(&p);
+    let dry = kojo(d.path(), &["init", "--baseline", "--dry-run"]);
+    assert_eq!(dry.code, 0, "{}", dry.out);
+    assert_eq!(read_json(&p), before, "dry run writes nothing");
+    let r = kojo(d.path(), &["init", "--baseline", "--json"]);
+    assert_eq!(r.code, 0, "{}", r.out);
+    let after = read_json(&p);
+    assert_eq!(after["ratchet"]["baseline"]["counts"]["skippedTests"], 1);
+    assert_eq!(
+        after["ratchet"]["baseline"]["counts"]["typeSuppressions"],
+        1
+    );
+    assert_eq!(
+        after["ratchet"]["baseline"]["commitSha"]
+            .as_str()
+            .unwrap()
+            .len(),
+        40
+    );
+    let (mut a, mut b) = (before, after);
+    a["ratchet"]["baseline"] = Value::Null;
+    b["ratchet"]["baseline"] = Value::Null;
+    assert_eq!(a, b, "nothing but ratchet.baseline changed");
+    let none = tempfile::tempdir().unwrap();
+    git(none.path(), &["init", "-q"]);
+    assert_eq!(
+        kojo(none.path(), &["init", "--baseline"]).code,
+        1,
+        "baseline needs kojo.json first"
+    );
+}
+
+// ---------- doctor ----------
+
+#[test]
+fn doctor_json_on_a_fresh_repo() {
+    let d = repo();
+    let r = kojo(d.path(), &["doctor", "--json"]);
+    assert_eq!(r.code, 1);
+    let j = r.json();
+    assert_eq!(j["ok"], false);
+    assert!(j["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["id"] == "config"
+            && c["status"] == "fail"
+            && c["fix"].as_str().unwrap().contains("kojo init")));
+
+    assert_eq!(
+        kojo(
+            d.path(),
+            &["init", "--non-interactive", "--runtime", "manual"]
+        )
+        .code,
+        0
+    );
+    assert_eq!(kojo(d.path(), &["init", "--baseline"]).code, 0);
+    let r = kojo(d.path(), &["doctor", "--json"]);
+    let j = r.json();
+    assert_eq!(j["failed"], 0, "{}", r.out);
+    assert_eq!(r.code, 0);
+    let ids: Vec<&str> = j["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["id"].as_str().unwrap())
+        .collect();
+    for id in [
+        "git", "config", "paths", "baseline", "adapter", "guard", "skills",
+    ] {
+        assert!(ids.contains(&id), "missing check {id}");
+    }
+    assert_eq!(
+        j["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["id"] == "adapter")
+            .count(),
+        6
+    );
+}
+
+#[test]
+fn doctor_text_prints_fix_lines() {
+    let d = repo();
+    let r = kojo(d.path(), &["doctor"]);
+    assert!(r.out.contains("FIX: kojo init"), "{}", r.out);
+    assert!(r.out.contains("NOT READY"));
+}
+
+// ---------- gates ----------
+
+#[test]
+fn gate_branch_name() {
+    let d = repo_with_config(None);
+    assert_eq!(
+        kojo(d.path(), &["check", "branch-name", "kojo/ABC-12-fix-login"]).code,
+        0
+    );
+    let bad = kojo(d.path(), &["check", "branch-name", "feature/login"]);
+    assert_eq!(bad.code, 1);
+    assert!(bad.out.contains("FIX: git branch -m kojo/ABC-"));
+    assert_eq!(
+        kojo(d.path(), &["check", "branch-name", "kojo/XYZ-12-fix"]).code,
+        1,
+        "team key comes from kojo.json"
+    );
+    let long = format!("kojo/ABC-1-{}", "a".repeat(41));
+    assert_eq!(kojo(d.path(), &["check", "branch-name", &long]).code, 1);
+}
+
+#[test]
+fn gate_branch_name_reads_key_from_shipped_example() {
+    let ex = &example_configs()[0];
+    let d = repo_with_config(Some(ex));
+    let pat = read_json(ex)["repo"]["issueKeyPattern"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let key: String = pat
+        .trim_start_matches('^')
+        .chars()
+        .take_while(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+        .collect();
+    assert_eq!(
+        kojo(
+            d.path(),
+            &["check", "branch-name", &format!("kojo/{key}-7-small-fix")]
+        )
+        .code,
+        0
+    );
+    assert_eq!(
+        kojo(d.path(), &["check", "branch-name", "kojo/ZZZ-7-small-fix"]).code,
+        1
+    );
+}
+
+#[test]
+fn gate_slice_size_and_tier0() {
+    let d = repo_with_config(None);
+    write(d.path(), "docs/guide.md", "hello\n");
+    commit_all(d.path(), "docs");
+    assert_eq!(
+        kojo(d.path(), &["check", "slice-size", "--base", "staging"]).code,
+        0
+    );
+    assert_eq!(
+        kojo(d.path(), &["check", "tier0", "--base", "staging"]).code,
+        0,
+        "{}",
+        kojo(d.path(), &["check", "tier0", "--base", "staging"]).out
+    );
+    write(d.path(), "src/big.ts", &"x\n".repeat(30));
+    commit_all(d.path(), "big");
+    let r = kojo(
+        d.path(),
+        &["check", "slice-size", "--base", "staging", "--cap", "10"],
+    );
+    assert_eq!(r.code, 12);
+    assert_eq!(r.fixes(), 1);
+    write(d.path(), "db/migrations/001.sql", "create table t();\n");
+    commit_all(d.path(), "mig");
+    let t = kojo(d.path(), &["check", "tier0", "--base", "staging"]);
+    assert_eq!(t.code, 13);
+    assert!(t.out.contains("MISS  no DB migration"));
+    let j = kojo(d.path(), &["check", "--json", "tier0", "--base", "staging"]).json();
+    assert_eq!(j["code"], 13);
+}
+
+#[test]
+fn gate_ratchet() {
+    let d = repo_with_config(None);
+    write(d.path(), "src/a.test.ts", "test('a', () => {});\n");
+    commit_all(d.path(), "test");
+    assert_eq!(
+        kojo(d.path(), &["check", "ratchet", "--base", "staging"]).code,
+        0
+    );
+    write(
+        d.path(),
+        "src/a.test.ts",
+        "test.skip('a', () => {});\n// @ts-expect-error soon\n",
+    );
+    let r = kojo(d.path(), &["check", "ratchet", "--base", "staging"]);
+    assert_eq!(r.code, 21, "{}", r.out);
+    assert!(r.out.contains("skip") && r.out.contains("ts-expect-error-no-ticket"));
+    assert!(r.fixes() >= 2);
+}
+
+#[test]
+fn gate_ratchet_against_baseline() {
+    let d = repo_with_config(None);
+    git(d.path(), &["checkout", "-q", "staging"]);
+    assert_eq!(kojo(d.path(), &["init", "--baseline"]).code, 0);
+    commit_all(d.path(), "baseline");
+    git(d.path(), &["checkout", "-q", "-B", "kojo/ABC-2-x"]);
+    write(
+        d.path(),
+        "src/b.ts",
+        "// eslint-disable-next-line\nexport const b = 2;\n",
+    );
+    let r = kojo(d.path(), &["check", "ratchet", "--base", "staging"]);
+    assert_eq!(r.code, 21);
+    assert!(
+        r.out.contains("baseline-lintSuppressions") || r.out.contains("lint-disable"),
+        "{}",
+        r.out
+    );
+}
+
+#[test]
+fn gate_tokens_and_forbidden_patterns_from_shipped_example() {
+    let ex = example_configs()
+        .into_iter()
+        .find(|p| {
+            read_json(p)["boundaries"]["forbiddenPatterns"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty())
+        })
+        .unwrap();
+    let d = repo_with_config(Some(&ex));
+    write(d.path(), "src/ok.ts", "export const ok = 1;\n");
+    assert_eq!(
+        kojo(d.path(), &["check", "tokens", "--base", "staging"]).code,
+        0
+    );
+    write(
+        d.path(),
+        "src/style.css",
+        ".a { color: #ff0000; transition: all 1s; }\n",
+    );
+    let r = kojo(d.path(), &["check", "tokens", "--base", "staging"]);
+    assert_eq!(r.code, 19, "{}", r.out);
+    assert!(r.out.contains("raw-color") && r.out.contains("transition-all"));
+    std::fs::remove_file(d.path().join("src/style.css")).unwrap();
+    write(
+        d.path(),
+        "src/motion.tsx",
+        "import { motion } from 'framer-motion';\n",
+    );
+    let r = kojo(d.path(), &["check", "tokens", "--base", "staging"]);
+    assert_eq!(r.code, 19, "repo forbidden pattern fires: {}", r.out);
+}
+
+#[test]
+fn gate_scope() {
+    let d = repo_with_config(None);
+    write(d.path(), "src/new.ts", "export {};\n");
+    assert_eq!(
+        kojo(
+            d.path(),
+            &["check", "scope", "--base", "staging", "--allowed", "src/**"]
+        )
+        .code,
+        0
+    );
+    write(d.path(), "docs/x.md", "x\n");
+    let r = kojo(
+        d.path(),
+        &["check", "scope", "--base", "staging", "--allowed", "src/**"],
+    );
+    assert_eq!(r.code, 15);
+    assert!(r.out.contains("outside allowed paths"));
+    write(
+        d.path(),
+        "spec.md",
+        "# Spec\n## Allowed paths\n- `src/**`\n- `docs/**`\n- `spec.md`\n## Criteria\n",
+    );
+    assert_eq!(
+        kojo(
+            d.path(),
+            &["check", "scope", "--base", "staging", "--spec", "spec.md"]
+        )
+        .code,
+        0
+    );
+    let mut cfg = read_json(&d.path().join("kojo.json"));
+    cfg["notes"] = serde_json::json!(["edited"]);
+    std::fs::write(d.path().join("kojo.json"), cfg.to_string()).unwrap();
+    let r = kojo(
+        d.path(),
+        &["check", "scope", "--base", "staging", "--allowed", "**"],
+    );
+    assert_eq!(r.code, 15, "kojo.json is protected: {}", r.out);
+    assert_eq!(
+        kojo(d.path(), &["check", "scope", "--base", "staging"]).code,
+        15,
+        "no allowed paths is never in scope"
+    );
+}
+
+#[test]
+fn gates_fail_closed_without_config() {
+    let d = repo();
+    git(d.path(), &["checkout", "-q", "-b", "w"]);
+    for g in ["ratchet", "tokens"] {
+        let r = kojo(d.path(), &["check", g, "--base", "staging"]);
+        assert_ne!(r.code, 0, "{g} must fail closed");
+        assert!(r.out.contains("FIX: run: kojo init"), "{}", r.out);
+    }
+}
+
+#[test]
+fn gate_cap() {
+    let d = repo_with_config(None);
+    let st = d.path().join(".kojo/cap.state");
+    let s = st.to_str().unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            kojo(
+                d.path(),
+                &[
+                    "check",
+                    "cap",
+                    "--station",
+                    "watch",
+                    "--state",
+                    s,
+                    "--cap",
+                    "2",
+                    "--record",
+                    "--date",
+                    "2026-12-13"
+                ]
+            )
+            .code,
+            0
+        );
+    }
+    assert_eq!(
+        kojo(
+            d.path(),
+            &[
+                "check",
+                "cap",
+                "--station",
+                "watch",
+                "--state",
+                s,
+                "--cap",
+                "2",
+                "--date",
+                "2026-12-13"
+            ]
+        )
+        .code,
+        16
+    );
+    assert_eq!(
+        kojo(
+            d.path(),
+            &[
+                "check",
+                "cap",
+                "--station",
+                "watch",
+                "--state",
+                s,
+                "--cap",
+                "2",
+                "--date",
+                "2026-12-14"
+            ]
+        )
+        .code,
+        0
+    );
+    assert_eq!(
+        kojo(
+            d.path(),
+            &[
+                "check",
+                "cap",
+                "--station",
+                "watch",
+                "--state",
+                s,
+                "--utc-offset",
+                "nope"
+            ]
+        )
+        .code,
+        16
+    );
+}
+
+#[test]
+fn gate_fresh() {
+    let d = repo_with_config(None);
+    let remote = tempfile::tempdir().unwrap();
+    git(remote.path(), &["init", "-q", "--bare"]);
+    git(
+        d.path(),
+        &["remote", "add", "origin", remote.path().to_str().unwrap()],
+    );
+    git(d.path(), &["push", "-q", "origin", "staging"]);
+    assert_eq!(kojo(d.path(), &["check", "fresh"]).code, 0);
+    let other = tempfile::tempdir().unwrap();
+    git(
+        other.path(),
+        &[
+            "clone",
+            "-q",
+            "-b",
+            "staging",
+            remote.path().to_str().unwrap(),
+            ".",
+        ],
+    );
+    write(other.path(), "x.txt", "x");
+    commit_all(other.path(), "ahead");
+    git(other.path(), &["push", "-q", "origin", "staging"]);
+    let r = kojo(d.path(), &["check", "fresh"]);
+    assert_eq!(r.code, 10, "{}", r.out);
+    assert!(r
+        .out
+        .contains("FIX: git fetch origin staging && git rebase origin/staging"));
+}
+
+#[test]
+fn gate_hash_failsig_pr_body() {
+    let d = tempfile::tempdir().unwrap();
+    write(d.path(), "spec.md", "# S\n**Spec hash:** x\nBody\n<!-- contract:begin -->\n| C1 | works |\n<!-- contract:end -->\n");
+    let a = kojo(d.path(), &["check", "hash", "spec", "spec.md"]);
+    assert_eq!(a.code, 0);
+    assert!(a.out.starts_with("sha256:") && a.out.trim().len() == 71);
+    assert_eq!(
+        kojo(d.path(), &["check", "hashes", "contract", "spec.md"]).code,
+        0
+    );
+    write(d.path(), "none.md", "nothing");
+    assert_eq!(
+        kojo(d.path(), &["check", "hash", "spec", "none.md"]).code,
+        1
+    );
+
+    write(
+        d.path(),
+        "ci.log",
+        "2026-12-13T10:00:00Z step failed in 12ms\nerror: boom\n",
+    );
+    let base = [
+        "check", "failsig", "--card", "ABC-1", "--sha", "abc", "--check", "test", "--status",
+        "failure", "--log", "ci.log", "--state", "fs.state",
+    ];
+    assert!(kojo(d.path(), &base).out.starts_with("NEW"));
+    let mut rec = base.to_vec();
+    rec.push("--record");
+    assert_eq!(kojo(d.path(), &rec).code, 0);
+    write(
+        d.path(),
+        "ci.log",
+        "2026-12-14T11:11:11Z step failed in 99ms\nerror: boom\n",
+    );
+    assert_eq!(
+        kojo(d.path(), &base).code,
+        20,
+        "timestamps and durations do not change the signature"
+    );
+
+    let good = "Summary\n| Criterion | Before | After | Proof |\n|---|---|---|---|\n| C1 | no | yes | log |\n```\nok\n```\nWritten by Kojo (Maker)\n";
+    write(d.path(), "pr.md", good);
+    assert_eq!(kojo(d.path(), &["check", "pr-body", "pr.md"]).code, 0);
+    write(d.path(), "pr.md", &format!("{good}one \u{2014} two\n"));
+    let r = kojo(d.path(), &["check", "pr-body", "pr.md"]);
+    assert_eq!(r.code, 14);
+    assert!(r.out.contains("em dash"));
+    write(
+        d.path(),
+        "docs.md",
+        "| Decision | Choice | Why |\nDecisions logged\nGuide changes\nWritten by Kojo (Scribe)\n",
+    );
+    assert_eq!(
+        kojo(d.path(), &["check", "pr-body", "docs.md", "--docs"]).code,
+        0
+    );
+}
+
+#[test]
+fn gate_ready_from_snapshot() {
+    let d = tempfile::tempdir().unwrap();
+    let sha = "a".repeat(40);
+    let snap = serde_json::json!({
+        "state": "open", "headSha": sha, "baseBranch": "staging", "behindBy": 0, "mergeable": "clean",
+        "checks": [{"name": "ci", "state": "pass"}], "unresolvedThreads": 0, "labels": []
+    });
+    write(d.path(), "snap.json", &snap.to_string());
+    let args = [
+        "check",
+        "ready",
+        "--snapshot",
+        "snap.json",
+        "--sha",
+        &sha,
+        "--base",
+        "staging",
+        "--critic-sha",
+        &sha,
+        "--witness-sha",
+        &sha,
+    ];
+    let r = kojo(d.path(), &args);
+    assert_eq!(r.code, 0, "{}", r.out);
+    let r = kojo(
+        d.path(),
+        &[
+            "check",
+            "ready",
+            "--snapshot",
+            "snap.json",
+            "--sha",
+            &sha,
+            "--base",
+            "staging",
+            "--critic-sha",
+            &sha,
+            "--witness-sha",
+            &sha,
+            "--flagged",
+        ],
+    );
+    assert_eq!(r.code, 1, "flagged cards need Sentinel");
+    let mut s2 = snap.clone();
+    s2["checks"][0]["state"] = "fail".into();
+    s2["labels"] = serde_json::json!(["kojo:stop"]);
+    let r = kojo_in(
+        d.path(),
+        &[
+            "check",
+            "ready",
+            "--snapshot",
+            "-",
+            "--sha",
+            &sha,
+            "--base",
+            "staging",
+            "--critic-sha",
+            &sha,
+            "--witness-sha",
+            &sha,
+        ],
+        Some(&s2.to_string()),
+    );
+    assert_eq!(r.code, 1);
+    assert!(r.out.contains("check ci is fail") && r.out.contains("stop flag"));
+    write(d.path(), "bad.json", "{}");
+    assert_eq!(
+        kojo(
+            d.path(),
+            &["check", "ready", "--snapshot", "bad.json", "--sha", &sha]
+        )
+        .code,
+        3
+    );
+}
+
+// ---------- guard ----------
+
+#[test]
+fn guard_allow_ask_deny() {
+    let d = tempfile::tempdir().unwrap();
+    let run = |c: &str| {
+        kojo_in(
+            d.path(),
+            &["guard"],
+            Some(&serde_json::json!({"tool_input": {"command": c}}).to_string()),
+        )
+    };
+    let a = run("npm test");
+    assert_eq!(a.code, 0);
+    assert_eq!(a.json()["permission"], "allow");
+    let k = run("echo {} > kojo.json");
+    assert_eq!(k.code, 0);
+    assert_eq!(k.json()["permission"], "ask");
+    let n = run("gh pr merge 5 --auto");
+    assert_eq!(n.code, 2);
+    assert_eq!(n.json()["hookSpecificOutput"]["permissionDecision"], "deny");
+    assert!(n.err.contains("only the owner merges"));
+    let f = kojo_in(
+        d.path(),
+        &["guard"],
+        Some(r#"{"tool_input":{"file_path":".github/workflows/ci.yml"}}"#),
+    );
+    assert_eq!(f.code, 2);
+    let v = kojo(d.path(), &["guard", "--verify"]);
+    assert_eq!(v.code, 3, "unpinned binary is not verified");
+    assert!(v.out.contains("kojo-guard: missing"));
+}
+
+#[test]
+fn guard_asks_for_repo_protected_paths() {
+    let d = repo_with_config(None);
+    let mut cfg = read_json(&d.path().join("kojo.json"));
+    cfg["boundaries"]["protectedPaths"]
+        .as_array_mut()
+        .unwrap()
+        .push("src/secret/**".into());
+    std::fs::write(d.path().join("kojo.json"), cfg.to_string()).unwrap();
+    let r = kojo_in(
+        d.path(),
+        &["guard"],
+        Some(r#"{"tool_input":{"file_path":"src/secret/key.ts"}}"#),
+    );
+    assert_eq!(r.json()["permission"], "ask", "{}", r.out);
+}
+
+// ---------- install ----------
+
+#[test]
+fn install_verify_matches_the_shipped_lock() {
+    let r = kojo(&repo_root(), &["install", "--verify"]);
+    assert_eq!(r.code, 0, "{}", r.out);
+    assert!(r.out.contains("skills.lock.json matches"));
+}
+
+#[test]
+fn install_every_harness() {
+    let src = plugin_dir();
+    let s = src.to_str().unwrap();
+    for h in ["claude", "codex", "grok", "cursor", "pi", "custom"] {
+        let t = tempfile::tempdir().unwrap();
+        let tt = t.path().to_str().unwrap();
+        let dry = kojo(
+            &repo_root(),
+            &[
+                "install",
+                "--harness",
+                h,
+                "--target",
+                tt,
+                "--source",
+                s,
+                "--dry-run",
+            ],
+        );
+        assert_eq!(dry.code, 0, "{h}: {}", dry.out);
+        assert!(dry.out.contains("would install"));
+        let r = kojo(
+            &repo_root(),
+            &["install", "--harness", h, "--target", tt, "--source", s],
+        );
+        assert_eq!(r.code, 0, "{h}: {}", r.out);
+        let m = read_json(&t.path().join(".kojo-installed.json"));
+        assert_eq!(m["harness"], h);
+        let first = m["skills"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .next()
+            .unwrap()
+            .clone();
+        let skill = t.path().join(&first);
+        assert!(skill.join("SKILL.md").is_file(), "{h}");
+        match h {
+            "claude" => assert!(std::fs::read_to_string(skill.join("SKILL.md"))
+                .unwrap()
+                .contains("allowed-tools:")),
+            "codex" => assert!(skill.join("agents/openai.yaml").is_file()),
+            "grok" => assert!(skill.join("kojo-harness.yaml").is_file()),
+            _ => assert!(!skill.join("kojo-harness.yaml").exists()),
+        }
+        assert_eq!(
+            kojo(
+                &repo_root(),
+                &["install", "--harness", h, "--target", tt, "--source", s]
+            )
+            .code,
+            0,
+            "{h}: reinstall is idempotent"
+        );
+    }
+    let bad = kojo(
+        &repo_root(),
+        &["install", "--harness", "nope", "--source", s],
+    );
+    assert_eq!(bad.code, 2);
+}

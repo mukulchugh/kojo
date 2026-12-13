@@ -1407,6 +1407,11 @@ fn tag_like(r: &str) -> bool {
 pub trait RepoFacts {
     fn current_branch(&self) -> Option<String>;
     fn is_tag(&self, name: &str) -> bool;
+    /// Branches a bare push goes to by config: remote.*.push destinations, and the upstream
+    /// branch when push.default is upstream or tracking.
+    fn push_targets(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// No repo facts (no repo root).
@@ -1500,6 +1505,13 @@ pub fn push_problem(args: &[String], facts: &dyn RepoFacts) -> Option<&'static s
     }
     refspecs.extend(extra_refs);
     if refspecs.is_empty() {
+        if facts
+            .push_targets()
+            .iter()
+            .any(|t| protected_branch(t) || t.contains('*'))
+        {
+            return Some("this push has no refspec, and the repo config (remote.*.push or the upstream with push.default) sends it to main or staging. Name your own kojo/ branch.");
+        }
         if let Some(b) = facts.current_branch() {
             if protected_branch(&b) {
                 return Some("never push to main or staging. Push your kojo/<KEY>-<id>-<slug> branch and open a PR to staging.");

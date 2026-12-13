@@ -59,6 +59,10 @@ fn checks(root: &Path) -> Vec<Check> {
             "commit once so the baseline and gates have a base",
         ));
     }
+    match kojo_core::hooks::check(root) {
+        Ok(s) => c.push(ok("hooks", s)),
+        Err(e) => c.push(fail("hooks", e, "kojo init (or kojo install) wires PreToolUse kojo guard and PostToolUse kojo guard --post; the owner commits the change")),
+    }
     let path = root.join(CONFIG_NAME);
     let cfg = match config::load(root) {
         Ok(cfg) => cfg,

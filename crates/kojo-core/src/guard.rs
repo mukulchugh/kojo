@@ -47,6 +47,14 @@ impl Decision {
             reason: Some(format!("Kojo rule: {r}")),
         }
     }
+    /// This decision, or a stronger one (ask, or deny when deny is true) with reason r.
+    pub fn stronger(self, deny: bool, r: &str) -> Self {
+        match (deny, self.permission) {
+            (true, Permission::Deny) | (false, Permission::Deny) | (false, Permission::Ask) => self,
+            (true, _) => Self::deny(r),
+            (false, Permission::Allow) => Self::ask(r),
+        }
+    }
     pub fn exit_code(&self) -> i32 {
         if self.permission == Permission::Deny {
             2
@@ -83,6 +91,41 @@ pub struct ProtectedSet(Paths);
 impl ProtectedSet {
     pub fn new(root: &Path) -> Self {
         Self(Paths::new(Some(root)))
+    }
+    /// The same set, with boundaries.protectedPaths taken from a fixed list (the snapshot's, or
+    /// HEAD:kojo.json) instead of the working tree's kojo.json, which a command can edit.
+    pub fn with_globs(root: &Path, globs: &[String]) -> Self {
+        let mut p = Paths::new(None);
+        p.root = canonical(root);
+        p.repo_root = Some(root.to_path_buf());
+        p.repo_prot = Ok(Some(GlobSet::new(globs.iter().map(String::as_str))));
+        Self(p)
+    }
+    /// Repo-relative roots of the Kojo-owned protected paths, to read straight from disk.
+    pub fn roots(&self) -> Vec<String> {
+        let mut v: Vec<String> = self
+            .0
+            .kojo
+            .iter()
+            .map(|k| k.trim_end_matches('/').to_string())
+            .filter(|k| !k.starts_with(".git/"))
+            .collect();
+        v.extend(
+            [
+                ".claude",
+                ".cursor",
+                "kojo.json",
+                "codeowners",
+                "docs/codeowners",
+                ".curlrc",
+                ".wgetrc",
+            ]
+            .iter()
+            .map(|s| s.to_string()),
+        );
+        v.sort();
+        v.dedup();
+        v
     }
     /// Why a repo-relative path is protected, or None.
     pub fn hit(&self, rel: &str) -> Option<String> {
@@ -335,6 +378,20 @@ fn decide_inner(raw: &str, repo_root: Option<&Path>, tamper: Tamper) -> Decision
             }
         }
     }
+    // A patch, git apply or git am next to any step that writes (in a subshell, a brace group
+    // or a later sibling too) asks: that step can swap the patch the guard reads.
+    let simple: Vec<shell::SimpleCmd> = cmds
+        .iter()
+        .filter(|c| !c.trim().is_empty())
+        .flat_map(|c| shell::parse(c))
+        .collect();
+    if simple.iter().any(is_patch_cmd)
+        && simple
+            .iter()
+            .any(|c| !is_patch_cmd(c) && !read_only_step(c))
+    {
+        v.add(Some((Permission::Ask, "a patch, git apply or git am runs in the same command as a step that writes or moves files (a subshell or group too), so the patch the guard reads may not be the one applied. Run the patch as its own command.".into())));
+    }
     for cmd in cmds.iter().filter(|c| !c.trim().is_empty()) {
         if shell::has_brace_expansion(cmd) {
             v.add(Some((Permission::Ask, "the command uses brace expansion ({a,b}), which the guard does not expand. Write the words out.".into())));
@@ -583,6 +640,34 @@ impl Paths {
 struct Facts<'a>(Option<&'a Path>);
 
 impl shell::RepoFacts for Facts<'_> {
+    fn push_targets(&self) -> Vec<String> {
+        let Some(r) = self.0 else {
+            return Vec::new();
+        };
+        let mut v: Vec<String> =
+            crate::git::git(r, &["config", "--get-regexp", r"^remote\..*\.push$"])
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|l| l.split_once(' ').map(|(_, v)| v.to_string()))
+                .map(|s| {
+                    let s = s.trim_start_matches('+');
+                    s.split_once(':').map_or(s, |(_, d)| d).to_string()
+                })
+                .collect();
+        let mode = crate::git::git_line(r, &["config", "--get", "push.default"]);
+        if matches!(mode.as_str(), "upstream" | "tracking") {
+            let b = crate::git::git_line(r, &["symbolic-ref", "-q", "--short", "HEAD"]);
+            if !b.is_empty() {
+                let m = crate::git::git_line(r, &["config", "--get", &format!("branch.{b}.merge")]);
+                if !m.is_empty() {
+                    v.push(m);
+                }
+            }
+        }
+        v.into_iter()
+            .map(|s| s.trim_start_matches("refs/heads/").to_string())
+            .collect()
+    }
     fn current_branch(&self) -> Option<String> {
         let r = self.0?;
         let b = crate::git::git_line(r, &["rev-parse", "--abbrev-ref", "HEAD"]);
@@ -874,7 +959,8 @@ fn computed_verb(c: &shell::SimpleCmd) -> Option<String> {
     } else {
         return None;
     };
-    let computed = |w: &str| w.contains('$') || w.contains('`');
+    // A glob (*, ?, [) is computed too: the shell can expand pu[s]h to a file named push.
+    let computed = |w: &str| w.contains(['$', '`', '*', '?', '[']);
     c.argv
         .iter()
         .take(upto + 2)
@@ -1249,6 +1335,35 @@ fn wget_recursive(c: &shell::SimpleCmd) -> bool {
     })
 }
 
+/// patch, git apply or git am.
+fn is_patch_cmd(c: &shell::SimpleCmd) -> bool {
+    let name = c.name();
+    name == "patch"
+        || (name == "git" && {
+            let rest: Vec<&str> = c.argv.iter().skip(1).map(String::as_str).collect();
+            matches!(rest.get(git_sub_index(&rest)), Some(&"apply") | Some(&"am"))
+        })
+}
+
+/// Repo-relative lowercase paths a hook input names: Write/Edit file paths, and every word and
+/// redirect target of its commands. The after-command check uses this to keep only the
+/// protected paths an approved (ask) command named.
+pub fn named_paths(raw: &str, repo_root: &Path) -> Vec<String> {
+    let paths = Paths::new(Some(repo_root));
+    let (cmds, files) = input_leaves(raw);
+    let mut out: Vec<String> = files.iter().map(|f| paths.resolve("", f)).collect();
+    for c in cmds.iter().flat_map(|c| shell::parse(c)) {
+        for w in c.argv.iter().skip(1).filter(|w| !w.starts_with('-')) {
+            out.push(paths.resolve("", w));
+        }
+        for r in &c.redirects {
+            out.push(paths.resolve("", &r.target));
+        }
+    }
+    out.retain(|p| !p.is_empty());
+    out
+}
+
 /// Read-only steps that cannot swap a file a later step reads.
 fn read_only_step(c: &shell::SimpleCmd) -> bool {
     !c.redirects.iter().any(|r| r.writes())
@@ -1577,11 +1692,7 @@ fn structured(cmd: &str, paths: &Paths, v: &mut Verdicts) {
         }
         // A patch writes every path it names: read it and check each one (at strip levels 0
         // to 3). A patch the guard cannot read, or one from stdin, asks.
-        let is_patch = name == "patch"
-            || (name == "git" && {
-                let rest: Vec<&str> = c.argv.iter().skip(1).map(String::as_str).collect();
-                matches!(rest.get(git_sub_index(&rest)), Some(&"apply") | Some(&"am"))
-            });
+        let is_patch = is_patch_cmd(&c);
         // An earlier step in the same command can swap the patch after the guard reads it.
         if is_patch && earlier_writes {
             v.add(Some((
@@ -4334,5 +4445,68 @@ mod tests {
             r8("curl -q -d 'a=1' https://h.example.com/search/query"),
             Permission::Allow
         );
+    }
+
+    /// Round 9 F1: a glob in the verb (pu[s]h, mer[g]e, pu?h) is computed by the shell.
+    #[test]
+    fn round9_glob_verbs_are_computed() {
+        for c in [
+            "git pu[s]h origin main",
+            "touch push; git pu[s]h -q origin HEAD:main",
+            "git pu?h origin main",
+            "gh pr mer[g]e 5",
+            "gh pr me*e 5",
+        ] {
+            assert_ne!(cmd(c), Permission::Allow, "{c}");
+        }
+        assert_eq!(cmd("git status"), Permission::Allow);
+    }
+
+    /// Round 9 item 5: a patch next to a subshell or brace group that writes asks.
+    #[test]
+    fn round9_patch_after_a_subshell_write_asks() {
+        for c in [
+            "(cp evil.diff p_ok.patch) && git apply p_ok.patch",
+            "{ cp evil.diff p_ok.patch; } && git apply p_ok.patch",
+            "(mv evil.diff p.patch); patch -p1 < p.patch",
+            "(cp evil.mbox p.mbox) && git am p.mbox",
+        ] {
+            assert_eq!(cmd(c), Permission::Ask, "{c}");
+        }
+        assert_eq!(cmd("(cd /tmp && ls) && git status"), Permission::Allow);
+    }
+
+    /// Round 9 F5: a bare push is denied when config sends it to a base branch.
+    #[test]
+    fn round9_bare_push_with_a_config_refspec_to_main_is_denied() {
+        let d = tempfile::tempdir().unwrap();
+        let g = |a: &[&str]| {
+            assert!(
+                std::process::Command::new("git")
+                    .args(a)
+                    .current_dir(d.path())
+                    .output()
+                    .unwrap()
+                    .status
+                    .success(),
+                "{a:?}"
+            );
+        };
+        g(&["init", "-q", "-b", "kojo/x"]);
+        g(&["remote", "add", "origin", "https://example.com/r.git"]);
+        let push = |c: &str| in_repo(d.path(), serde_json::json!({"tool_input": {"command": c}}));
+        assert_eq!(push("git push"), Permission::Allow);
+        g(&["config", "remote.origin.push", "HEAD:refs/heads/main"]);
+        assert_eq!(push("git push"), Permission::Deny);
+        assert_eq!(push("git push origin"), Permission::Deny);
+        assert_eq!(
+            push("git push -u origin kojo/x"),
+            Permission::Allow,
+            "an explicit refspec wins"
+        );
+        g(&["config", "--unset", "remote.origin.push"]);
+        g(&["config", "push.default", "upstream"]);
+        g(&["config", "branch.kojo/x.merge", "refs/heads/staging"]);
+        assert_eq!(push("git push"), Permission::Deny);
     }
 }

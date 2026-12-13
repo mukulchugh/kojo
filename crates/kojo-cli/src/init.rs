@@ -267,6 +267,9 @@ pub fn run(a: InitArgs) -> i32 {
             }
             out.line("FIX: review the diff; the owner edits kojo.json by hand (kojo init never overwrites)");
         }
+        if !a.dry_run {
+            wire_hooks(&root, &mut out);
+        }
         return out.finish(
             0,
             json!({"status": "exists", "path": path.display().to_string(), "changes": changes, "diff": lines, "detected": detected, "questions": answers}),
@@ -318,6 +321,7 @@ pub fn run(a: InitArgs) -> i32 {
         path.display(),
         kojo_core::SCHEMA_VERSION
     ));
+    wire_hooks(&root, &mut out);
     for s in Slot::ALL {
         out.line(format!(
             "  {:<8} {}",
@@ -422,4 +426,20 @@ fn run_baseline(root: &Path, a: &InitArgs, mut out: Out) -> i32 {
         path.display()
     ));
     out.finish(0, json!({"status": "baseline-updated", "path": path.display().to_string(), "baseline": bl, "notes": notes}))
+}
+
+/// Wires kojo guard (before each tool call) and kojo guard --post (after) into the repo's
+/// agent runtime files. Only adds entries.
+fn wire_hooks(root: &std::path::Path, out: &mut Out) {
+    match kojo_core::hooks::wire(root) {
+        Ok(c) if c.is_empty() => out.line("HOOKS kojo guard and kojo guard --post already wired"),
+        Ok(c) => out.line(format!(
+            "WIRED kojo guard (before) and kojo guard --post (after) in {}",
+            c.join(", ")
+        )),
+        Err(e) => {
+            out.line(format!("ERROR hooks: {e}"));
+            out.line("FIX: wire PreToolUse kojo guard and PostToolUse kojo guard --post by hand, then run kojo doctor");
+        }
+    }
 }

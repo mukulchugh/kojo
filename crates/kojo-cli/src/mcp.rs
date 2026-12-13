@@ -8,8 +8,7 @@ use std::path::{Path, PathBuf};
 const PROTOCOL: &str = "2025-06-18";
 
 fn tools() -> Value {
-    let root =
-        json!({"type": "string", "description": "Repo root (default: the server's working repo)"});
+    let root = json!({"type": "string", "description": "Optional. Must be the server's own repo root; any other folder is refused."});
     json!([
         {"name": "doctor", "description": "Run kojo doctor: is the repo, kojo.json, hooks, adapters, routines and MCP wiring ready. One FIX per problem.",
          "inputSchema": {"type": "object", "properties": {"repo_root": root}}},
@@ -27,12 +26,22 @@ fn tools() -> Value {
     ])
 }
 
-fn root_of(args: &Value, default: &Path) -> PathBuf {
-    match args["repo_root"].as_str() {
+/// The server's own repo. A repo_root that names any other folder is refused: a tool must not
+/// run git or read kojo.json in a folder the agent picked (its config could run commands).
+fn root_of(args: &Value, default: &Path) -> Result<PathBuf, String> {
+    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    match args.get("repo_root").and_then(Value::as_str) {
         Some(r) if !r.is_empty() => {
-            kojo_core::git::toplevel(Path::new(r)).unwrap_or_else(|| PathBuf::from(r))
+            if canon(Path::new(r)) == canon(default) {
+                Ok(default.to_path_buf())
+            } else {
+                Err(format!(
+                    "repo_root {r} is not this server's repo ({}); kojo mcp only works on the repo it was started in",
+                    default.display()
+                ))
+            }
         }
-        _ => default.to_path_buf(),
+        _ => Ok(default.to_path_buf()),
     }
 }
 
@@ -117,7 +126,7 @@ fn handoff(a: &Value) -> Result<String, String> {
 }
 
 fn call(name: &str, args: &Value, default_root: &Path) -> Result<Value, String> {
-    let root = root_of(args, default_root);
+    let root = root_of(args, default_root)?;
     match name {
         "doctor" => Ok(crate::doctor::report_json(&root)),
         "preflight" => crate::doctor::station_json(&root, args["station"].as_str().unwrap_or("")),
@@ -245,6 +254,35 @@ mod tests {
         )
         .unwrap();
         assert_eq!(bad["error"]["code"], -32601);
+    }
+
+    /// Round 12 (Sentinel 2, Critic B1): a repo_root other than the server's own is refused.
+    #[test]
+    fn mcp_tools_refuse_a_foreign_repo_root() {
+        let mine = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let call = |root: &Path| {
+            handle(
+                &json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "card_status", "arguments": {"card": "ABC-1", "repo_root": root.display().to_string()}}}),
+                mine.path(),
+            )
+            .unwrap()
+        };
+        let r = call(other.path());
+        assert_eq!(r["result"]["isError"], true, "{r}");
+        assert!(r["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("not this server's repo"));
+        for name in ["doctor", "preflight", "guard_check", "card_status"] {
+            let r = handle(
+                &json!({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": name, "arguments": {"station": "maker", "command": "true", "card": "ABC-1", "repo_root": other.path().display().to_string()}}}),
+                mine.path(),
+            )
+            .unwrap();
+            assert_eq!(r["result"]["isError"], true, "{name}: {r}");
+        }
+        assert_eq!(call(mine.path())["result"]["isError"], false);
     }
 
     #[test]

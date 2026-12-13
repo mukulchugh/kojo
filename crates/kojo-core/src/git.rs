@@ -17,17 +17,56 @@ fn count_spawn() {
     SPAWNS.with(|c| c.set(c.get() + 1));
 }
 
+/// Pass after `ls-remote`, `fetch` or `clone`: a planted `remote.<name>.uploadpack` (in any
+/// config file) cannot pick the command the transport runs.
+pub const UPLOAD_PACK: &str = "--upload-pack=git-upload-pack";
+
+/// Config every kojo-internal git call carries on its command line (it beats every file):
+/// no fsmonitor command, no ext:: transport, no hooks, no credential helper.
+pub const SAFE_CONFIG: [&str; 8] = [
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "protocol.ext.allow=never",
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "credential.helper=",
+];
+
+/// The one way Kojo starts git. Global and system config are ignored (a planted
+/// ~/.gitconfig or ~/.config/git/config cannot run a command inside a Kojo check), config from
+/// the environment is dropped, prompts are off, and SAFE_CONFIG is set. `root` adds `-C root`.
+pub fn command(root: Option<&Path>) -> Command {
+    count_spawn();
+    let mut c = Command::new("git");
+    c.env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ASKPASS", "true")
+        .env("SSH_ASKPASS", "true")
+        .env(
+            "GIT_SSH_COMMAND",
+            "ssh -o BatchMode=yes -o ConnectTimeout=5",
+        )
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("GIT_CONFIG_COUNT")
+        .env_remove("GIT_EXEC_PATH")
+        .env_remove("GIT_EXTERNAL_DIFF")
+        .env_remove("GIT_PAGER")
+        .args(SAFE_CONFIG);
+    if let Some(r) = root {
+        c.arg("-C").arg(r);
+    }
+    c
+}
+
 /// Run git in `root`. Ok(stdout) on exit 0, Err(message) otherwise.
 pub fn git(root: &Path, args: &[&str]) -> Result<String, String> {
-    let out = {
-        count_spawn();
-        Command::new("git")
-    }
-    .arg("-C")
-    .arg(root)
-    .args(args)
-    .output()
-    .map_err(|e| format!("git not runnable: {e}"))?;
+    let out = command(Some(root))
+        .args(args)
+        .output()
+        .map_err(|e| format!("git not runnable: {e}"))?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {
@@ -41,16 +80,11 @@ pub fn git(root: &Path, args: &[&str]) -> Result<String, String> {
 
 /// Exit status only (for checks like `merge-base --is-ancestor`).
 pub fn git_ok(root: &Path, args: &[&str]) -> bool {
-    {
-        count_spawn();
-        Command::new("git")
-    }
-    .arg("-C")
-    .arg(root)
-    .args(args)
-    .output()
-    .map(|o| o.status.success())
-    .unwrap_or(false)
+    command(Some(root))
+        .args(args)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
 }
 
 /// Trimmed stdout, or empty on failure.

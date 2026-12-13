@@ -13,7 +13,9 @@ use std::path::{Path, PathBuf};
 /// Tools both steps must cover.
 pub const TOOLS: [&str; 5] = ["Bash", "Write", "Edit", "MultiEdit", "NotebookEdit"];
 /// The matcher wiring writes.
-pub const MATCHER: &str = "Bash|Write|Edit|MultiEdit|NotebookEdit";
+/// Kojo's own MCP tools run through both steps too (they read the repo; the after-check sees
+/// anything that moved).
+pub const MATCHER: &str = "Bash|Write|Edit|MultiEdit|NotebookEdit|mcp__kojo__.*";
 
 /// The pinned path is per machine, so Claude Code gets it in its per-machine settings file
 /// (settings.local.json, which Claude Code keeps out of git). Older guard entries in the shared

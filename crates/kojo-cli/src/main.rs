@@ -72,10 +72,6 @@ enum Cmd {
         /// The after-command check (PostToolUse hook).
         #[arg(long)]
         post: bool,
-        /// Owner only, in a terminal outside the agent: record the repo as it is now as the
-        /// checked state, clearing a refused step.
-        #[arg(long)]
-        accept: bool,
     },
     /// Rehearse one card locally: temp clone, synthetic branch, 1-line note, every core gate. No push, no merge.
     Try {
@@ -498,33 +494,7 @@ fn run_check(a: CheckArgs) -> i32 {
     emit(&r, a.json)
 }
 
-fn run_guard(verify: bool, post: bool, accept: bool) -> i32 {
-    if accept {
-        use std::io::IsTerminal;
-        // A tty check is a guard against a confused agent, not a boundary: a process can open
-        // a pty (script, expect). The state dir is the owner's to reset.
-        if !std::io::stdin().is_terminal() {
-            eprintln!(
-                "kojo guard --accept runs only from the owner's terminal (stdin is not a terminal)"
-            );
-            return 2;
-        }
-        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let Some(root) = kojo_core::git::toplevel(&cwd) else {
-            eprintln!("kojo guard --accept: not in a git repo");
-            return 1;
-        };
-        return match kojo_core::post_guard::accept(&root) {
-            Ok(s) => {
-                println!("ACCEPTED {s}");
-                0
-            }
-            Err(e) => {
-                eprintln!("ERROR {e}");
-                1
-            }
-        };
-    }
+fn run_guard(verify: bool, post: bool) -> i32 {
     let exe = std::env::current_exe().ok();
     let tamper = exe
         .as_deref()
@@ -558,7 +528,7 @@ fn run_guard(verify: bool, post: bool, accept: bool) -> i32 {
             return blocked("the hook input is empty, so the step cannot be checked");
         }
         let Some(root) = root else {
-            let git_runs = std::process::Command::new("git")
+            let git_runs = kojo_core::git::command(None)
                 .arg("--version")
                 .output()
                 .is_ok_and(|o| o.status.success());
@@ -838,11 +808,7 @@ fn main() {
             print!("{}", r.text(kojo_core::lint::LINT_OK));
             r.code()
         }
-        Cmd::Guard {
-            verify,
-            post,
-            accept,
-        } => run_guard(verify, post, accept),
+        Cmd::Guard { verify, post } => run_guard(verify, post),
         Cmd::Try {
             repo_root,
             json,

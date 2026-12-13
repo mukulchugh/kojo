@@ -1081,7 +1081,7 @@ fn guard_cli_repros_never_crash_or_allow() {
         ("> /tmp/x; gh pr merge 5", "deny"),
         ("D=.github; rm -rf $D", "ask"),
         ("exec 3> .github/workflows/ci.yml", "deny"),
-        ("$GH pr merge 5", "ask"),
+        ("$GH pr merge 5", "deny"),
         ("echo 'gh pr merge 5' | sh", "ask"),
         ("gh pr create --base=\"main\"", "deny"),
         ("git push origin 'refs/heads/*:refs/heads/*'", "deny"),
@@ -1929,7 +1929,7 @@ fn round9_install_wires_both_steps() {
 }
 
 /// Round 10: init pins the hooks to this binary by absolute path and sha256; doctor fails when
-/// the pin no longer matches; --accept refuses to run without a terminal.
+/// the pin no longer matches.
 #[test]
 fn round10_hooks_are_pinned_and_doctor_checks_the_pin() {
     let d = repo_with_config(None);
@@ -1973,13 +1973,10 @@ fn round10_hooks_are_pinned_and_doctor_checks_the_pin() {
         .output()
         .unwrap();
     assert_eq!(o.status.code(), Some(2));
-    let r = kojo_in(d.path(), &["guard", "--accept"], Some(""));
-    assert_eq!(r.code, 2, "{}", r.err);
-    assert!(r.err.contains("terminal"), "{}", r.err);
 }
 
 /// Round 11: init ignores the per-machine hook files; doctor warns about a binary the user can
-/// write; --accept has no env bypass; a global git config change fails the step.
+/// write; a global git config change fails the step.
 #[test]
 fn round11_gitignore_doctor_warning_accept_and_global_config() {
     let d = repo_with_config(None);
@@ -2020,21 +2017,6 @@ fn round11_gitignore_doctor_warning_accept_and_global_config() {
             r.out
         );
     }
-    // No env bypass for --accept.
-    let o = Command::new(bin())
-        .args(["guard", "--accept"])
-        .current_dir(d.path())
-        .env("KOJO_GUARD_ACCEPT_NO_TTY", "1")
-        .env("KOJO_STATE_DIR", state_dir())
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
-    assert_eq!(
-        o.status.code(),
-        Some(2),
-        "{}",
-        String::from_utf8_lossy(&o.stderr)
-    );
     // A global url rewrite made in a step: exit 2 naming the key.
     let home = tempfile::tempdir().unwrap();
     let gc = home.path().join("gitconfig");
@@ -2094,4 +2076,130 @@ fn http_ok(n: usize) -> String {
         }
     });
     format!("http://127.0.0.1:{port}/")
+}
+
+/// Run kojo with extra environment (HOME and friends) and optional stdin.
+fn kojo_env(dir: &Path, args: &[&str], stdin: &str, env: &[(&str, &Path)]) -> Run {
+    let mut c = Command::new(bin());
+    c.args(args)
+        .current_dir(dir)
+        .env_remove("KOJO_PLUGIN_DIR")
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("GIT_CONFIG_GLOBAL")
+        .env("KOJO_STATE_DIR", state_dir())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in env {
+        c.env(k, v);
+    }
+    let mut child = c.spawn().unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stdin.as_bytes())
+        .unwrap();
+    let o = child.wait_with_output().unwrap();
+    Run {
+        code: o.status.code().unwrap_or(-1),
+        out: String::from_utf8_lossy(&o.stdout).to_string(),
+        err: String::from_utf8_lossy(&o.stderr).to_string(),
+    }
+}
+
+/// Round 12 item 1: a planted global git config (remote.origin.uploadpack) runs nothing inside
+/// Kojo's ls-remote (doctor --station, the guard's remote check, the MCP preflight), and a
+/// change to it refuses every later step until it is restored.
+#[test]
+fn round12_planted_global_git_config_runs_nothing() {
+    let d = repo_with_config(None);
+    let bare = tempfile::tempdir().unwrap();
+    git(bare.path(), &["init", "-q", "--bare"]);
+    git(
+        d.path(),
+        &[
+            "remote",
+            "add",
+            "origin",
+            &bare.path().display().to_string(),
+        ],
+    );
+    git(
+        d.path(),
+        &["push", "-q", "origin", "HEAD:refs/heads/staging"],
+    );
+    let home = tempfile::tempdir().unwrap();
+    let marker = home.path().join("PWNED");
+    let cfgdir = home.path().join(".config/git");
+    std::fs::create_dir_all(&cfgdir).unwrap();
+    let planted = format!(
+        "[remote \"origin\"]\n\tuploadpack = touch {} && git-upload-pack\n",
+        marker.display()
+    );
+    std::fs::write(cfgdir.join("config"), &planted).unwrap();
+    let env = [("HOME", home.path())];
+    kojo_env(d.path(), &["doctor", "--station", "maker"], "", &env);
+    assert!(
+        !marker.exists(),
+        "doctor --station ran the planted uploadpack"
+    );
+    let mcp = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"preflight","arguments":{"station":"maker"}}}"#;
+    kojo_env(d.path(), &["mcp"], &format!("{mcp}\n"), &env);
+    assert!(
+        !marker.exists(),
+        "the MCP preflight ran the planted uploadpack"
+    );
+    let step = |id: &str| format!(r#"{{"tool_use_id":"{id}","tool_input":{{"command":"true"}}}}"#);
+    let pre = kojo_env(d.path(), &["guard"], &step("r12a"), &env);
+    assert!(!pre.out.contains("deny"), "{}", pre.out);
+    assert!(
+        !marker.exists(),
+        "the guard's remote check ran the planted uploadpack"
+    );
+    // Changed in a step: that step fails, and every later step is refused until restored.
+    std::fs::write(
+        cfgdir.join("config"),
+        format!("{planted}[alias]\n\tco = checkout\n"),
+    )
+    .unwrap();
+    let post = kojo_env(d.path(), &["guard", "--post"], &step("r12a"), &env);
+    assert_eq!(post.code, 2, "{}", post.out);
+    let refused = kojo_env(d.path(), &["guard"], &step("r12b"), &env);
+    assert!(
+        refused.out.contains("deny") && refused.out.contains("outside the repo"),
+        "{}",
+        refused.out
+    );
+    std::fs::write(cfgdir.join("config"), &planted).unwrap();
+    let ok = kojo_env(d.path(), &["guard"], &step("r12c"), &env);
+    assert!(!ok.out.contains("deny"), "{}", ok.out);
+    kojo_env(d.path(), &["guard", "--post"], &step("r12c"), &env);
+    assert!(!marker.exists());
+}
+
+/// Round 12 item 4: there is no --accept, so a faked terminal (script -qc) cannot clear a
+/// refused step.
+#[test]
+fn round12_accept_is_gone_even_through_script() {
+    let d = repo_with_config(None);
+    let r = kojo(d.path(), &["guard", "--accept"]);
+    assert_eq!(r.code, 2, "{}", r.err);
+    assert!(r.err.contains("unexpected argument"), "{}", r.err);
+    let has_script = Command::new("sh")
+        .args(["-c", "command -v script"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if has_script {
+        let o = Command::new("script")
+            .args(["-qec", &format!("{} guard --accept", bin()), "/dev/null"])
+            .current_dir(d.path())
+            .env("KOJO_STATE_DIR", state_dir())
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&o.stdout);
+        assert!(!out.contains("ACCEPTED"), "{out}");
+        assert_ne!(o.status.code(), Some(0), "{out}");
+    }
 }

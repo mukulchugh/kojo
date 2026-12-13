@@ -380,7 +380,10 @@ pub fn fresh(ctx: &Ctx, base: Option<&str>, remote: &str, no_fetch: bool) -> Rep
     let base = base.map(String::from).unwrap_or_else(|| ctx.base_name());
     let res = (|| -> Result<(String, String), String> {
         if !no_fetch {
-            git(&ctx.root, &["fetch", "--quiet", remote, &base])?;
+            git(
+                &ctx.root,
+                &["fetch", crate::git::UPLOAD_PACK, "--quiet", remote, &base],
+            )?;
         }
         let b = git(&ctx.root, &["rev-parse", &format!("{remote}/{base}")])?
             .trim()

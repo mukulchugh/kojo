@@ -196,16 +196,9 @@ pub fn reachable(url: &str, timeout: Duration) -> Result<String, String> {
 
 /// `git ls-remote --heads <url>` within the timeout, with prompts off. Ok(number of heads).
 pub fn git_reachable(root: &Path, url: &str, timeout: Duration) -> Result<usize, String> {
-    let mut child = Command::new("git")
-        .args(["ls-remote", "--heads", url])
+    let mut child = crate::git::command(None)
+        .args(["ls-remote", crate::git::UPLOAD_PACK, "--heads", "--", url])
         .current_dir(root)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_ASKPASS", "true")
-        .env("SSH_ASKPASS", "true")
-        .env(
-            "GIT_SSH_COMMAND",
-            "ssh -o BatchMode=yes -o ConnectTimeout=5",
-        )
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -572,5 +565,15 @@ mod tests {
         for s in crate::stations::names() {
             assert!(needs(s).is_some(), "{s} has a preflight");
         }
+    }
+
+    /// Round 12: a URL that looks like an option is a URL, never an option.
+    #[test]
+    fn round12_a_dash_url_is_not_an_option() {
+        let d = tempfile::tempdir().unwrap();
+        let marker = d.path().join("PWNED");
+        let url = format!("--upload-pack=touch {}", marker.display());
+        assert!(git_reachable(d.path(), &url, Duration::from_secs(5)).is_err());
+        assert!(!marker.exists());
     }
 }

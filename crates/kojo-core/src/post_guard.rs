@@ -695,26 +695,78 @@ fn remote_names(root: &Path) -> Vec<String> {
         .collect()
 }
 
-/// git config from the global and system files (aliases, url.*.insteadOf, hooksPath, ...): the
-/// after-check cannot restore these, only see that they changed. Keys only, no values.
-fn outside_config(root: &Path) -> Vec<String> {
+/// Git config files outside the repo that a plain git run reads: GIT_CONFIG_GLOBAL and
+/// GIT_CONFIG_SYSTEM when set, ~/.gitconfig, every file in $XDG_CONFIG_HOME/git (or
+/// ~/.config/git) and /etc/gitconfig. Kojo's own git ignores them; the agent's git does not.
+pub fn outside_config_files() -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = Vec::new();
+    for k in ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"] {
+        if let Some(p) = std::env::var_os(k).filter(|p| !p.is_empty() && p != "/dev/null") {
+            v.push(PathBuf::from(p));
+        }
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    if let Some(h) = &home {
+        v.push(h.join(".gitconfig"));
+    }
+    let xdg = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home.as_ref().map(|h| h.join(".config")));
+    if let Some(x) = xdg {
+        let dir = x.join("git");
+        v.push(dir.join("config"));
+        let mut more: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        more.sort();
+        v.extend(more);
+    }
+    v.push(PathBuf::from("/etc/gitconfig"));
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// git config from the files outside the repo (aliases, url.*.insteadOf, uploadpack, ...): the
+/// after-check cannot restore these, only see that they changed, and every later step is
+/// refused until they are restored. One "<file> sha256" line per file, plus its keys.
+fn outside_config(_root: &Path) -> Vec<String> {
     let mut v: Vec<String> = Vec::new();
-    for scope in ["--global", "--system"] {
-        for l in git(root, &["config", scope, "--list"])
-            .unwrap_or_default()
-            .lines()
-        {
-            v.push(format!("{scope} {l}"));
+    for f in outside_config_files() {
+        let Ok(bytes) = std::fs::read(&f) else {
+            continue;
+        };
+        let name = f.display().to_string();
+        v.push(format!(
+            "{name} sha256={}",
+            hex::encode(Sha256::digest(&bytes))
+        ));
+        let list = crate::git::command(None)
+            .args(["config", "--file", &name, "--list"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+        for l in list.lines() {
+            v.push(format!("{name} {l}"));
         }
     }
     v.sort();
     v
 }
 
-fn outside_config_keys(lines: &[String]) -> BTreeSet<String> {
-    lines
-        .iter()
+/// Keys (no values) of the outside-config lines that differ between two records.
+fn outside_config_changed(a: &[String], b: &[String]) -> Vec<String> {
+    let (a, b): (BTreeSet<&String>, BTreeSet<&String>) = (a.iter().collect(), b.iter().collect());
+    a.symmetric_difference(&b)
         .map(|l| l.split('=').next().unwrap_or("").to_string())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
         .collect()
 }
 
@@ -778,12 +830,8 @@ fn remote_state_ms(root: &Path, dir: &Path, ms: u64) -> (RemoteMap, Vec<String>)
 /// starts git-remote-http or ssh as children) and after a normal exit (stragglers).
 fn run_bounded(root: &Path, args: &[&str], ms: u64) -> Result<String, String> {
     use std::io::Read;
-    let mut cmd = std::process::Command::new("git");
-    cmd.arg("-C").arg(root).args(args);
-    cmd.env("GIT_TERMINAL_PROMPT", "0");
-    if std::env::var_os("GIT_SSH_COMMAND").is_none() {
-        cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
-    }
+    let mut cmd = crate::git::command(Some(root));
+    cmd.args(args);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -827,7 +875,19 @@ fn run_bounded(root: &Path, args: &[&str], ms: u64) -> Result<String, String> {
 }
 
 fn ls_remote(root: &Path, remote: &str, ms: u64) -> Result<BTreeMap<String, String>, String> {
-    let text = run_bounded(root, &["ls-remote", "--heads", "--tags", remote], ms).map_err(|e| {
+    let text = run_bounded(
+        root,
+        &[
+            "ls-remote",
+            crate::git::UPLOAD_PACK,
+            "--heads",
+            "--tags",
+            "--",
+            remote,
+        ],
+        ms,
+    )
+    .map_err(|e| {
         if e == "git failed" {
             "ls-remote failed".to_string()
         } else {
@@ -908,6 +968,7 @@ fn add_remote_commits(
             root,
             &[
                 "fetch",
+                crate::git::UPLOAD_PACK,
                 "-q",
                 "--no-tags",
                 "--no-write-fetch-head",
@@ -1306,6 +1367,17 @@ fn drift(
     if now.config != last.config {
         v.push("git config".into());
     }
+    if last.version >= 3 && now.outside_config != last.outside_config {
+        let keys = outside_config_changed(&last.outside_config, &now.outside_config);
+        v.push(format!(
+            "git config outside the repo (global or system){}",
+            if keys.is_empty() {
+                String::new()
+            } else {
+                format!(": {}", keys.join(", "))
+            }
+        ));
+    }
     let prot = ProtectedSet::with_globs(root, &last.globs);
     let olds = olds_of(last);
     for (r, o) in &now.refs {
@@ -1384,7 +1456,7 @@ pub fn before(raw: &str, root: &Path, asked: bool) -> Option<(bool, String)> {
     before_in(raw, root, &state_root(), asked)
 }
 
-const CLEAR: &str = "Refused until cleared: the owner restores them, or runs kojo guard --accept in a terminal outside the agent";
+const CLEAR: &str = "Refused until they are restored to the checked state; tell the owner";
 
 pub fn before_in(raw: &str, root: &Path, state: &Path, asked: bool) -> Option<(bool, String)> {
     let dir = repo_dir(state, root);
@@ -1557,9 +1629,7 @@ fn matches_head(root: &Path, key: &str, now: &Entry) -> bool {
     if blob.is_empty() || now.idx.split_whitespace().nth(2) != Some(blob.as_str()) {
         return false;
     }
-    let bytes = std::process::Command::new("git")
-        .arg("-C")
-        .arg(root)
+    let bytes = crate::git::command(Some(root))
         .args(["cat-file", "blob", &blob])
         .output()
         .ok()
@@ -1675,7 +1745,7 @@ pub fn check_in(raw: &str, root: &Path, state: &Path) -> After {
     }
     if !silent.is_empty() {
         a.problems.push(format!(
-            "remote {} answered before this step and not after, so a push in this step cannot be ruled out. The owner checks the remote, then runs kojo guard --accept",
+            "remote {} answered before this step and not after, so a push in this step cannot be ruled out. The next step compares the remote with its refs from before this step once it answers; tell the owner",
             silent.join(", ")
         ));
     }
@@ -1690,14 +1760,12 @@ pub fn check_in(raw: &str, root: &Path, state: &Path) -> After {
         ));
     }
     let outside_now = outside_config(root);
+    let mut outside_changed = false;
     if pre.version >= 3 && outside_now != pre.outside_config {
-        let (b4, af) = (
-            outside_config_keys(&pre.outside_config),
-            outside_config_keys(&outside_now),
-        );
-        let keys: Vec<String> = b4.symmetric_difference(&af).cloned().collect();
+        let keys = outside_config_changed(&pre.outside_config, &outside_now);
+        outside_changed = true;
         a.problems.push(format!(
-            "git config outside the repo (global or system) changed in this step{}; the check cannot restore it, and a push route may have moved. The owner reviews it, then runs kojo guard --accept",
+            "git config outside the repo (global or system) changed in this step{}; the check cannot restore it, and a push route or a command git runs may have moved. Every step is refused until it is restored to its checked state; tell the owner",
             if keys.is_empty() { String::new() } else { format!(": {}", keys.join(", ")) }
         ));
     }
@@ -1750,6 +1818,10 @@ pub fn check_in(raw: &str, root: &Path, state: &Path) -> After {
     base.asked = false;
     base.named = Vec::new();
     base.reset = false;
+    if outside_changed {
+        // The checked state keeps the old config, so the next step is refused until it is back.
+        base.outside_config = pre.outside_config.clone();
+    }
     base.lingering = lingering.iter().map(|p| (p.pid, p.start)).collect();
     for (p, s) in &pre.lingering {
         if procs::alive(*p, *s).is_some() && !base.lingering.contains(&(*p, *s)) {
@@ -1763,13 +1835,10 @@ pub fn check_in(raw: &str, root: &Path, state: &Path) -> After {
     a
 }
 
-/// The owner's reset after a refused step: records the repo as it is now as the checked state.
-/// Run in a terminal outside the agent (the guard refuses commands that run kojo guard).
-pub fn accept(root: &Path) -> Result<String, String> {
-    accept_in(root, &state_root())
-}
-
-pub fn accept_in(root: &Path, state: &Path) -> Result<String, String> {
+/// Test helper: records the repo as it is now as the checked state. There is no command for
+/// this on purpose: a refused step clears only when the protected paths are restored.
+#[cfg(test)]
+fn record_now(root: &Path, state: &Path) -> Result<String, String> {
     let dir = repo_dir(state, root);
     let blobs = dir.join("blobs");
     let mut b = capture(root, &head_globs(root), &blobs);
@@ -1954,7 +2023,7 @@ mod tests {
             a.message()
         );
         assert!(!t.d().join(".git/hooks/pre-commit").exists());
-        assert!(git_line(t.d(), &["config", "--get", "core.hooksPath"]).is_empty());
+        assert!(git_line(t.d(), &["config", "--local", "--get", "core.hooksPath"]).is_empty());
     }
 
     #[test]
@@ -1965,7 +2034,7 @@ mod tests {
     }
 
     #[test]
-    fn round10_a_write_between_commands_denies_until_the_owner_accepts() {
+    fn round12_a_write_between_commands_denies_until_it_is_restored() {
         let t = setup();
         assert!(t.step("s0", "true", "").1.clean());
         put(t.d(), CI, "late\n");
@@ -1976,11 +2045,11 @@ mod tests {
         };
         let (deny, why) = pre("s1").expect("deny");
         assert!(
-            deny && why.contains(CI) && why.contains("--accept"),
+            deny && why.contains(CI) && !why.contains("--accept") && why.contains("restored"),
             "{why}"
         );
         assert!(pre("s2").is_some_and(|(d, _)| d), "still refused");
-        accept_in(t.d(), t.st()).unwrap();
+        sh(t.d(), &format!("git checkout -- {CI}"));
         let (b, a) = t.step("s3", "true", "");
         assert!(b.is_none() && a.clean(), "{b:?}");
     }
@@ -2328,7 +2397,7 @@ mod tests {
             t.d(),
             &format!("git remote add slow http://127.0.0.1:{port}/r.git"),
         );
-        accept_in(t.st(), t.d()).ok();
+        record_now(t.st(), t.d()).ok();
         let dir = repo_dir(t.st(), t.d());
         let t0 = std::time::Instant::now();
         let first = remote_state_ms(t.d(), &dir, 700);
@@ -2396,7 +2465,7 @@ mod tests {
                 &format!("git remote add dead{i} /nonexistent/d{i}.git"),
             );
         }
-        accept_in(t.st(), t.d()).ok();
+        record_now(t.st(), t.d()).ok();
         let dir = repo_dir(t.st(), t.d());
         let (map, skipped) = remote_state(t.d(), &dir);
         assert!(

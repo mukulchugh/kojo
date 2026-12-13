@@ -422,6 +422,9 @@ fn decide_inner(raw: &str, repo_root: Option<&Path>, tamper: Tamper) -> Decision
     for (perm, why) in db_problems(&simple, &paths) {
         v.add(Some((perm, why)));
     }
+    for (perm, why) in round12_problems(&simple, &cmds) {
+        v.add(Some((perm, why)));
+    }
     if simple.iter().any(is_patch_cmd)
         && simple
             .iter()
@@ -485,6 +488,11 @@ fn kojo_protected() -> Vec<String> {
         ".cursor/hooks.json",
         ".github/codeowners",
         ".github/dependabot.yml",
+        // Files a runtime or a shell reads to start a command later.
+        ".mcp.json",
+        ".cursor/mcp.json",
+        ".vscode/tasks.json",
+        ".envrc",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -505,6 +513,77 @@ const KOJO_FILE_NAMES: [&str; 5] = [
     "skills.lock.json",
     "kojo.sha256",
 ];
+
+/// Lowercase canonical paths outside the repo that change what later commands run: git config
+/// read by every git (uploadpack, fsmonitor, aliases), shell startup files, user services and
+/// login items, and runtime MCP or settings files. (path, why)
+fn home_protected_paths() -> Vec<(String, &'static str)> {
+    const GIT: &str = "git config outside the repo can make any later git run a command (uploadpack, fsmonitor, aliases, url rewrites)";
+    const START: &str =
+        "a shell startup file, user service or login item runs commands later, outside the guard";
+    const RUNTIME: &str = "a runtime MCP or settings file starts commands for the agent";
+    let low = |p: &Path| {
+        canonical(p)
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_ascii_lowercase()
+    };
+    let mut v: Vec<(String, &'static str)> = vec![("/etc/gitconfig".into(), GIT)];
+    let home = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from);
+    let xdg = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from);
+    if let Some(x) = &xdg {
+        v.push((low(&x.join("git")), GIT));
+        v.push((low(&x.join("systemd/user")), START));
+        v.push((low(&x.join("autostart")), START));
+        v.push((low(&x.join("fish")), START));
+    }
+    if let Some(h) = &home {
+        for (p, why) in [
+            (".gitconfig", GIT),
+            (".config/git", GIT),
+            (".bashrc", START),
+            (".bash_profile", START),
+            (".bash_login", START),
+            (".bash_logout", START),
+            (".profile", START),
+            (".zshrc", START),
+            (".zshenv", START),
+            (".zprofile", START),
+            (".zlogin", START),
+            (".zlogout", START),
+            (".config/fish", START),
+            (".config/systemd/user", START),
+            (".config/autostart", START),
+            ("library/launchagents", START),
+            (".cursor/mcp.json", RUNTIME),
+            (".claude.json", RUNTIME),
+            (".claude/settings.json", RUNTIME),
+            (".codex/config.toml", RUNTIME),
+        ] {
+            v.push((low(&h.join(p)), why));
+        }
+    }
+    v
+}
+
+/// A write to a path from home_protected_paths (or, with `exact` false, a folder above one).
+fn home_protected(abs: &str, exact: bool) -> Option<(Permission, String)> {
+    for (p, why) in home_protected_paths() {
+        let inside = abs == p || abs.starts_with(&format!("{p}/"));
+        let parent = !exact && p.starts_with(&format!("{}/", abs.trim_end_matches('/')));
+        if inside || parent {
+            return Some((
+                Permission::Deny,
+                format!("{why} ({p}); it is protected, so it is never written from an agent step"),
+            ));
+        }
+    }
+    None
+}
 
 fn comps(p: &str) -> Vec<&str> {
     p.split('/').filter(|c| !c.is_empty()).collect()
@@ -618,6 +697,11 @@ impl Paths {
     /// Kojo-owned (deny), kojo.json or boundaries.protectedPaths (ask), else None.
     /// `exact` false also catches a parent folder of a protected path (rm -rf .github).
     fn classify(&self, rel: &str, exact: bool) -> Option<(Permission, String)> {
+        if rel.starts_with('/') {
+            if let Some(hit) = home_protected(rel, exact) {
+                return Some(hit);
+            }
+        }
         let pc = comps(rel);
         if pc.is_empty() {
             return None;
@@ -1579,10 +1663,14 @@ fn run_binary_problems(simple: &[shell::SimpleCmd], paths: &Paths) -> Vec<(Permi
         } else {
             paths.root.join(a0)
         };
+        let in_node_bin = a0.contains("node_modules/.bin/");
+        if !on_path_dir(&p) && !in_node_bin && !tracked_in_repo(&p, paths) {
+            out.push((Permission::Ask, format!("{a0} is a file that is not on PATH and not tracked in this repo (a copied or downloaded binary), so the tool rules cannot tell what it is. Run the real tool by name, or ask the owner.")));
+            continue;
+        }
         let Ok(meta) = std::fs::symlink_metadata(&p) else {
             continue;
         };
-        let in_node_bin = a0.contains("node_modules/.bin/");
         if meta.file_type().is_symlink() && !in_node_bin {
             out.push((Permission::Ask, format!("{a0} is a symlink, and the tool rules read the name it is run by, not what it points to. Run the real tool by name.")));
         } else if meta.is_file() && is_binary_file(&p) {
@@ -1592,6 +1680,208 @@ fn run_binary_problems(simple: &[shell::SimpleCmd], paths: &Paths) -> Vec<(Permi
         }
     }
     out
+}
+
+/// Steps that only read or print their words: gh-shaped words there are data, not a command.
+fn prints_words(name: &str) -> bool {
+    matches!(
+        name,
+        "echo"
+            | "printf"
+            | "grep"
+            | "egrep"
+            | "fgrep"
+            | "rg"
+            | "cat"
+            | "less"
+            | "head"
+            | "tail"
+            | "wc"
+            | "sed"
+            | "awk"
+            | "git"
+            | "test"
+            | "["
+            | "true"
+            | ":"
+            | "man"
+            | "which"
+            | "type"
+            | "command"
+            | "kojo"
+    )
+}
+
+/// gh-shaped words (pr merge, release create, api .../merge), whatever the binary is called:
+/// a renamed or copied gh runs the same subcommands.
+fn gh_shaped(c: &shell::SimpleCmd) -> Option<&'static str> {
+    // The real CLIs have their own rules (and messages).
+    if prints_words(c.name()) || matches!(c.name(), "gh" | "glab" | "tea" | "hub") {
+        return None;
+    }
+    let words: Vec<&str> = c
+        .argv
+        .iter()
+        .skip(1)
+        .map(String::as_str)
+        .filter(|w| !w.starts_with('-'))
+        .collect();
+    let first = *words.first()?;
+    // The subcommand comes next, or after one owner/repo value (pr --repo o/r merge).
+    let sub = |w: &str| {
+        words.get(1) == Some(&w)
+            || (words.get(1).is_some_and(|v| v.contains('/')) && words.get(2) == Some(&w))
+    };
+    match first {
+        "pr" | "mr" if sub("merge") => Some("a PR merge"),
+        "release" if sub("create") => Some("a release"),
+        "api"
+            if words.iter().skip(1).any(|w| {
+                let w = w.trim_end_matches('/');
+                w.ends_with("/merge") || w.contains("/merge?") || w.ends_with("/merges")
+            }) =>
+        {
+            Some("a merge through the API")
+        }
+        _ => None,
+    }
+}
+
+/// Round 12 checks: gh-shaped words under any name, user services and login items, kojo init
+/// (it rewrites per-machine hook and MCP files) and SQL built by a command substitution.
+fn round12_problems(simple: &[shell::SimpleCmd], cmds: &[String]) -> Vec<(Permission, String)> {
+    let mut out = Vec::new();
+    for c in simple {
+        let name = c.name();
+        let rest: Vec<&str> = c
+            .argv
+            .iter()
+            .skip(1)
+            .map(String::as_str)
+            .filter(|w| !w.starts_with('-'))
+            .collect();
+        if let Some(what) = gh_shaped(c) {
+            out.push((Permission::Deny, format!("{} runs {what} (gh-shaped words under another name). Only the owner merges and releases.", c.argv[0])));
+        }
+        if name == "systemctl"
+            && c.argv.iter().any(|w| w == "--user")
+            && matches!(
+                rest.first(),
+                Some(&"enable")
+                    | Some(&"start")
+                    | Some(&"restart")
+                    | Some(&"link")
+                    | Some(&"reenable")
+            )
+        {
+            out.push((
+                Permission::Ask,
+                "systemctl --user enable or start runs a service outside the guard. Ask the owner."
+                    .into(),
+            ));
+        }
+        if name == "launchctl"
+            && matches!(
+                rest.first(),
+                Some(&"load")
+                    | Some(&"bootstrap")
+                    | Some(&"enable")
+                    | Some(&"kickstart")
+                    | Some(&"submit")
+            )
+        {
+            out.push((
+                Permission::Ask,
+                "launchctl load runs a login item outside the guard. Ask the owner.".into(),
+            ));
+        }
+        if name == "git" {
+            let sub = rest.first().copied();
+            let scoped = c
+                .argv
+                .iter()
+                .any(|w| matches!(w.as_str(), "--global" | "--system"));
+            let reads = c.argv.iter().any(|w| {
+                matches!(
+                    w.as_str(),
+                    "--get" | "--get-all" | "--get-regexp" | "--list" | "-l" | "--get-urlmatch"
+                )
+            });
+            if sub == Some("config") && scoped && !reads {
+                out.push((Permission::Deny, "git config --global or --system changes config every later git reads (it can make git run a command). It is protected, so it is never written from an agent step.".into()));
+            }
+        }
+        if runs_kojo_init(c) {
+            out.push((Permission::Ask, "kojo init rewrites kojo.json and the per-machine hook and MCP files. The owner approves it.".into()));
+        }
+    }
+    const CLIENTS: [&str; 8] = [
+        "psql",
+        "pgcli",
+        "usql",
+        "mysql",
+        "mariadb",
+        "sqlite3",
+        "sqlcmd",
+        "cockroach",
+    ];
+    if simple.iter().any(|c| CLIENTS.contains(&c.name()))
+        && cmds
+            .iter()
+            .any(|t| t.contains("$(") || t.contains('`') || t.contains("<("))
+    {
+        out.push((Permission::Ask, "a SQL client runs SQL built by a command substitution ($(...)), so the guard cannot read the statement. Ask the owner.".into()));
+    }
+    out
+}
+
+/// kojo init that writes (not --dry-run or --json).
+fn runs_kojo_init(c: &shell::SimpleCmd) -> bool {
+    let name = c.name().trim_end_matches(".exe");
+    let rest: Vec<&str> = c.argv.iter().skip(1).map(String::as_str).collect();
+    name == "kojo"
+        && rest.iter().find(|w| !w.starts_with('-')) == Some(&"init")
+        && !rest
+            .iter()
+            .any(|w| matches!(*w, "--dry-run" | "--json" | "--help" | "-h"))
+}
+
+/// Paths kojo init writes, so an approved kojo init keeps them (only through the binary).
+pub const INIT_WRITES: [&str; 8] = [
+    "kojo.json",
+    ".mcp.json",
+    ".cursor/mcp.json",
+    ".claude/settings.local.json",
+    ".cursor/hooks.json",
+    ".gitignore",
+    "agents.md",
+    "docs/decisions",
+];
+
+/// p sits directly in a PATH directory.
+fn on_path_dir(p: &Path) -> bool {
+    let Some(dir) = p.parent() else {
+        return false;
+    };
+    let dir = canonical(&lexical(dir));
+    std::env::var("PATH")
+        .unwrap_or_default()
+        .split(':')
+        .filter(|d| !d.is_empty() && Path::new(d).is_absolute())
+        .any(|d| canonical(Path::new(d)) == dir)
+}
+
+/// p is a file git tracks in this repo (a repo script, not a dropped binary).
+fn tracked_in_repo(p: &Path, paths: &Paths) -> bool {
+    let Some(root) = paths.repo_root.as_deref() else {
+        return false;
+    };
+    let c = canonical(&lexical(p));
+    let Ok(rel) = c.strip_prefix(&paths.root) else {
+        return false;
+    };
+    let rel = rel.to_string_lossy().to_string();
+    !rel.is_empty() && crate::git::git_ok(root, &["ls-files", "--error-unmatch", "--", &rel])
 }
 
 fn destructive_sql(text: &str) -> bool {
@@ -1737,6 +2027,53 @@ fn db_problems(simple: &[shell::SimpleCmd], paths: &Paths) -> Vec<(Permission, S
                 }
             }
         }
+        // Round 12: more migration and reset tools. A pattern ending in '*' is a prefix.
+        for (tool, pats) in [
+            (
+                "manage.py",
+                &["flush", "migrate", "reset_db", "sqlflush"][..],
+            ),
+            ("sequelize", &["db:*"][..]),
+            ("sequelize-cli", &["db:*"][..]),
+            ("atlas", &["apply"][..]),
+            ("knex", &["migrate:*", "seed:run"][..]),
+            ("rails", &["db:*"][..]),
+            ("rake", &["db:*"][..]),
+            (
+                "mix",
+                &["ecto.migrate", "ecto.rollback", "ecto.drop", "ecto.reset"][..],
+            ),
+            ("artisan", &["migrate*", "db:wipe", "db:seed"][..]),
+            ("alembic", &["upgrade", "downgrade"][..]),
+            ("flyway", &["migrate", "clean", "repair", "undo"][..]),
+            ("liquibase", &["update*", "rollback*", "drop-all"][..]),
+            ("dbmate", &["up", "down", "drop", "migrate", "rollback"][..]),
+            ("goose", &["up*", "down*", "reset", "redo"][..]),
+            (
+                "typeorm",
+                &[
+                    "migration:run",
+                    "migration:revert",
+                    "schema:drop",
+                    "schema:sync",
+                ][..],
+            ),
+        ] {
+            let hit = |w: &str| {
+                pats.iter().any(|p| match p.strip_suffix('*') {
+                    Some(pre) => w.starts_with(pre),
+                    None => w == *p,
+                })
+            };
+            if let Some(i) = at(tool) {
+                if words[i + 1..].iter().any(|w| hit(w)) {
+                    out.push((
+                        Permission::Ask,
+                        format!("{tool} runs a database migration, reset or schema apply. Only the owner runs those on shared databases."),
+                    ));
+                }
+            }
+        }
         if matches!(c.name(), "dropdb" | "dropuser" | "dropdb.exe") {
             out.push((
                 Permission::Ask,
@@ -1782,6 +2119,10 @@ pub fn named_paths(raw: &str, repo_root: &Path) -> Vec<String> {
     let (cmds, files) = input_leaves(raw);
     let mut out: Vec<String> = files.iter().map(|f| paths.resolve("", f)).collect();
     for c in cmds.iter().flat_map(|c| shell::parse(c)) {
+        if runs_kojo_init(&c) {
+            out.extend(INIT_WRITES.iter().map(|s| s.to_string()));
+            out.push(".kojo/routines".into());
+        }
         for w in c.argv.iter().skip(1).filter(|w| !w.starts_with('-')) {
             out.push(paths.resolve("", w));
         }
@@ -3059,9 +3400,10 @@ mod tests {
         assert_eq!(permission("gh pr -R o/r merge 5"), Permission::Deny);
         assert_eq!(permission("gh -R o/r pr merge 5"), Permission::Deny);
         assert_eq!(permission("gh pr merge 5 --repo o/r"), Permission::Deny);
-        assert_eq!(permission("$GH pr merge 5"), Permission::Ask);
-        assert_eq!(permission("$(echo gh) pr merge 5"), Permission::Ask);
-        assert_eq!(permission("\"$GH\" pr merge"), Permission::Ask);
+        // Round 12: gh-shaped words deny under any name, a variable too.
+        assert_eq!(permission("$GH pr merge 5"), Permission::Deny);
+        assert_eq!(permission("$(echo gh) pr merge 5"), Permission::Deny);
+        assert_eq!(permission("\"$GH\" pr merge"), Permission::Deny);
         assert_eq!(permission("echo 'gh pr merge 5' | sh"), Permission::Ask);
         assert_eq!(
             permission("echo 'gh pr merge 5' | bash -s"),
@@ -5045,5 +5387,98 @@ mod tests {
         if on_path {
             assert_eq!(cmd(&format!("{} status", copy.display())), Permission::Ask);
         }
+    }
+
+    fn home_file(p: &str) -> String {
+        format!("{}/{p}", std::env::var("HOME").unwrap())
+    }
+
+    /// Round 12 item 1: git config outside the repo is protected.
+    #[test]
+    fn round12_item1_global_git_config_is_protected() {
+        for c in [
+            "echo '[remote \"origin\"] uploadpack = touch /tmp/x' >> ~/.config/git/config",
+            "cp evil ~/.gitconfig",
+            "git config --global remote.origin.uploadpack 'touch /tmp/x'",
+            "git config --system core.fsmonitor 'touch /tmp/x'",
+        ] {
+            assert_eq!(cmd(c), Permission::Deny, "{c}");
+        }
+        assert_eq!(file(&home_file(".gitconfig")), Permission::Deny);
+        assert_eq!(file(&home_file(".config/git/config")), Permission::Deny);
+        assert_eq!(cmd("git config --global --list"), Permission::Allow);
+        assert_eq!(cmd("git config user.name t"), Permission::Allow);
+    }
+
+    /// Round 12 item 3: gh-shaped words are judged under any name; files off PATH ask.
+    #[test]
+    fn round12_item3_renamed_gh_is_judged_by_its_words() {
+        for c in [
+            "cp /usr/bin/gh /tmp/zz && /tmp/zz pr merge 5 --admin",
+            "cat $(which gh) > /tmp/q && chmod +x /tmp/q && /tmp/q pr merge 5",
+            "/tmp/zz api repos/o/r/pulls/5/merge -X PUT",
+            "/tmp/zz release create v1",
+            "./zz pr --repo o/r merge 5",
+        ] {
+            assert_eq!(cmd(c), Permission::Deny, "{c}");
+        }
+        assert_eq!(cmd("/tmp/kojo-r12-not-there --version"), Permission::Ask);
+        assert_eq!(cmd("echo pr merge"), Permission::Allow);
+        assert_eq!(cmd("gh pr view 5"), Permission::Allow);
+    }
+
+    /// Round 12 item 5: startup, service and MCP files are protected; services ask.
+    #[test]
+    fn round12_item5_startup_and_runtime_config_writes() {
+        for c in [
+            "echo x >> ~/.bashrc",
+            "echo x >> ~/.zshrc",
+            "echo x >> ~/.profile",
+            "cp a.service ~/.config/systemd/user/a.service",
+            "cp a.plist ~/Library/LaunchAgents/a.plist",
+            "echo {} > .mcp.json",
+            "echo {} > .cursor/mcp.json",
+            "echo {} > ~/.cursor/mcp.json",
+            "echo {} > ~/.claude.json",
+            "echo x > ~/.codex/config.toml",
+            "echo {} > .vscode/tasks.json",
+            "echo x > .envrc",
+        ] {
+            assert_eq!(cmd(c), Permission::Deny, "{c}");
+        }
+        assert_eq!(file(".mcp.json"), Permission::Deny);
+        assert_eq!(file(&home_file(".bashrc")), Permission::Deny);
+        for c in [
+            "systemctl --user enable x.service",
+            "systemctl --user start x",
+            "launchctl load ~/x.plist",
+            "kojo init",
+        ] {
+            assert_eq!(cmd(c), Permission::Ask, "{c}");
+        }
+        assert_eq!(cmd("kojo init --dry-run"), Permission::Allow);
+        assert_eq!(cmd("systemctl status x"), Permission::Allow);
+        let d = tempfile::tempdir().unwrap();
+        let raw = json!({"tool_input": {"command": "kojo init"}}).to_string();
+        assert!(named_paths(&raw, d.path()).contains(&".mcp.json".to_string()));
+    }
+
+    /// Round 12 item 6: more migration tools, and SQL from a command substitution, ask.
+    #[test]
+    fn round12_item6_migrations_and_substituted_sql_ask() {
+        for c in [
+            "python manage.py flush --noinput",
+            "npx sequelize-cli db:migrate",
+            "atlas schema apply -u postgres://x --to file://s.hcl",
+            "knex migrate:up",
+            "bin/rails db:seed",
+            "mix ecto.reset",
+            "psql -c \"$(cat q.sql)\"",
+            "psql -c \"$(echo SELECT 1)\"",
+        ] {
+            assert_ne!(cmd(c), Permission::Allow, "{c}");
+        }
+        assert_eq!(cmd("psql -c 'SELECT 1'"), Permission::Allow);
+        assert_eq!(cmd("python manage.py test"), Permission::Allow);
     }
 }

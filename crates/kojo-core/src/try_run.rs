@@ -17,7 +17,6 @@ use regex::Regex;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub const EXIT_TRY_FAIL: i32 = 1;
@@ -462,9 +461,7 @@ pub fn guard_step(exe: Option<&Path>) -> Step {
 
 /// Git in the sandbox: no hooks, no signing, no prompts, a fixed throwaway identity.
 fn sgit(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
+    let out = crate::git::command(Some(dir))
         .args([
             "-c",
             "user.name=kojo-try",
@@ -584,6 +581,7 @@ fn build(sb: &Sandbox, root: &Path, plan: &Plan) -> Result<String, String> {
             &repo,
             &[
                 "fetch",
+                crate::git::UPLOAD_PACK,
                 "--quiet",
                 "origin",
                 &format!("+{}:{tracking}", plan.base_ref),
@@ -803,6 +801,7 @@ pub fn run(opts: &TryOpts, doctor: &dyn Fn(&Path) -> Step) -> TryOutcome {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::process::Command;
 
     fn cfg(v: Value) -> KojoConfig {
         KojoConfig::from_value(v, "kojo.json")

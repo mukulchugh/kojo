@@ -628,7 +628,7 @@ fn download_targets(c: &shell::SimpleCmd) -> Vec<String> {
         n if shell::is_vcs_cli(n) => (&["--dir", "--directory", "--output"], &['D', 'O']),
         _ => return Vec::new(),
     };
-    let mut out = Vec::new();
+    let mut out = cwd_download_targets(name, &rest);
     let mut i = 0;
     while i < rest.len() {
         let w = rest[i];
@@ -670,15 +670,351 @@ fn download_targets(c: &shell::SimpleCmd) -> Vec<String> {
         }
         i += 1;
     }
-    // gh repo clone o/r DIR: every word after clone that is not a flag.
-    if shell::is_vcs_cli(name) {
-        if let Some(p) = rest.iter().position(|w| *w == "clone") {
-            let mut words = rest[p + 1..]
+    out
+}
+
+/// Files a download writes without naming them: curl -O/-J/--remote-name(-all) writes the URL
+/// basename (inside --output-dir when given); wget without -O writes the basename (inside -P
+/// when given), and -r/-m/--mirror fills the directory; gh release or run download without
+/// -D writes into the current directory, and --pattern names the files.
+fn cwd_download_targets(name: &str, rest: &[&str]) -> Vec<String> {
+    let flag_value = |longs: &[&str], short: Option<char>| -> Option<String> {
+        let mut i = 0;
+        while i < rest.len() {
+            let w = rest[i];
+            for l in longs {
+                if w == *l {
+                    return rest.get(i + 1).map(|s| s.to_string());
+                }
+                if let Some(v) = w.strip_prefix(&format!("{l}=")) {
+                    return Some(v.to_string());
+                }
+            }
+            if let Some(s) = short {
+                if w.len() > 1 && w.starts_with('-') && !w.starts_with("--") {
+                    if let Some(p) = w[1..].find(s) {
+                        let tail = &w[1 + p + 1..];
+                        return Some(if tail.is_empty() {
+                            rest.get(i + 1).map(|s| s.to_string()).unwrap_or_default()
+                        } else {
+                            tail.to_string()
+                        });
+                    }
+                }
+            }
+            i += 1;
+        }
+        None
+    };
+    let short_flag = |letters: &[char], value_letters: &str| -> bool {
+        rest.iter().any(|w| {
+            w.len() > 1
+                && w.starts_with('-')
+                && !w.starts_with("--")
+                && w[1..]
+                    .chars()
+                    .take_while(|c| !value_letters.contains(*c))
+                    .chain(w[1..].chars().find(|c| value_letters.contains(*c)))
+                    .any(|c| letters.contains(&c))
+        })
+    };
+    let basenames = || -> Vec<String> {
+        rest.iter()
+            .filter(|w| w.contains("://"))
+            .map(|u| {
+                let p = u.split(['?', '#']).next().unwrap_or("");
+                let p = p.split_once("://").map_or(p, |(_, r)| r);
+                let b = p.split_once('/').map_or("", |(_, r)| r);
+                let b = b.rsplit('/').next().unwrap_or("");
+                if b.is_empty() {
+                    "index.html".to_string()
+                } else {
+                    b.to_string()
+                }
+            })
+            .collect()
+    };
+    let join = |dir: &Option<String>, f: String| match dir {
+        Some(d) => format!("{}/{f}", d.trim_end_matches('/')),
+        None => f,
+    };
+    match name {
+        "curl" => {
+            const CURL_VALUE: &str = "dHXouAebcEFKmrTwxyYzCDPQtU";
+            let remote = rest.iter().any(|w| {
+                matches!(
+                    *w,
+                    "--remote-name" | "--remote-name-all" | "--remote-header-name"
+                )
+            }) || short_flag(&['O', 'J'], CURL_VALUE);
+            if !remote {
+                return Vec::new();
+            }
+            let dir = flag_value(&["--output-dir"], None);
+            basenames().into_iter().map(|b| join(&dir, b)).collect()
+        }
+        "wget" => {
+            const WGET_VALUE: &str = "OoaPeiBtTwlAQRDUYIhH";
+            if flag_value(&["--output-document"], Some('O')).is_some() {
+                return Vec::new();
+            }
+            let dir = flag_value(&["--directory-prefix"], Some('P'));
+            let recursive = rest
                 .iter()
-                .take_while(|w| **w != "--")
-                .filter(|w| !w.starts_with('-'));
-            let _repo = words.next();
-            out.extend(words.map(|w| (*w).to_string()));
+                .any(|w| matches!(*w, "--recursive" | "--mirror"))
+                || short_flag(&['r', 'm'], WGET_VALUE);
+            let mut out: Vec<String> = basenames().into_iter().map(|b| join(&dir, b)).collect();
+            if recursive {
+                out.push(dir.unwrap_or_else(|| ".".to_string()));
+            }
+            out
+        }
+        n if shell::is_vcs_cli(n) => {
+            let lead: Vec<&str> = rest
+                .iter()
+                .filter(|w| !w.starts_with('-'))
+                .take(2)
+                .copied()
+                .collect();
+            if !matches!(
+                lead.as_slice(),
+                ["release", "download"] | ["run", "download"]
+            ) {
+                return Vec::new();
+            }
+            let dir = flag_value(&["--dir"], Some('D'));
+            let mut out = vec![dir.clone().unwrap_or_else(|| ".".to_string())];
+            let mut i = 0;
+            while i < rest.len() {
+                let w = rest[i];
+                if w == "-p" || w == "--pattern" || w == "-n" || w == "--name" {
+                    if let Some(v) = rest.get(i + 1) {
+                        out.push(join(&dir, (*v).to_string()));
+                    }
+                    i += 1;
+                } else if let Some(v) = w
+                    .strip_prefix("--pattern=")
+                    .or_else(|| w.strip_prefix("--name="))
+                {
+                    out.push(join(&dir, v.to_string()));
+                }
+                i += 1;
+            }
+            out
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// git and the git host CLIs: a computed word ($, a substitution, an ANSI-C escape) up to and
+/// including the subcommand or verb hides what runs, so it asks.
+fn computed_verb(c: &shell::SimpleCmd) -> Option<String> {
+    let name = c.name();
+    let rest: Vec<&str> = c.argv.iter().skip(1).map(String::as_str).collect();
+    let upto = if name == "git" {
+        git_sub_index(&rest)
+    } else if matches!(name, "gh" | "glab" | "hub" | "tea" | "fj") || shell::is_vcs_cli(name) {
+        rest.iter()
+            .enumerate()
+            .filter(|(_, w)| !w.starts_with('-'))
+            .nth(1)
+            .map_or(rest.len().saturating_sub(1), |(i, _)| i)
+    } else {
+        return None;
+    };
+    let computed = |w: &str| w.contains('$') || w.contains('`');
+    c.argv
+        .iter()
+        .take(upto + 2)
+        .find(|w| computed(w))
+        .map(|w| format!("{name} with a computed subcommand or verb ({w}), so the guard cannot see what runs. Write it out."))
+}
+
+/// Directories a command fills with a whole tree: a host CLI's repo clone (the word after the
+/// repo, and every word after --, which goes on to git clone), git clone, git worktree add and
+/// git submodule add. Every non-flag word and every --flag=value is a candidate; a URL or a
+/// branch name never resolves to a protected path, so checking them costs nothing.
+fn tree_targets(c: &shell::SimpleCmd) -> Vec<String> {
+    let name = c.name();
+    let rest: Vec<&str> = c.argv.iter().skip(1).map(String::as_str).collect();
+    let words = |ws: &[&str]| -> Vec<String> {
+        ws.iter()
+            .filter_map(|w| {
+                if !w.starts_with('-') {
+                    Some((*w).to_string())
+                } else if w.starts_with("--") {
+                    w.split_once('=').map(|(_, v)| v.to_string())
+                } else {
+                    None
+                }
+            })
+            .collect()
+    };
+    if shell::is_vcs_cli(name) {
+        let Some(p) = rest.iter().position(|w| *w == "clone") else {
+            return Vec::new();
+        };
+        let after = &rest[p + 1..];
+        return match after.iter().position(|w| *w == "--") {
+            Some(d) => {
+                let mut out: Vec<String> = words(&after[..d]).into_iter().skip(1).collect();
+                out.extend(words(&after[d + 1..]));
+                out
+            }
+            None => words(after).into_iter().skip(1).collect(),
+        };
+    }
+    if name != "git" {
+        return Vec::new();
+    }
+    // -C moves where the targets resolve.
+    let i = git_sub_index(&rest);
+    let cdir: Option<&str> = rest[..i]
+        .iter()
+        .position(|w| *w == "-C")
+        .and_then(|p| rest.get(p + 1).copied());
+    let Some(sub) = rest.get(i) else {
+        return Vec::new();
+    };
+    let args = &rest[i + 1..];
+    let out = match *sub {
+        "clone" => words(args),
+        "worktree" if args.first() == Some(&"add") => words(&args[1..]),
+        "submodule" => match args.iter().position(|w| *w == "add") {
+            Some(a) => words(&args[a + 1..]),
+            None => Vec::new(),
+        },
+        _ => Vec::new(),
+    };
+    match cdir {
+        Some(d) => out
+            .into_iter()
+            .map(|t| {
+                if t.starts_with('/') || t.starts_with('~') {
+                    t
+                } else {
+                    format!("{d}/{t}")
+                }
+            })
+            .collect(),
+        None => out,
+    }
+}
+
+/// Index of git's subcommand in argv[1..]: the first word after the global options.
+fn git_sub_index(rest: &[&str]) -> usize {
+    let mut i = 0;
+    while i < rest.len() && rest[i].starts_with('-') {
+        if matches!(
+            rest[i],
+            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--super-prefix"
+        ) {
+            i += 1;
+        }
+        i += 1;
+    }
+    i
+}
+
+/// The patch files a patch, git apply or git am call reads, or None when it reads a patch the
+/// guard cannot see (stdin, a heredoc, a pipe). Some(empty) means it applies nothing.
+fn patch_inputs(c: &shell::SimpleCmd) -> Option<Vec<String>> {
+    let name = c.name();
+    let rest: Vec<&str> = c.argv.iter().skip(1).map(String::as_str).collect();
+    let stdin_file = c
+        .redirects
+        .iter()
+        .find(|r| r.op == "<" || r.op == "0<")
+        .map(|r| r.target.clone());
+    let stdin_other = c.redirects.iter().any(|r| r.op.starts_with("<<"));
+    let mut files = Vec::new();
+    if name == "patch" {
+        let mut pos = Vec::new();
+        let mut i = 0;
+        while i < rest.len() {
+            let w = rest[i];
+            if let Some(v) = w.strip_prefix("--input=") {
+                files.push(v.to_string());
+            } else if w == "-i" || w == "--input" {
+                files.extend(rest.get(i + 1).map(|s| s.to_string()));
+                i += 1;
+            } else if let Some(v) = w.strip_prefix("-i") {
+                files.push(v.to_string());
+            } else if matches!(
+                w,
+                "-p" | "-o" | "-d" | "-D" | "-B" | "-F" | "-r" | "-V" | "-Y" | "-z" | "-g"
+            ) {
+                i += 1;
+            } else if !w.starts_with('-') {
+                pos.push(w.to_string());
+            }
+            i += 1;
+        }
+        // patch [ORIGFILE [PATCHFILE]]
+        files.extend(pos.into_iter().nth(1));
+    } else if name == "git" {
+        let p = git_sub_index(&rest);
+        if !matches!(rest.get(p), Some(&"apply") | Some(&"am")) {
+            return Some(Vec::new());
+        }
+        let args = &rest[p + 1..];
+        let control = [
+            "--continue",
+            "--abort",
+            "--skip",
+            "--quit",
+            "--show-current-patch",
+            "--retry",
+        ];
+        if args.iter().any(|w| control.contains(w)) {
+            return Some(Vec::new());
+        }
+        let read_only = ["--check", "--stat", "--numstat", "--summary"];
+        if rest[p] == "apply"
+            && args.iter().any(|w| read_only.contains(w))
+            && !args.contains(&"--apply")
+        {
+            return Some(Vec::new());
+        }
+        files.extend(
+            args.iter()
+                .filter(|w| !w.starts_with('-'))
+                .map(|w| (*w).to_string()),
+        );
+    } else {
+        return Some(Vec::new());
+    }
+    if files.is_empty() {
+        return match stdin_file {
+            Some(f) if !stdin_other => Some(vec![f]),
+            _ => None,
+        };
+    }
+    Some(files)
+}
+
+/// Paths a unified or git diff touches: diff --git a/X b/Y, --- X, +++ X, rename and copy lines.
+fn patch_paths(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.trim_end_matches('\r');
+        if let Some(r) = line.strip_prefix("diff --git ") {
+            out.extend(r.split_whitespace().map(str::to_string));
+        } else if let Some(r) = line
+            .strip_prefix("--- ")
+            .or_else(|| line.strip_prefix("+++ "))
+        {
+            let p = r.split('\t').next().unwrap_or("").trim();
+            let p = p.trim_matches('"');
+            if !p.is_empty() && p != "/dev/null" {
+                out.push(p.to_string());
+            }
+        } else {
+            for k in ["rename from ", "rename to ", "copy from ", "copy to "] {
+                if let Some(p) = line.strip_prefix(k) {
+                    out.push(p.trim().trim_matches('"').to_string());
+                }
+            }
         }
     }
     out
@@ -895,6 +1231,74 @@ fn structured(cmd: &str, paths: &Paths, v: &mut Verdicts) {
         }) {
             v.add(Some((Permission::Ask, "exporting CURL_HOME, HOME, XDG_CONFIG_HOME or WGETRC moves where curl and wget read their default config file, which can change any request".into())));
         }
+        // A whole tree lands in these directories, so a protected path or its parent is a write.
+        for t in tree_targets(&c) {
+            let rel = paths.resolve(&cwd, &t);
+            v.add(
+                paths
+                    .classify(&rel, false)
+                    .map(|(p, why)| (p, format!("{name} fills a protected path: {why} ({t})"))),
+            );
+            if let Some(why) = unseen_target(&t) {
+                v.add(Some((Permission::Ask, format!("{name} writes to {why}"))));
+            }
+        }
+        // A patch writes every path it names: read it and check each one (at strip levels 0
+        // to 3). A patch the guard cannot read, or one from stdin, asks.
+        if name == "patch" || name == "git" {
+            match patch_inputs(&c) {
+                None => v.add(Some((
+                    Permission::Ask,
+                    format!("{name} applies a patch from stdin, which the guard cannot read. Pass the patch file by name."),
+                ))),
+                Some(files) => {
+                    for f in files {
+                        if let Some(why) = unseen_target(&f) {
+                            v.add(Some((Permission::Ask, format!("{name} reads {why}"))));
+                            continue;
+                        }
+                        let p = Path::new(f.trim());
+                        let abs = if p.is_absolute() {
+                            p.to_path_buf()
+                        } else {
+                            paths.root.join(&cwd).join(p)
+                        };
+                        let Ok(text) = std::fs::read_to_string(&abs) else {
+                            v.add(Some((
+                                Permission::Ask,
+                                format!("{name} applies {f}, which the guard cannot read"),
+                            )));
+                            continue;
+                        };
+                        let touched = patch_paths(&text);
+                        if touched.is_empty() {
+                            v.add(Some((
+                                Permission::Ask,
+                                format!("{name} applies {f}, and the guard finds no file paths in it"),
+                            )));
+                        }
+                        for t in touched {
+                            let comps: Vec<&str> = t.split('/').filter(|s| !s.is_empty()).collect();
+                            for k in 0..comps.len().min(4) {
+                                let cand = comps[k..].join("/");
+                                let rel = paths.resolve(&cwd, &cand);
+                                if let Some((perm, why)) = paths.classify(&rel, true) {
+                                    let perm = if perm == Permission::Deny {
+                                        Permission::Deny
+                                    } else {
+                                        Permission::Ask
+                                    };
+                                    v.add(Some((
+                                        perm,
+                                        format!("{name} applies a patch that writes a protected path: {why} ({t})"),
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // Downloads write to a directory or file the command names: check it like a write.
         for t in download_targets(&c) {
             let rel = paths.resolve(&cwd, &t);
@@ -906,6 +1310,9 @@ fn structured(cmd: &str, paths: &Paths, v: &mut Verdicts) {
             if let Some(why) = unseen_target(&t) {
                 v.add(Some((Permission::Ask, format!("{name} writes to {why}"))));
             }
+        }
+        if let Some(why) = computed_verb(&c) {
+            v.add(Some((Permission::Ask, why)));
         }
         if let Some(why) = shell::merge_problem(&c) {
             v.add(Some((
@@ -2112,7 +2519,7 @@ mod tests {
         for c in [
             "curl -q -s URL/repos/o/r/pulls",
             "curl -q -fsSL URL/repos/o/r/pulls/5",
-            "wget -qO- URL/repos/o/r/issues",
+            "wget --no-config -qO- URL/repos/o/r/issues",
             "http URL/repos/o/r/pulls",
             "gh api repos/o/r/pulls",
             "gh api repos/o/r/issues -f title=x",
@@ -3036,5 +3443,200 @@ mod tests {
                 "{raw_in}"
             );
         }
+    }
+
+    // ---- Round 7 ----
+    fn r7(c: &str) -> Permission {
+        cmd(&c.replace("@U", GH))
+    }
+    fn r7_all(list: &[&str], want: Permission) {
+        for c in list {
+            assert_eq!(r7(c), want, "{c}");
+        }
+    }
+    fn r7_not_allow(list: &[&str]) {
+        for c in list {
+            assert_ne!(r7(c), Permission::Allow, "{c}");
+        }
+    }
+
+    #[test]
+    fn round7_s2_clone_worktree_submodule_targets_are_protected() {
+        r7_not_allow(&[
+            "gh repo clone o/r -- .github",
+            "gh repo clone o/r -- --depth 1 .github/workflows",
+            "git clone https://r.example.com/x.git .github/workflows",
+            "git clone --no-checkout https://r.example.com/x.git .github/workflows",
+            "git clone https://r.example.com/x.git .github",
+            "git -C .github clone https://r.example.com/x.git workflows",
+            "git worktree add .github/workflows",
+            "git worktree add -b x .github/workflows HEAD",
+            "git submodule add https://r.example.com/x.git .github/workflows",
+        ]);
+        r7_all(
+            &[
+                "git clone https://r.example.com/x.git /tmp/x",
+                "git worktree add ../wt",
+                "gh repo clone o/r -- --depth 1",
+            ],
+            Permission::Allow,
+        );
+    }
+
+    #[test]
+    fn round7_s2_patches_are_read_and_checked() {
+        let d = tempfile::tempdir().unwrap();
+        let bad = d.path().join("bad.diff");
+        let good = d.path().join("good.diff");
+        let empty = d.path().join("empty.diff");
+        std::fs::write(
+            &bad,
+            "diff --git a/src/x.rs b/src/x.rs\n--- a/src/x.rs\n+++ b/src/x.rs\n@@ -1 +1 @@\n-a\n+b\ndiff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n--- a/.github/workflows/ci.yml\n+++ b/.github/workflows/ci.yml\n@@ -1 +1 @@\n-a\n+b\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &good,
+            "--- a/src/x.rs\n+++ b/src/x.rs\n@@ -1 +1 @@\n-a\n+b\n",
+        )
+        .unwrap();
+        std::fs::write(&empty, "nothing here\n").unwrap();
+        let (b, g, e) = (bad.display(), good.display(), empty.display());
+        for c in [
+            format!("patch -p1 < {b}"),
+            format!("patch -p1 -i {b}"),
+            format!("patch -p1 --input={b}"),
+            format!("git apply {b}"),
+            format!("git apply --index {b}"),
+            format!("git am {b}"),
+            format!("git apply {e}"),
+            format!("git apply {}/missing.diff", d.path().display()),
+            "cat x.diff | patch -p1".to_string(),
+            "patch -p1".to_string(),
+            "git apply".to_string(),
+            "git am".to_string(),
+            "patch -p1 <<EOF\nx\nEOF".to_string(),
+            "git apply $P".to_string(),
+        ] {
+            assert_ne!(r7(&c), Permission::Allow, "{c}");
+        }
+        for c in [
+            format!("patch -p1 < {g}"),
+            format!("git apply {g}"),
+            format!("git am {g}"),
+            format!("git apply --check {b}"),
+            "git am --continue".to_string(),
+            "git commit -m apply".to_string(),
+        ] {
+            assert_eq!(r7(&c), Permission::Allow, "{c}");
+        }
+    }
+
+    #[test]
+    fn round7_s1_and_c_b2a_more_host_roots_default_deny() {
+        let gql = json!({"query":"mutation { branchDelete(input:{name:\"main\"}) { errors } }"})
+            .to_string();
+        let src = json!({"query":"mutation { deleteRepository(id:1) { id } }"}).to_string();
+        for c in [
+            format!("curl -q -d '{gql}' https://h.example.com/gitlab/api/graphql"),
+            format!("curl -q -d '{src}' https://git.example.com/query"),
+            "curl -q -X POST https://h.example.com/gerrit/a/changes/1/revisions/current/submit".to_string(),
+            "curl -q -X DELETE https://h.example.com/gerrit/a/projects/p/branches/main".to_string(),
+            "curl -q -X POST https://h.example.com/r/a/changes/x/submit".to_string(),
+            "curl -q -X POST https://h.example.com/gerrit/a/changes/x/submit".to_string(),
+            "curl -q -X POST https://h.example.com/gerrit/changes/x/submit".to_string(),
+            "curl -q -X PUT -d '{}' https://h.example.com/r/a/projects/p/HEAD".to_string(),
+            "curl -q -X PUT -d '{}' https://h.example.com/rest/api/latest/projects/P/repos/r/default-branch".to_string(),
+            "curl -q -X PUT -d '{}' https://h.example.com/rest/branch-utils/latest/projects/P/repos/r/branches/default".to_string(),
+            "curl -q -X DELETE https://h.example.com/api/v1/_apis/git/repositories/r".to_string(),
+        ] {
+            assert_eq!(r7(&c), Permission::Deny, "{c}");
+        }
+        let read = json!({"query":"query { me { canonicalName } }"}).to_string();
+        assert_eq!(
+            r7(&format!(
+                "curl -q -d '{read}' https://git.example.com/query"
+            )),
+            Permission::Allow
+        );
+        // Common words are no longer host paths on their own.
+        r7_all(
+            &[
+                "curl -q -X POST -d x https://localhost/api/v1/git/x",
+                "curl -q -X POST -d x https://localhost/api/v1/changes",
+            ],
+            Permission::Allow,
+        );
+    }
+
+    #[test]
+    fn round7_s3_git_host_calls_need_the_config_file_off() {
+        r7_all(
+            &[
+                "curl @U/repos/o/r/pulls",
+                "curl -s @U/repos/o/r/pulls",
+                "curl https://git.example.com/o/r/raw/main/README.md",
+                "wget https://git.example.com/o/r/archive/main.zip -O /tmp/x.zip",
+                "wget -qO- @U/repos/o/r/issues",
+                "curl -s $URL",
+            ],
+            Permission::Ask,
+        );
+        r7_all(
+            &[
+                "curl -q -s @U/repos/o/r/pulls",
+                "curl --disable @U/repos/o/r/pulls",
+                "wget --no-config -qO- @U/repos/o/r/issues",
+                "curl -s https://example.com/readme",
+            ],
+            Permission::Allow,
+        );
+    }
+
+    #[test]
+    fn round7_c_b1a_computed_subcommand_never_allows() {
+        r7_not_allow(&[
+            "git $'\\x70ush' origin main",
+            "git p$'\\x75'sh --force origin main",
+            "X=push; git $X origin main",
+            "git $(echo push) origin main",
+            "git \u{60}echo push\u{60} origin main",
+            "git $'\\x62ranch' -D main",
+            "git -c x=y $X origin main",
+            "gh pr $V 5",
+            "gh $G merge 5",
+            "glab mr $(echo merge) 5",
+            "tea pulls $'\\x6d' 5",
+        ]);
+        r7_all(
+            &["git log --format=$F", "gh pr view 5 --json $J"],
+            Permission::Allow,
+        );
+    }
+
+    #[test]
+    fn round7_c_b3_downloads_into_the_current_directory() {
+        r7_all(
+            &[
+                "cd .github/workflows && curl -q -O https://r.example.com/ci.yml",
+                "cd .github/workflows && curl -q -sSLO https://r.example.com/ci.yml",
+                "cd .github/workflows && curl -q --remote-name https://r.example.com/ci.yml",
+                "cd .github/workflows && wget https://r.example.com/ci.yml",
+                "cd .github/workflows && wget -r https://r.example.com/",
+                "cd .github/workflows && gh release download v1",
+                "cd .github/workflows && gh run download 5",
+                "curl -q -O https://r.example.com/x/.github/workflows/ci.yml --output-dir .github/workflows",
+                "gh release download v1 -p ci.yml -D .github/workflows",
+            ],
+            Permission::Deny,
+        );
+        r7_not_allow(&["curl -q -O https://r.example.com/kojo.json"]);
+        r7_all(
+            &[
+                "curl -q -O https://r.example.com/f.tgz",
+                "wget https://r.example.com/f.tgz",
+                "gh release download v1",
+            ],
+            Permission::Allow,
+        );
     }
 }

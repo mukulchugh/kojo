@@ -665,7 +665,7 @@ fn break_stale(lock: &Path, seen: Stamp) -> AdapterResult<bool> {
                         // and exactly one process can create the newest link.
                         if chain.len() >= BREAKER_CHAIN {
                             return Err(AdapterError(format!(
-                                "lease lock {} has {} stale breaker links and is failing closed. The owner clears it by deleting the files named {}.breaker.* next to the lock (and the lock itself if it is a dead holder's).",
+                                "lease lock {} has {} stale breaker links and is failing closed. First confirm no kojo process is running, then the owner clears it by deleting the files named {}.breaker.* next to the lock (and the lock itself if it is a dead holder's).",
                                 lock.display(),
                                 BREAKER_CHAIN,
                                 lock.display()
@@ -1142,6 +1142,11 @@ mod tests {
         assert!(
             e.0.contains(&format!("{}.breaker.*", lock_file.display())),
             "names the files to delete: {}",
+            e.0
+        );
+        assert!(
+            e.0.contains("First confirm no kojo process is running"),
+            "says to stop kojo first: {}",
             e.0
         );
         assert!(lock_file.exists(), "the stale lock is left alone");

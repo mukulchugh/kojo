@@ -418,6 +418,7 @@ test("round 5: a lock with 64 stale breaker links fails closed with a clear erro
   await assert.rejects(q.fileLock(p, "lease lock"), (e: Error) => {
     assert.match(e.message, /failing closed/);
     assert.ok(e.message.includes(p + ".breaker.*"), "names the files to delete: " + e.message);
+    assert.ok(e.message.includes("First confirm no kojo process is running"), "says to stop kojo first: " + e.message);
     return true;
   });
   assert.ok(Date.now() - t0 < 1000, "no waiting out the deadline");

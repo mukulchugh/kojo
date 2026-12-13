@@ -215,7 +215,7 @@ Skills research over about 3,000 public skills added these on top of G1 to G12. 
 - **Proof:** bug cards prove the old SHA fails and the new SHA passes; flaky claims need a rate over 20 runs (`flaky`); Critic and Witness run in fresh context.
 - **Design:** `DESIGN.md` wins, primitives first, WCAG AA, light and dark, desktop and mobile proof; `kojo-check.py tokens` blocks raw colors and banned imports.
 - **Evals:** 20 trigger queries per skill with near-misses and a held-out split, behavioral recipes scored pass^k, retired after 30 days unused.
-- **Stuck lease lock:** if a lock fails closed with "stale breaker links", Mukul clears it by hand: delete the files named `<lock>.breaker.*` next to the lock (and the lock file itself if its holder is dead), then rerun.
+- **Stuck lease lock:** if a lock fails closed with "stale breaker links", the Owner clears it by hand: confirm no kojo process is running, then delete the files named `<lock>.breaker.*` next to the lock (and the lock file itself if its holder is dead), then rerun.
 
 ## Not verified
 

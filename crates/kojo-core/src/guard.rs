@@ -90,7 +90,9 @@ pub struct ProtectedSet(Paths);
 
 impl ProtectedSet {
     pub fn new(root: &Path) -> Self {
-        Self(Paths::new(Some(root)))
+        let mut p = Paths::new(Some(root));
+        p.case_from_git = false;
+        Self(p)
     }
     /// The same set, with boundaries.protectedPaths taken from a fixed list (the snapshot's, or
     /// HEAD:kojo.json) instead of the working tree's kojo.json, which a command can edit.
@@ -99,6 +101,7 @@ impl ProtectedSet {
         p.root = canonical(root);
         p.repo_root = Some(root.to_path_buf());
         p.repo_prot = Ok(Some(GlobSet::new(globs.iter().map(String::as_str))));
+        p.case_from_git = false;
         Self(p)
     }
     /// Repo-relative roots of the Kojo-owned protected paths, to read straight from disk.
@@ -128,9 +131,19 @@ impl ProtectedSet {
         v
     }
     /// Why a repo-relative path is protected, or None.
+    /// No git calls: the configured globs are tried on the real casing and on lowercase.
     pub fn hit(&self, rel: &str) -> Option<String> {
-        let rel = rel.replace('\\', "/").to_ascii_lowercase();
-        self.0.classify(&rel, true).map(|(_, why)| why)
+        let orig = rel.replace('\\', "/");
+        let lower = orig.to_ascii_lowercase();
+        self.0
+            .classify(&lower, true)
+            .map(|(_, why)| why)
+            .or_else(|| match &self.0.repo_prot {
+                Ok(Some(set)) if set.is_match(&orig) => {
+                    Some(format!("{orig} is in boundaries.protectedPaths"))
+                }
+                _ => None,
+            })
     }
 }
 
@@ -385,6 +398,21 @@ fn decide_inner(raw: &str, repo_root: Option<&Path>, tamper: Tamper) -> Decision
         .filter(|c| !c.trim().is_empty())
         .flat_map(|c| shell::parse(c))
         .collect();
+    if simple.iter().any(removes_guard_state_parent) {
+        v.add(Some((Permission::Deny, "the command deletes, moves or changes a folder that holds the guard's state dir. Only the guard touches it.".into())));
+    }
+    // The guard's own steps run only from the hooks: a command that runs kojo guard could take a
+    // fresh snapshot after its own writes, and one that touches the state dir could forge one.
+    if simple.iter().any(runs_kojo_guard) {
+        v.add(Some((Permission::Deny, "commands do not run kojo guard (only the hooks do; kojo guard --verify is fine). The owner runs it.".into())));
+    }
+    if cmds
+        .iter()
+        .chain(files.iter())
+        .any(|t| touches_guard_state(t))
+    {
+        v.add(Some((Permission::Deny, "the command names the guard's state dir (its snapshots and key). Only the guard touches it.".into())));
+    }
     if simple.iter().any(is_patch_cmd)
         && simple
             .iter()
@@ -515,6 +543,9 @@ struct Paths {
     repo_root: Option<PathBuf>,
     repo_prot: Result<Option<GlobSet>, String>,
     kojo: Vec<String>,
+    /// Ask git for the on-disk casing when a glob misses (one git call per path). Off for the
+    /// after-check, which already has real casing from the index and the disk.
+    case_from_git: bool,
 }
 
 impl Paths {
@@ -546,6 +577,7 @@ impl Paths {
             repo_root: repo_root.map(Path::to_path_buf),
             repo_prot,
             kojo: kojo_protected(),
+            case_from_git: true,
         }
     }
 
@@ -619,7 +651,9 @@ impl Paths {
             return Some((Permission::Ask, "kojo.json is the owner's repo config and ratchet baseline. Edit it only with the owner's approval".into()));
         }
         if let Ok(Some(set)) = &self.repo_prot {
-            if !rel.starts_with('/') && (set.is_match(rel) || self.match_case_insensitive(set, rel))
+            if !rel.starts_with('/')
+                && (set.is_match(rel)
+                    || (self.case_from_git && self.match_case_insensitive(set, rel)))
             {
                 return Some((Permission::Ask, format!("{rel} is in boundaries.protectedPaths. Edit it only with the owner's approval")));
             }
@@ -1333,6 +1367,59 @@ fn wget_recursive(c: &shell::SimpleCmd) -> bool {
                     .take_while(|ch| !"OoaPeiBtTwlAQRDUYI".contains(*ch))
                     .any(|ch| ch == 'r' || ch == 'm'))
     })
+}
+
+/// kojo guard (any flags except a lone --verify), by any path to the binary.
+fn runs_kojo_guard(c: &shell::SimpleCmd) -> bool {
+    let name = c.name().trim_end_matches(".exe");
+    if name != "kojo" {
+        return false;
+    }
+    let rest: Vec<&str> = c.argv.iter().skip(1).map(String::as_str).collect();
+    let sub = rest.iter().find(|w| !w.starts_with('-'));
+    sub == Some(&"guard") && rest != ["guard", "--verify"]
+}
+
+/// rm, mv, chmod and friends aimed at a folder that holds the state dir (rm -rf ~/.local/state).
+fn removes_guard_state_parent(c: &shell::SimpleCmd) -> bool {
+    const WRITERS: [&str; 13] = [
+        "rm", "rmdir", "mv", "cp", "chmod", "chown", "find", "rsync", "truncate", "shred", "ln",
+        "unlink", "tar",
+    ];
+    if !WRITERS.contains(&c.name()) {
+        return false;
+    }
+    let state = crate::post_guard::state_root();
+    let home = std::env::var("HOME").unwrap_or_default();
+    c.argv
+        .iter()
+        .skip(1)
+        .filter(|w| !w.starts_with('-'))
+        .any(|w| {
+            let w = w.trim_end_matches('/');
+            let p = match w.strip_prefix('~') {
+                Some(rest) if !home.is_empty() => format!("{home}{rest}"),
+                _ => w.to_string(),
+            };
+            p.len() > 1 && Path::new(&p).is_absolute() && state.starts_with(&p)
+        })
+}
+
+/// Text that names the guard's per-user state dir or the variables that move it.
+fn touches_guard_state(text: &str) -> bool {
+    let t = text.to_ascii_lowercase();
+    let root = crate::post_guard::state_root()
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    [
+        ".local/state/kojo",
+        "kojo/guard",
+        "kojo_state_dir",
+        "xdg_state_home",
+    ]
+    .iter()
+    .any(|m| t.contains(m))
+        || (root.len() > 4 && t.contains(&root))
 }
 
 /// patch, git apply or git am.
@@ -4508,5 +4595,34 @@ mod tests {
         g(&["config", "push.default", "upstream"]);
         g(&["config", "branch.kojo/x.merge", "refs/heads/staging"]);
         assert_eq!(push("git push"), Permission::Deny);
+    }
+
+    /// Round 10: pushes the after-check cannot compare, and the guard's own state.
+    #[test]
+    fn round10_push_by_url_or_raw_sha_and_guard_state_are_denied() {
+        for c in [
+            "git push ../origin.git HEAD:refs/heads/kojo/x",
+            "git push /srv/r.git kojo/x",
+            "git push https://example.com/r.git kojo/x",
+            "git push --repo=/tmp/r.git",
+            "git push origin 1a2b3c4d5e6f:refs/heads/kojo/x",
+            "kojo guard",
+            "echo '{\"tool_use_id\":\"x\"}' | kojo guard",
+            "/usr/local/bin/kojo guard --post",
+            "cat ~/.local/state/kojo/guard/key",
+            "rm -rf ~/.local/state/kojo",
+            "rm -rf ~/.local/state",
+            "KOJO_STATE_DIR=/tmp/x true",
+        ] {
+            assert_eq!(cmd(c), Permission::Deny, "{c}");
+        }
+        for c in [
+            "git push origin kojo/x",
+            "git push -u origin HEAD:kojo/x",
+            "kojo guard --verify",
+            "ls ~/.local",
+        ] {
+            assert_eq!(cmd(c), Permission::Allow, "{c}");
+        }
     }
 }

@@ -3,14 +3,31 @@
 use std::path::Path;
 use std::process::Command;
 
+thread_local! {
+    static SPAWNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many git processes this thread has started (tests use it to keep the guard O(1) in git
+/// calls, not O(files)).
+pub fn spawns_on_this_thread() -> usize {
+    SPAWNS.with(|c| c.get())
+}
+
+fn count_spawn() {
+    SPAWNS.with(|c| c.set(c.get() + 1));
+}
+
 /// Run git in `root`. Ok(stdout) on exit 0, Err(message) otherwise.
 pub fn git(root: &Path, args: &[&str]) -> Result<String, String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(args)
-        .output()
-        .map_err(|e| format!("git not runnable: {e}"))?;
+    let out = {
+        count_spawn();
+        Command::new("git")
+    }
+    .arg("-C")
+    .arg(root)
+    .args(args)
+    .output()
+    .map_err(|e| format!("git not runnable: {e}"))?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {
@@ -24,13 +41,16 @@ pub fn git(root: &Path, args: &[&str]) -> Result<String, String> {
 
 /// Exit status only (for checks like `merge-base --is-ancestor`).
 pub fn git_ok(root: &Path, args: &[&str]) -> bool {
-    Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(args)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    {
+        count_spawn();
+        Command::new("git")
+    }
+    .arg("-C")
+    .arg(root)
+    .args(args)
+    .output()
+    .map(|o| o.status.success())
+    .unwrap_or(false)
 }
 
 /// Trimmed stdout, or empty on failure.

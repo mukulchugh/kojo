@@ -1426,8 +1426,20 @@ impl RepoFacts for NoFacts {
 }
 
 /// Why a git push is owner-only, if it is.
+/// A push target that is a URL or a path (./x, ../x.git, /srv/x, ~/x, host:path, a://b), not a
+/// remote name.
+fn push_url_like(w: &str) -> bool {
+    w.contains("://")
+        || w.contains(':')
+        || w.contains('/')
+        || w.contains('\\')
+        || w.starts_with('.')
+        || w.starts_with('~')
+}
+
 pub fn push_problem(args: &[String], facts: &dyn RepoFacts) -> Option<&'static str> {
     let mut delete = false;
+    let mut repo_opt: Option<String> = None;
     let mut pos: Vec<String> = Vec::new();
     let mut extra_refs: Vec<String> = Vec::new();
     let mut i = 0;
@@ -1468,7 +1480,13 @@ pub fn push_problem(args: &[String], facts: &dyn RepoFacts) -> Option<&'static s
                         }
                     }
                 }
-                "repo" | "push-option" if v.is_none() => i += 1,
+                "repo" => {
+                    repo_opt = v.map(str::to_string).or_else(|| args.get(i + 1).cloned());
+                    if v.is_none() {
+                        i += 1;
+                    }
+                }
+                "push-option" if v.is_none() => i += 1,
                 _ => {}
             }
             i += 1;
@@ -1496,7 +1514,18 @@ pub fn push_problem(args: &[String], facts: &dyn RepoFacts) -> Option<&'static s
         pos.push(w.to_string());
         i += 1;
     }
+    if let Some(repo) = pos.first().or(repo_opt.as_ref()) {
+        if push_url_like(repo) {
+            return Some("pushes to a URL or a path, not a configured remote, so the after-check cannot compare it. Push to origin.");
+        }
+    }
     let mut refspecs: Vec<String> = pos.iter().skip(1).cloned().collect();
+    if refspecs.iter().any(|r| {
+        let src = r.trim_start_matches('+').split(':').next().unwrap_or("");
+        src.len() >= 7 && src.len() <= 64 && src.chars().all(|c| c.is_ascii_hexdigit())
+    }) {
+        return Some("a raw commit SHA refspec pushes a commit no branch names. Push your kojo/ branch by name.");
+    }
     if delete {
         refspecs = refspecs
             .into_iter()

@@ -1759,11 +1759,11 @@ fn round9_hooks_wire_both_steps_and_doctor_fails_without_them() {
     assert_ne!(r.code, 0);
     // kojo init wires both; doctor's hooks check passes.
     let d = repo_with_config(None);
-    let s = read_json(&d.path().join(".claude/settings.json"));
+    let s = read_json(&d.path().join(".claude/settings.local.json"));
     assert!(s["hooks"]["PostToolUse"][0]["hooks"][0]["command"]
         .as_str()
         .unwrap()
-        .contains("kojo guard --post"));
+        .ends_with("guard --post || exit 2"));
     let r = kojo(d.path(), &["doctor", "--json"]);
     let hooks = r.json()["checks"]
         .as_array()
@@ -1898,7 +1898,7 @@ fn walk(d: &Path) -> Vec<std::path::PathBuf> {
 #[test]
 fn round9_install_wires_both_steps() {
     let d = repo_with_config(None);
-    std::fs::remove_file(d.path().join(".claude/settings.json")).unwrap();
+    std::fs::remove_file(d.path().join(".claude/settings.local.json")).unwrap();
     std::fs::remove_file(d.path().join(".cursor/hooks.json")).unwrap();
     let t = tempfile::tempdir().unwrap();
     let src = repo_root().join("plugins/kojo-skills");
@@ -1916,9 +1916,59 @@ fn round9_install_wires_both_steps() {
     );
     assert_eq!(r.code, 0, "{} {}", r.out, r.err);
     assert!(r.err.contains("WIRED"), "{}", r.err);
-    let s = read_json(&d.path().join(".claude/settings.json"));
+    let s = read_json(&d.path().join(".claude/settings.local.json"));
     assert!(s["hooks"]["PostToolUse"][0]["hooks"][0]["command"]
         .as_str()
         .unwrap()
-        .contains("kojo guard --post"));
+        .ends_with("guard --post || exit 2"));
+}
+
+/// Round 10: init pins the hooks to this binary by absolute path and sha256; doctor fails when
+/// the pin no longer matches; --accept refuses to run without a terminal.
+#[test]
+fn round10_hooks_are_pinned_and_doctor_checks_the_pin() {
+    let d = repo_with_config(None);
+    let s = read_json(&d.path().join(".claude/settings.local.json"));
+    let pre = s["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let exe = std::fs::canonicalize(bin()).unwrap().display().to_string();
+    assert!(pre.contains(&format!("'{exe}' guard || exit 2")), "{pre}");
+    assert!(!pre.starts_with("kojo "), "not a bare kojo from PATH");
+    let ok = |r: &Run| {
+        r.json()["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == "hooks")
+            .cloned()
+            .unwrap()
+    };
+    let r = kojo(d.path(), &["doctor", "--json"]);
+    assert_eq!(ok(&r)["status"], "ok", "{}", r.out);
+    // A different pin (a swapped or upgraded binary) fails doctor.
+    let text = std::fs::read_to_string(d.path().join(".claude/settings.local.json")).unwrap();
+    let sha = pre.split("[ \"$h\" = \"").nth(1).unwrap()[..64].to_string();
+    let bad: String = sha.chars().rev().collect();
+    write(
+        d.path(),
+        ".claude/settings.local.json",
+        &text.replace(&sha, &bad),
+    );
+    std::fs::remove_file(d.path().join(".cursor/hooks.json")).unwrap();
+    let r = kojo(d.path(), &["doctor", "--json"]);
+    assert_eq!(ok(&r)["status"], "fail", "{}", r.out);
+    // The hook command itself refuses to run a binary that does not match its pin.
+    let o = Command::new("sh")
+        .arg("-c")
+        .arg(pre.replace(&sha, &bad))
+        .current_dir(d.path())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(2));
+    let r = kojo_in(d.path(), &["guard", "--accept"], Some(""));
+    assert_eq!(r.code, 2, "{}", r.err);
+    assert!(r.err.contains("terminal"), "{}", r.err);
 }

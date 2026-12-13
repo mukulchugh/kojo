@@ -24,6 +24,7 @@ pub mod protocol;
 pub mod report;
 pub mod schema;
 pub mod shell;
+pub mod try_run;
 
 /// The repo config file name. Always at the repo root.
 pub const CONFIG_NAME: &str = "kojo.json";

@@ -880,6 +880,27 @@ fn gate_ready_from_snapshot() {
         "stale or failing verdicts are not PASS: {}",
         r.out
     );
+    for k in ["unresolvedThreads", "labels"] {
+        let mut partial = snap.clone();
+        partial.as_object_mut().unwrap().remove(k);
+        write(d.path(), "partial.json", &partial.to_string());
+        let r = kojo(
+            d.path(),
+            &[
+                "check",
+                "ready",
+                "--snapshot",
+                "partial.json",
+                "--sha",
+                &sha,
+                "--base",
+                "staging",
+                "--verdicts",
+                "v.json",
+            ],
+        );
+        assert_eq!(r.code, 3, "missing {k} is unknown: {}", r.out);
+    }
     write(d.path(), "bad-v.json", "[{\"gate\": 1}]");
     assert_eq!(ready(&["--verdicts", "bad-v.json"]).code, 3);
     let mut s2 = snap.clone();
@@ -1308,6 +1329,198 @@ fn install_every_harness() {
         &["install", "--harness", "nope", "--source", s],
     );
     assert_eq!(bad.code, 2);
+}
+
+// ---------- kojo try ----------
+
+fn try_repo() -> tempfile::TempDir {
+    let d = repo();
+    let r = kojo(
+        d.path(),
+        &[
+            "init",
+            "--non-interactive",
+            "--base",
+            "staging",
+            "--team",
+            "ABC",
+        ],
+    );
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+    d
+}
+
+fn refs(dir: &Path) -> String {
+    let o = Command::new("git")
+        .args(["for-each-ref"])
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&o.stdout).into()
+}
+
+fn status(dir: &Path) -> String {
+    let o = Command::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&o.stdout).into()
+}
+
+const TRY_GATES: [&str; 9] = [
+    "branch-name",
+    "fresh",
+    "slice-size",
+    "tier0",
+    "pr-body",
+    "scope",
+    "tokens",
+    "ratchet",
+    "guard",
+];
+
+#[test]
+fn try_without_config_stops_with_fix() {
+    let d = repo();
+    let r = kojo(d.path(), &["try"]);
+    assert_eq!(r.code, 2, "{}", r.out);
+    assert!(r.out.contains("TRY STOP"));
+    assert!(r.fixes() >= 1, "{}", r.out);
+}
+
+#[test]
+fn try_invalid_config_fails_closed() {
+    let d = repo();
+    write(
+        d.path(),
+        "kojo.json",
+        r#"{"schemaVersion":"2.0.0","repo":{"allowAutoMerge":true}}"#,
+    );
+    let r = kojo(d.path(), &["try", "--json"]);
+    assert_eq!(r.code, 2, "{}", r.out);
+    let v = r.json();
+    assert_eq!(v["ok"], false);
+    assert_eq!(v["steps"][0]["status"], "fail");
+    assert!(!v["steps"][0]["fixes"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn try_json_passes_and_leaves_repo_untouched() {
+    let d = try_repo();
+    let before_refs = refs(d.path());
+    let before_status = status(d.path());
+    let r = kojo(d.path(), &["try", "--json"]);
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+    let v = r.json();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["pushed"], false);
+    assert_eq!(v["merged"], false);
+    assert_eq!(v["cleanedUp"], true);
+    assert_eq!(v["plan"]["branch"], "kojo/ABC-0-kojo-try");
+    let steps = v["steps"].as_array().unwrap();
+    for g in TRY_GATES {
+        let s = steps.iter().find(|s| s["id"] == g).unwrap();
+        assert_ne!(s["status"], "fail", "{g}: {s}");
+        assert!(s["ms"].is_u64());
+        assert!(s["exitCode"].is_i64());
+    }
+    let dir = v["sandboxDir"].as_str().unwrap();
+    assert!(!Path::new(dir).exists(), "temp clone must be removed");
+    assert_eq!(refs(d.path()), before_refs, "no refs created in the repo");
+    assert_eq!(status(d.path()), before_status, "working tree untouched");
+}
+
+#[test]
+fn try_text_table_is_scannable() {
+    let d = try_repo();
+    let r = kojo(d.path(), &["try"]);
+    assert_eq!(r.code, 0, "{}", r.out);
+    assert!(r.out.contains("STEP"));
+    assert!(r.out.contains("TRY PASS"));
+    assert!(r.out.contains("No push, no merge."));
+    for g in TRY_GATES {
+        assert!(r.out.lines().any(|l| l.starts_with(g)), "{g} row missing");
+    }
+}
+
+#[test]
+fn try_dry_run_creates_nothing() {
+    let d = try_repo();
+    let r = kojo(d.path(), &["try", "--dry-run", "--json"]);
+    assert_eq!(r.code, 0, "{}", r.out);
+    let v = r.json();
+    assert_eq!(v["dryRun"], true);
+    assert!(v["sandboxDir"].is_null());
+    let steps = v["steps"].as_array().unwrap();
+    assert!(steps
+        .iter()
+        .filter(|s| TRY_GATES.contains(&s["id"].as_str().unwrap()))
+        .all(|s| s["status"] == "skip"));
+}
+
+#[test]
+fn try_keep_keeps_the_temp_clone() {
+    let d = try_repo();
+    let r = kojo(d.path(), &["try", "--keep", "--json"]);
+    assert_eq!(r.code, 0, "{}", r.out);
+    let v = r.json();
+    let dir = PathBuf::from(v["sandboxDir"].as_str().unwrap());
+    assert!(dir.join("repo").join("kojo-try.md").is_file());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn try_uses_origin_base_when_present() {
+    let up = try_repo();
+    git(up.path(), &["add", "-A"]);
+    git(up.path(), &["commit", "-q", "-m", "kojo.json"]);
+    let parent = tempfile::tempdir().unwrap();
+    let work = parent.path().join("work");
+    git(
+        parent.path(),
+        &["clone", "-q", up.path().to_str().unwrap(), "work"],
+    );
+    let r = kojo(&work, &["try", "--json"]);
+    assert_eq!(r.code, 0, "{}", r.out);
+    let v = r.json();
+    assert_eq!(v["plan"]["baseRef"], "refs/remotes/origin/staging");
+}
+
+#[test]
+fn try_pinned_binary_passes_guard() {
+    let d = try_repo();
+    let bin_dir = tempfile::tempdir().unwrap();
+    let exe = bin_dir.path().join("kojo");
+    std::fs::copy(bin(), &exe).unwrap();
+    let sum = Command::new("sha256sum").arg(&exe).output().unwrap();
+    let hex = String::from_utf8_lossy(&sum.stdout)
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_string();
+    std::fs::write(bin_dir.path().join("kojo.sha256"), format!("{hex}\n")).unwrap();
+    let o = Command::new(&exe)
+        .args(["try", "--json"])
+        .current_dir(d.path())
+        .output()
+        .unwrap();
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    let g = v["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "guard")
+        .unwrap()
+        .clone();
+    assert_eq!(g["status"], "pass", "{g}");
+    std::fs::write(bin_dir.path().join("kojo.sha256"), "0".repeat(64)).unwrap();
+    let o = Command::new(&exe)
+        .args(["try", "--json"])
+        .current_dir(d.path())
+        .output()
+        .unwrap();
+    assert_ne!(o.status.code(), Some(0), "tampered binary never passes");
 }
 
 #[test]

@@ -1102,6 +1102,21 @@ mod tests {
     }
 
     #[test]
+    fn lease_file_names_match_the_typescript_queue() {
+        // The same vectors are asserted by packages/kojo-edge/tests/queue.test.ts.
+        let q = LocalQueue::new("/q");
+        let name = |b: &str| {
+            q.lease_path(b)
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .to_string()
+        };
+        assert_eq!(name("kojo/ABC-1-x"), "kojo_ABC-1-x-1f5b8e2c6872.json");
+        assert_eq!(name("a b/c.d"), "a_b_c.d-a4d325b993b3.json");
+    }
+
+    #[test]
     fn four_stale_breaker_links_are_walked_and_the_lock_is_taken() {
         let d = tempfile::tempdir().unwrap();
         let lease = d.path().join("b.json");

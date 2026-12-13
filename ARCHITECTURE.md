@@ -114,7 +114,7 @@ Each slot is a Rust trait (`kojo_core::adapters`). Pick one per slot in `kojo.js
 **Install to first reviewed PR in minutes.**
 
 ```
-kojo init  ->  kojo init --baseline  ->  kojo doctor  ->  kojo install  ->  first tiny card
+kojo init  ->  kojo init --baseline  ->  kojo doctor  ->  kojo try  ->  kojo install  ->  first tiny card
 ```
 
 1. **Auto-detect** (no obvious questions): stack (Node with npm, pnpm, yarn or bun; Rust; Go; Python with uv, poetry or pip), monorepo layout, base branch, commands (`test`, `lint`, `typecheck`, `build`, `e2e`), docs (`AGENTS.md`, `CLAUDE.md`, `DESIGN.md`, `docs/decisions/`), token files, migration dirs, VCS host from the remote, preview host from config files, installed runtimes.
@@ -125,8 +125,12 @@ kojo init  ->  kojo init --baseline  ->  kojo doctor  ->  kojo install  ->  firs
    - **Never overwrites.** A rerun prints a diff. Same answers give `changes: 0`.
    - `--dry-run` writes nothing. `--baseline` updates ONLY `ratchet.baseline` (owner approves).
 4. **Verify**: `kojo doctor` checks git, config, invariants, paths, baseline, all 6 adapters, guard pin and skills lock. One `FIX:` per problem.
-5. **Install skills**: `kojo install --harness <runtime>` verifies `skills.lock.json` SHA-256 pins, then installs portable skills.
-6. **First PR**: walk one tiny card from intake to a reviewed PR. The owner merges.
+5. **Rehearse**: `kojo try` walks one synthetic card locally and proves every gate before a real one runs.
+   - Temp clone that shares objects with the repo (no refs, files or branches written in the repo), synthetic branch `<branchPrefix><KEY>-<id>-kojo-try` with a key derived from `repo.issueKeyPattern`, a 1-line smoke note.
+   - Runs `branch-name`, `fresh`, `slice-size`, `tier0`, `pr-body` (generated 5-part body), `scope`, `tokens`, `ratchet`, `guard` (pin check plus a probe the guard must deny).
+   - One table row per step with exit code and ms, `FIX:` lines on failures, `--json` for agents. Always deletes the clone (`--keep` to debug, `--dry-run` for the plan). Never pushes or merges.
+6. **Install skills**: `kojo install --harness <runtime>` verifies `skills.lock.json` SHA-256 pins, then installs portable skills.
+7. **First PR**: walk one tiny card from intake to a reviewed PR. The owner merges.
 
 ---
 
@@ -151,6 +155,7 @@ kojo init  ->  kojo init --baseline  ->  kojo doctor  ->  kojo install  ->  firs
 | `kojo check ready --snapshot FILE` | 0 | 1 not ready, 3 unknown |
 | `kojo guard` | 0 allow or ask | 2 deny |
 | `kojo guard --post` | 0 no protected change | 2 restored and blocked |
+| `kojo try [--json] [--keep] [--dry-run]` | 0 (warnings allowed) | 1 gate failed, 2 preflight stop (kojo.json or doctor), 3 unknown |
 | `kojo install --harness NAME` | 0 | 4 lock drift, 5 foreign folder |
 
 - `kojo check ready` reads a normalized `PrSnapshot` from the vcs adapter. Gates never call a vendor API.
@@ -164,6 +169,27 @@ kojo init  ->  kojo init --baseline  ->  kojo doctor  ->  kojo install  ->  firs
 | `crates/kojo-core` | Protocol, adapters, config, detect, baseline, gates, guard, install |
 | `crates/kojo-core/schema` | `kojo.schema.json` (2.0.0) and `starter.kojo.json`, embedded in the binary |
 | `crates/kojo-cli` | The `kojo` binary |
+| `crates/kojo-core/src/try_run.rs` | `kojo try`: the local rehearsal |
+| `packages/kojo-edge` | TypeScript edge control plane (relay, queue, worker, tracker sync, HTTP server) |
 | `plugins/kojo-skills` | Portable skills, hash-pinned by `skills.lock.json` |
 
-**Next:** TypeScript edge control plane (relay, queue workers, tracker sync) calling `kojo` for every decision.
+---
+
+## 7. Edge control plane (`packages/kojo-edge`)
+
+**Thin, typed, vendor-free. The `kojo` binary makes every decision.** Node built-ins only at runtime.
+
+| Module | Job |
+|---|---|
+| `types.ts` | Mirrors of `WorkItem`, `FrozenSpec`, `BranchLease`, `GateVerdict`, `ProofArtifact`, `PrSnapshot`, `StationJob`, `AdapterSlot` (same JSON as Rust) |
+| `kojo-bin.ts` | Runs `kojo` (`KOJO_BIN` or PATH) for `config`, `doctor`, `check`, `guard`, `try`. No gate logic in TS |
+| `queue.ts` | `local` (same files as `LocalQueue`: `topics/`, `leases/`, `STOP`) or any queue via `command`/`webhook` |
+| `relay.ts` | HMAC-SHA256 check (configurable header and secret env var), event id dedup, canonical `Envelope`, publish |
+| `worker.ts` | `runOnce` and `runLoop`: STOP first, exclusive lease, gates via `kojo`, SHA-bound verdicts, then dispatch to `runtime` |
+| `sync.ts` | Legal `WorkItem` moves, 5-part handoff posts through `tracker` (`none`, `local`, `command`/`webhook`), `PrSnapshot` normalization for `kojo check ready` |
+| `server.ts`, `index.ts` | `GET /health`, `GET /status`, `POST /webhook/:slot`; CLI `serve`, `worker [--once]`, `check-ready` |
+
+- **Fails closed.** No relay secret refuses every event. A failing STOP check counts as stopped. A missing `kojo` is a deny or an unknown verdict, never a pass. Unknown stations, kinds without a client and malformed replies are rejected.
+- **No merge path.** The edge has no merge call, never moves a work item to `merged`, and `allowAutoMerge` is the constant `false`.
+- **Any tool plugs in** through a slot's `command` (JSON stdin and stdout) or HTTPS `webhook`; no TS code names a vendor.
+- **Tests:** `npm test` runs unit suites plus an E2E suite against the real `target/release/kojo`.

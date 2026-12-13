@@ -1,6 +1,6 @@
 [package]
 name = "kojo-cli"
-description = "kojo: one binary for the Kojo software factory (init, doctor, config, check, guard, install)."
+description = "kojo: one binary for the Kojo software factory (init, doctor, config, check, guard, try, install)."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

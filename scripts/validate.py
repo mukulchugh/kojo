@@ -317,7 +317,7 @@ def main():
         check_docs(src, skills)
         summary.append("%s: %d skills, %d rules, %d agents, %d commands" % (name, len(skills), len(rules), len(counts.get("agents", [])), len(counts.get("commands", []))))
     for dp, dn, files in os.walk(ROOT):
-        dn[:] = [d for d in dn if d != ".git"]
+        dn[:] = [d for d in dn if d not in (".git", "node_modules")]
         for f in files:
             scan_text(os.path.join(dp, f))
     for line in summary:

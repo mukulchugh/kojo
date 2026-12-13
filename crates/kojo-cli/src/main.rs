@@ -58,6 +58,19 @@ enum Cmd {
         #[arg(long)]
         accept: bool,
     },
+    /// Rehearse one card locally: temp clone, synthetic branch, 1-line note, every core gate. No push, no merge.
+    Try {
+        #[arg(long)]
+        repo_root: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+        /// Keep the temp clone for debugging (default: always removed).
+        #[arg(long)]
+        keep: bool,
+        /// Print the plan without creating anything.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Install hash-pinned skills for a runtime.
     Install {
         #[arg(long, required_unless_present = "verify")]
@@ -496,6 +509,25 @@ fn run_guard(verify: bool, post: bool, accept: bool) -> i32 {
     d.exit_code()
 }
 
+fn run_try(root: &Path, json: bool, keep: bool, dry_run: bool) -> i32 {
+    let opts = kojo_core::try_run::TryOpts {
+        root: root.to_path_buf(),
+        keep,
+        dry_run,
+        exe: std::env::current_exe().ok(),
+    };
+    let o = kojo_core::try_run::run(&opts, &doctor::try_step);
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&o.to_json()).unwrap_or_default()
+        );
+    } else {
+        print!("{}", o.text());
+    }
+    o.code
+}
+
 fn run_install(
     harness: Option<String>,
     target: Option<PathBuf>,
@@ -580,6 +612,12 @@ fn main() {
             post,
             accept,
         } => run_guard(verify, post, accept),
+        Cmd::Try {
+            repo_root,
+            json,
+            keep,
+            dry_run,
+        } => run_try(&resolve_root(repo_root.as_deref()), json, keep, dry_run),
         Cmd::Install {
             harness,
             target,

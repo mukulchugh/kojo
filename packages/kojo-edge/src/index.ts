@@ -6,10 +6,10 @@ import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { loadEdgeConfig } from "./config.ts";
-import { KojoBin } from "./kojo-bin.ts";
+import { KojoBin, kojoBinFor } from "./kojo-bin.ts";
 import { assertSlotsSafe, protectedEnvOf } from "./adapter.ts";
 import { createQueue, localQueueDir } from "./queue.ts";
-import { FileDedup, MemoryDedup } from "./relay.ts";
+import { FileDedup, MemoryDedup, parseReplayWindow } from "./relay.ts";
 import { createEdgeServer } from "./server.ts";
 import { checkReady } from "./sync.ts";
 import type { GateVerdict } from "./types.ts";
@@ -63,7 +63,8 @@ export async function main(argv: string[]): Promise<number> {
     strict: true,
   });
   const repoRoot = resolve(values["repo-root"]);
-  const kojo = new KojoBin({ cwd: repoRoot, protectedEnv: [values["secret-env"]] });
+  // Bootstrap: enough to read the config. Rebuilt below with every protected name once slots are known.
+  let kojo = new KojoBin({ cwd: repoRoot, protectedEnv: [values["secret-env"]] });
 
   if (cmd === "check-ready") {
     if (!values.snapshot || !values.sha) {
@@ -106,14 +107,14 @@ export async function main(argv: string[]): Promise<number> {
     console.error(USAGE);
     return 2;
   }
+  const replayWindowSec = parseReplayWindow(values["replay-window"]);
   const cfg = await loadEdgeConfig(repoRoot, kojo);
+  kojo = kojoBinFor(cfg.adapters, values["secret-env"], { cwd: repoRoot });
   // The relay secret's name and every slot's signingSecretEnv never reach a child process,
   // whichever slot names them. Checked once here, and again on every call through CallOptions.
   const protectedEnv = protectedEnvOf(cfg.adapters, values["secret-env"]);
   assertSlotsSafe(cfg.adapters, protectedEnv);
   const callOpts = { protectedEnv };
-  const replayWindowSec = Number.parseInt(values["replay-window"], 10);
-  if (!Number.isFinite(replayWindowSec) || replayWindowSec <= 0) throw new Error("--replay-window must be a positive number of seconds");
   const queue = createQueue(cfg.adapters.queue, repoRoot, callOpts);
 
   if (cmd === "serve") {

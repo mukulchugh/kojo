@@ -88,7 +88,24 @@ export const DEFAULT_REPLAY_WINDOW_SEC = 300;
 
 /** How long an id must stay remembered: two replay windows (a stamp can be a window early or late). */
 export function protectMsFor(replayWindowSec: number): number {
-  return 2 * replayWindowSec * 1000;
+  return 2 * capReplayWindow(replayWindowSec) * 1000;
+}
+
+/** The longest replay window accepted: 12 hours. */
+export const MAX_REPLAY_WINDOW_SEC = 43200;
+
+/** Clamp a replay window to MAX_REPLAY_WINDOW_SEC. */
+export function capReplayWindow(sec: number): number {
+  return Math.min(sec, MAX_REPLAY_WINDOW_SEC);
+}
+
+/** Parse --replay-window: digits only, a positive whole number of seconds, at most 43200. */
+export function parseReplayWindow(raw: string): number {
+  if (!/^[0-9]+$/.test(raw)) throw new Error("--replay-window must be a whole number of seconds, got " + JSON.stringify(raw));
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n) || n <= 0) throw new Error("--replay-window must be a positive number of seconds");
+  if (n > MAX_REPLAY_WINDOW_SEC) throw new Error("--replay-window must be at most " + String(MAX_REPLAY_WINDOW_SEC) + " seconds");
+  return n;
 }
 
 export const DEFAULT_PROTECT_MS = protectMsFor(DEFAULT_REPLAY_WINDOW_SEC);
@@ -289,7 +306,7 @@ export async function handleWebhook(cfg: RelayConfig, slot: string, headers: Hea
   }
   const nowSec = Math.floor((cfg.now ? cfg.now() : new Date()).getTime() / 1000);
   const tsNum = /^[0-9]{1,12}$/.test(ts) ? Number(ts) : NaN;
-  if (!Number.isFinite(tsNum) || Math.abs(nowSec - tsNum) > (cfg.replayWindowSec ?? 300)) {
+  if (!Number.isFinite(tsNum) || Math.abs(nowSec - tsNum) > capReplayWindow(cfg.replayWindowSec ?? 300)) {
     return { status: 401, body: { ok: false, error: "missing or stale " + tsHeader + " (replay window " + String(cfg.replayWindowSec ?? 300) + "s)" } };
   }
   let payload: unknown;

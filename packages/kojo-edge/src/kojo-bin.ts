@@ -7,7 +7,7 @@ import { spawn } from "node:child_process";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { assertPassthrough, minimalEnv } from "./adapter.ts";
+import { assertPassthrough, minimalEnv, protectedEnvOf } from "./adapter.ts";
 import type { Actor, GateVerdict, PrSnapshot } from "./types.ts";
 
 export interface KojoRun {
@@ -102,6 +102,18 @@ export interface KojoBinOptions {
   envPassthrough?: readonly string[];
   /** Names that may never be passed through (for example the relay secret's env name). */
   protectedEnv?: readonly string[];
+}
+
+/**
+ * A KojoBin that refuses every protected env name: the relay secret's name and every slot's
+ * signingSecretEnv (protectedEnvOf), not only --secret-env.
+ */
+export function kojoBinFor(
+  adapters: Parameters<typeof protectedEnvOf>[0],
+  secretEnv: string,
+  opts: Omit<KojoBinOptions, "protectedEnv"> = {},
+): KojoBin {
+  return new KojoBin({ ...opts, protectedEnv: protectedEnvOf(adapters, secretEnv) });
 }
 
 export class KojoBin implements KojoLike {

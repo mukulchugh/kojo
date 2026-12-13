@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { LocalQueue } from "../src/queue.ts";
-import { DEFAULT_PROTECT_MS, protectMsFor, dedupKey, FileDedup, handleWebhook, MemoryDedup, normalize, sign, signEvent, topicSegment, verifySignature, type Headers, type RelayConfig } from "../src/relay.ts";
+import { DEFAULT_PROTECT_MS, MAX_REPLAY_WINDOW_SEC, parseReplayWindow, protectMsFor, dedupKey, FileDedup, handleWebhook, MemoryDedup, normalize, sign, signEvent, topicSegment, verifySignature, type Headers, type RelayConfig } from "../src/relay.ts";
 import { testSecret, tmp } from "./helpers.ts";
 
 test("HMAC: valid signature verifies, everything else is refused", () => {
@@ -259,4 +259,17 @@ test("protectMs is two replay windows, derived from replayWindowSec", async () =
   const wide = new FileDedup(join(await tmp(), "d"), { max: 2, replayWindowSec: 900 });
   for (const id of ["a", "b", "c", "d"]) await wide.seen(id);
   for (const id of ["a", "b", "c", "d"]) assert.equal(await wide.seen(id), true, id + " still remembered");
+});
+
+test("round 4 (N3): --replay-window is digits only, positive, capped at 43200", () => {
+  assert.equal(parseReplayWindow("300"), 300);
+  assert.equal(parseReplayWindow("43200"), MAX_REPLAY_WINDOW_SEC);
+  for (const bad of ["300abc", "3e2", " 300", "300 ", "-5", "0", "", "0x10", "1.5", "43201", "99999999999999999999"]) {
+    assert.throws(() => parseReplayWindow(bad), /replay-window/, bad);
+  }
+});
+
+test("round 4: replayWindowSec is capped at 43200 when it sets the protect time", () => {
+  assert.equal(protectMsFor(10 ** 9), 2 * MAX_REPLAY_WINDOW_SEC * 1000);
+  assert.equal(protectMsFor(300), 600_000);
 });

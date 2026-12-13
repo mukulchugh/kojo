@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readdir, readFile, writeFile, mkdir, rm, stat, utimes } from "node:fs/promises";
+import { readdir, readFile, writeFile, mkdir, rm, stat, symlink, utimes } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { createServer } from "node:http";
@@ -358,4 +358,43 @@ test("createQueue: local by default, endpoint for anything else, fail closed wit
   assert.equal(localQueueDir({ kind: "local", options: { dir: "q" } }, root), join(root, "q"));
   assert.throws(() => createQueue({ kind: "some-hosted-queue" }, root), /needs adapters.queue.command/);
   assert.ok(createQueue({ kind: "some-hosted-queue", command: "true" }, root) instanceof EndpointQueue);
+});
+
+test("round 4: four stale breaker links do not wedge the lock (oldest freed under a token check, one retry)", async () => {
+  const q = new LocalQueue(await tmp(), { lockStaleMs: 1000, lockWaitMs: 2000 });
+  await mkdir(join(q.dir, "locks"), { recursive: true });
+  const p = join(q.dir, "locks", "b.lock");
+  const old = new Date(Date.now() - 120_000);
+  await writeFile(p, "dead");
+  await utimes(p, old, old);
+  const s = await stat(p, { bigint: true });
+  let link = p + ".breaker." + String(s.ino) + "-" + String(s.mtimeNs);
+  for (let n = 0; n < 4; n++) {
+    await writeFile(link, "dead-link-" + String(n));
+    await utimes(link, old, old);
+    const ls = await stat(link, { bigint: true });
+    link = link + ".next." + String(ls.ino) + "-" + String(ls.mtimeNs);
+  }
+  const unlock = await q.fileLock(p, "lease lock");
+  await unlock();
+  assert.equal(existsSync(p), false);
+  assert.deepEqual(await breakersIn(join(q.dir, "locks")), [], "every stale link is cleaned up");
+});
+
+test("round 4: an unreadable lock path (dangling symlink) errors at lockWaitMs instead of spinning", async () => {
+  const q = new LocalQueue(await tmp(), { lockStaleMs: 1000, lockWaitMs: 200 });
+  await mkdir(join(q.dir, "locks"), { recursive: true });
+  const p = join(q.dir, "locks", "c.lock");
+  await symlink(join(q.dir, "missing-target"), p);
+  const t0 = Date.now();
+  await assert.rejects(q.fileLock(p, "lease lock"), /cannot be read/);
+  assert.ok(Date.now() - t0 < 2000, "gave up near the deadline");
+});
+
+test("round 4: parseBranchLease wants safe integer seconds", () => {
+  for (const bad of [1.5, 2 ** 53, -(2 ** 53), Number.MAX_VALUE]) {
+    assert.throws(() => parseBranchLease({ ...lease("m"), expiresAt: bad }), /safe integers/);
+    assert.throws(() => parseBranchLease({ ...lease("m"), acquiredAt: bad }), /safe integers/);
+  }
+  assert.equal(parseBranchLease({ ...lease("m"), expiresAt: 4102444800 }).expiresAt, 4102444800);
 });

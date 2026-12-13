@@ -144,9 +144,10 @@ export class LocalQueue implements QueueClient {
         if (!isErrno(e, "EEXIST")) throw e;
       }
       const seen = await stampOf(lp);
-      if (seen === undefined) continue; // released between the create and the stat
-      if (ageMs(seen) > this.lockStaleMs && (await this.breakStale(lp, seen))) continue;
-      if (Date.now() >= deadline) throw new AdapterError(what + " " + lp + " is busy");
+      // undefined: released between the create and the stat, or a path that cannot be read (for
+      // example a dangling symlink). Both back off and honour the deadline instead of spinning.
+      if (seen !== undefined && ageMs(seen) > this.lockStaleMs && (await this.breakStale(lp, seen))) continue;
+      if (Date.now() >= deadline) throw new AdapterError(what + " " + lp + (seen === undefined ? " cannot be read" : " is busy"));
       await sleep(Math.min(pause, Math.max(1, deadline - Date.now())));
       pause = Math.min(pause * 2, 50);
     }
@@ -163,6 +164,8 @@ export class LocalQueue implements QueueClient {
    */
   async breakStale(lp: string, seen: Stamp): Promise<boolean> {
     const chain = [lp + ".breaker." + stampId(seen)];
+    const leftovers: string[] = [];
+    let retried = false;
     for (;;) {
       const bp = chain[chain.length - 1]!;
       const btoken = randomUUID();
@@ -177,6 +180,21 @@ export class LocalQueue implements QueueClient {
           chain.push(bp + ".next." + stampId(b));
           continue;
         }
+        if (ageMs(b) > this.lockStaleMs && !retried) {
+          // Every link is stale: free the oldest under a token check, then retry the chain once.
+          retried = true;
+          const first = chain[0]!;
+          const fs0 = await stampOf(first);
+          let tok: string | undefined;
+          try {
+            tok = (await readFile(first, "utf8")).trim();
+          } catch {
+            tok = undefined;
+          }
+          if (tok !== undefined && fs0 !== undefined && ageMs(fs0) > this.lockStaleMs) await removeIfToken(first, tok);
+          leftovers.push(...chain.splice(1));
+          continue;
+        }
         return false; // a live breaker is at work
       }
       try {
@@ -185,7 +203,7 @@ export class LocalQueue implements QueueClient {
           await rm(lp, { force: true });
         }
         // This lock instance is gone, so no one can need its breakers again.
-        for (const older of chain.slice(0, -1)) await rm(older, { force: true });
+        for (const older of [...chain.slice(0, -1), ...leftovers]) await rm(older, { force: true });
       } finally {
         await removeIfToken(bp, btoken);
       }

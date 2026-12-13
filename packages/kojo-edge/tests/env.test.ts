@@ -5,7 +5,7 @@ import { createQueue } from "../src/queue.ts";
 import { createTracker } from "../src/sync.ts";
 import { createRuntime } from "../src/worker.ts";
 import type { AdapterSlot } from "../src/types.ts";
-import { KojoBin } from "../src/kojo-bin.ts";
+import { KojoBin, kojoBinFor } from "../src/kojo-bin.ts";
 import { testSecret } from "./helpers.ts";
 
 const NAME = "KOJO_TEST_SECRET_VALUE";
@@ -84,4 +84,13 @@ test("protectedEnvOf collects --secret-env and every slot's signingSecretEnv, an
   assert.throws(() => assertSlotsSafe(adapters, protectedEnvOf(adapters, "MY_HOOK_TOKEN")), /MY_HOOK_TOKEN/);
   adapters["queue"] = { kind: "custom", command: "true", options: { envPassthrough: ["PLAIN_NAME"] } };
   assert.doesNotThrow(() => assertSlotsSafe(adapters, protectedEnvOf(adapters, "MY_HOOK_TOKEN")));
+});
+
+test("round 4 (N4): the edge KojoBin refuses every protectedEnvOf name, not only --secret-env", () => {
+  const adapters: Record<string, AdapterSlot> = { tracker: { kind: "command", command: "x", options: { signingSecretEnv: "SLOT_HOOK_PASS" } } as AdapterSlot };
+  assert.throws(() => kojoBinFor(adapters, "KOJO_RELAY_SECRET", { envPassthrough: ["SLOT_HOOK_PASS"] }), /SLOT_HOOK_PASS/);
+  assert.throws(() => kojoBinFor(adapters, "KOJO_RELAY_SECRET", { envPassthrough: ["KOJO_RELAY_SECRET"] }), /KOJO_RELAY_SECRET/);
+  assert.doesNotThrow(() => kojoBinFor(adapters, "KOJO_RELAY_SECRET", { envPassthrough: ["KOJO_PLUGIN_DIR"] }));
+  // The old bootstrap list alone would have let the slot's signing secret through.
+  assert.doesNotThrow(() => new KojoBin({ envPassthrough: ["SLOT_HOOK_PASS"], protectedEnv: ["KOJO_RELAY_SECRET"] }));
 });

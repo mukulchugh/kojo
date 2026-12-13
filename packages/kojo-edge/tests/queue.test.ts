@@ -104,7 +104,9 @@ async function raceProcesses(
     await utimes(lock, old, old);
     if (opts.staleBreakers) {
       const s = await stat(lock, { bigint: true });
-      for (const b of [lock + ".breaker", lock + ".breaker." + String(s.ino) + "-" + String(s.mtimeNs)]) {
+      const first = lock + ".breaker." + String(s.ino) + "-" + String(s.mtimeNs);
+      // The legacy name, then a chain of 4 stale links.
+      for (const b of [lock + ".breaker", first, ...[1, 2, 3].map((n) => first + ".next." + String(n))]) {
         await writeFile(b, "crashed-breaker");
         await utimes(b, old, old);
       }
@@ -137,10 +139,10 @@ test("8 processes race one stale lock for 25 rounds: exactly one winner every ro
   assert.deepEqual(wins, new Array<number>(25).fill(1));
 });
 
-test("8 processes race a stale lock plus stale breakers for 25 rounds: exactly one winner every round", async () => {
+test("8 processes race a stale lock plus 4 stale breaker links for 50 rounds: exactly one winner every round", async () => {
   // The pause widens the window between the stale check and the remove, as a slow disk would.
-  const wins = await raceProcesses(25, 8, { staleBreakers: true, pauseMs: 5 });
-  assert.deepEqual(wins, new Array<number>(25).fill(1));
+  const wins = await raceProcesses(50, 8, { staleBreakers: true, pauseMs: 5 });
+  assert.deepEqual(wins, new Array<number>(50).fill(1));
 });
 
 test("a live breaker makes fileLock back off and give up at lockWaitMs", async () => {
@@ -360,7 +362,7 @@ test("createQueue: local by default, endpoint for anything else, fail closed wit
   assert.ok(createQueue({ kind: "some-hosted-queue", command: "true" }, root) instanceof EndpointQueue);
 });
 
-test("round 4: four stale breaker links do not wedge the lock (oldest freed under a token check, one retry)", async () => {
+test("round 5: four stale breaker links are walked and the lock is taken (no link is deleted by path)", async () => {
   const q = new LocalQueue(await tmp(), { lockStaleMs: 1000, lockWaitMs: 2000 });
   await mkdir(join(q.dir, "locks"), { recursive: true });
   const p = join(q.dir, "locks", "b.lock");
@@ -368,12 +370,11 @@ test("round 4: four stale breaker links do not wedge the lock (oldest freed unde
   await writeFile(p, "dead");
   await utimes(p, old, old);
   const s = await stat(p, { bigint: true });
-  let link = p + ".breaker." + String(s.ino) + "-" + String(s.mtimeNs);
+  const first = p + ".breaker." + String(s.ino) + "-" + String(s.mtimeNs);
   for (let n = 0; n < 4; n++) {
+    const link = n === 0 ? first : first + ".next." + String(n);
     await writeFile(link, "dead-link-" + String(n));
     await utimes(link, old, old);
-    const ls = await stat(link, { bigint: true });
-    link = link + ".next." + String(ls.ino) + "-" + String(ls.mtimeNs);
   }
   const unlock = await q.fileLock(p, "lease lock");
   await unlock();
@@ -397,4 +398,38 @@ test("round 4: parseBranchLease wants safe integer seconds", () => {
     assert.throws(() => parseBranchLease({ ...lease("m"), acquiredAt: bad }), /safe integers/);
   }
   assert.equal(parseBranchLease({ ...lease("m"), expiresAt: 4102444800 }).expiresAt, 4102444800);
+});
+
+test("round 5: a lock with 64 stale breaker links fails closed with a clear error", async () => {
+  const q = new LocalQueue(await tmp(), { lockStaleMs: 1000, lockWaitMs: 2000 });
+  await mkdir(join(q.dir, "locks"), { recursive: true });
+  const p = join(q.dir, "locks", "cap.lock");
+  const old = new Date(Date.now() - 120_000);
+  await writeFile(p, "dead");
+  await utimes(p, old, old);
+  const s = await stat(p, { bigint: true });
+  const first = p + ".breaker." + String(s.ino) + "-" + String(s.mtimeNs);
+  for (let n = 0; n < 64; n++) {
+    const link = n === 0 ? first : first + ".next." + String(n);
+    await writeFile(link, "dead-link-" + String(n));
+    await utimes(link, old, old);
+  }
+  const t0 = Date.now();
+  await assert.rejects(q.fileLock(p, "lease lock"), /failing closed/);
+  assert.ok(Date.now() - t0 < 1000, "no waiting out the deadline");
+  assert.equal(existsSync(p), true, "the stale lock is left alone");
+});
+
+test("round 5: a lock path that is a directory errors within lockWaitMs instead of spinning", async () => {
+  const q = new LocalQueue(await tmp(), { lockStaleMs: 1000, lockWaitMs: 300 });
+  await mkdir(join(q.dir, "locks"), { recursive: true });
+  const p = join(q.dir, "locks", "dir.lock");
+  await mkdir(p);
+  const old = new Date(Date.now() - 120_000);
+  await utimes(p, old, old);
+  const t0 = Date.now();
+  await assert.rejects(q.fileLock(p, "lease lock"), /busy/);
+  const ms = Date.now() - t0;
+  assert.ok(ms >= 250 && ms < 2000, "gave up near the deadline, waited " + String(ms));
+  assert.equal(existsSync(p), true, "the directory is left alone");
 });

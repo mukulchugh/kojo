@@ -74,7 +74,7 @@ export function legacyLeaseFileName(branch: string): string {
   return s + ".json";
 }
 
-const BREAKER_CHAIN = 4;
+const BREAKER_CHAIN = 64;
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -146,7 +146,10 @@ export class LocalQueue implements QueueClient {
       const seen = await stampOf(lp);
       // undefined: released between the create and the stat, or a path that cannot be read (for
       // example a dangling symlink). Both back off and honour the deadline instead of spinning.
-      if (seen !== undefined && ageMs(seen) > this.lockStaleMs && (await this.breakStale(lp, seen))) continue;
+      if (seen !== undefined && ageMs(seen) > this.lockStaleMs && (await this.breakStale(lp, seen))) {
+        if (Date.now() >= deadline) throw new AdapterError(what + " " + lp + " is busy");
+        continue;
+      }
       if (Date.now() >= deadline) throw new AdapterError(what + " " + lp + (seen === undefined ? " cannot be read" : " is busy"));
       await sleep(Math.min(pause, Math.max(1, deadline - Date.now())));
       pause = Math.min(pause * 2, 50);
@@ -155,17 +158,18 @@ export class LocalQueue implements QueueClient {
 
   /**
    * Break the stale lock `seen` while holding its own breaker, "<lock>.breaker.<ino>-<mtime ns>".
-   * That name belongs to this one lock instance, so a breaker is never deleted by path while it
-   * guards a live lock. A crashed (stale) breaker is passed by taking
-   * "<breaker>.next.<its ino>-<mtime ns>", up to BREAKER_CHAIN links. The lock is removed only if
-   * its inode and mtime still match what was seen. Same protocol and names as kojo-core.
-   * True when the caller should retry at once, false when it should back off.
+   * That name belongs to this one lock instance. A crashed (stale) breaker is passed by taking
+   * "<breaker>.next.<n>", n = 1, 2, ..., up to BREAKER_CHAIN links. A link is never deleted by
+   * path to get past it: the chain only grows, and exactly one process can create the newest
+   * link. Past the cap the call throws (fails closed). The lock is removed only if its inode and
+   * mtime still match what was seen. Same protocol and names as kojo-core.
+   * True when the caller should retry, false when it should back off (a live breaker at work, or a
+   * lock that could not be removed, for example a directory).
    * @internal Exposed for tests.
    */
   async breakStale(lp: string, seen: Stamp): Promise<boolean> {
-    const chain = [lp + ".breaker." + stampId(seen)];
-    const leftovers: string[] = [];
-    let retried = false;
+    const first = lp + ".breaker." + stampId(seen);
+    const chain = [first];
     for (;;) {
       const bp = chain[chain.length - 1]!;
       const btoken = randomUUID();
@@ -176,38 +180,31 @@ export class LocalQueue implements QueueClient {
         if (!sameStamp(await stampOf(lp), seen)) return true; // already broken or replaced
         const b = await stampOf(bp);
         if (b === undefined) return true;
-        if (ageMs(b) > this.lockStaleMs && chain.length < BREAKER_CHAIN) {
-          chain.push(bp + ".next." + stampId(b));
-          continue;
-        }
-        if (ageMs(b) > this.lockStaleMs && !retried) {
-          // Every link is stale: free the oldest under a token check, then retry the chain once.
-          retried = true;
-          const first = chain[0]!;
-          const fs0 = await stampOf(first);
-          let tok: string | undefined;
-          try {
-            tok = (await readFile(first, "utf8")).trim();
-          } catch {
-            tok = undefined;
+        if (ageMs(b) > this.lockStaleMs) {
+          if (chain.length >= BREAKER_CHAIN) {
+            throw new AdapterError("lock " + lp + " has " + String(BREAKER_CHAIN) + " stale breaker links and is failing closed. Ask the owner to clear them.");
           }
-          if (tok !== undefined && fs0 !== undefined && ageMs(fs0) > this.lockStaleMs) await removeIfToken(first, tok);
-          leftovers.push(...chain.splice(1));
+          chain.push(first + ".next." + String(chain.length));
           continue;
         }
         return false; // a live breaker is at work
       }
+      let gone = true;
       try {
         if (sameStamp(await stampOf(lp), seen)) {
           if (this.racePauseMs > 0) await sleep(this.racePauseMs);
-          await rm(lp, { force: true });
+          try {
+            await rm(lp, { force: true });
+          } catch {
+            gone = false; // not a file we can remove (a directory): back off, never spin
+          }
         }
-        // This lock instance is gone, so no one can need its breakers again.
-        for (const older of [...chain.slice(0, -1), ...leftovers]) await rm(older, { force: true });
+        // This lock instance is gone, so no one can need its older links again.
+        if (gone) for (const older of chain.slice(0, -1)) await rm(older, { force: true });
       } finally {
         await removeIfToken(bp, btoken);
       }
-      return true;
+      return gone;
     }
   }
 

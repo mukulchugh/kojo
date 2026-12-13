@@ -273,3 +273,16 @@ test("round 4: replayWindowSec is capped at 43200 when it sets the protect time"
   assert.equal(protectMsFor(10 ** 9), 2 * MAX_REPLAY_WINDOW_SEC * 1000);
   assert.equal(protectMsFor(300), 600_000);
 });
+
+test("round 5: the 401 for a stale timestamp prints the capped replay window", async () => {
+  const s = testSecret();
+  const { cfg } = await relay(s);
+  const body = JSON.stringify({ id: "cap1", type: "job" });
+  const t = Number(nowTs());
+  const huge = { ...cfg, replayWindowSec: 10 ** 9 };
+  const r = await handleWebhook(huge, "runtime", signed(s, "runtime", body, { ts: String(t - 50000) }), body);
+  assert.equal(r.status, 401);
+  assert.match(JSON.stringify(r.body), /replay window 43200s/);
+  const d = await handleWebhook(cfg, "runtime", signed(s, "runtime", body, { ts: String(t - 1000) }), body);
+  assert.match(JSON.stringify(d.body), /replay window 300s/);
+});

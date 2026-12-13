@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 import { assertSlotsSafe, callAdapter, minimalEnv, protectedEnvOf, runCommand } from "../src/adapter.ts";
 import { createQueue } from "../src/queue.ts";
@@ -93,4 +94,15 @@ test("round 4 (N4): the edge KojoBin refuses every protectedEnvOf name, not only
   assert.doesNotThrow(() => kojoBinFor(adapters, "KOJO_RELAY_SECRET", { envPassthrough: ["KOJO_PLUGIN_DIR"] }));
   // The old bootstrap list alone would have let the slot's signing secret through.
   assert.doesNotThrow(() => new KojoBin({ envPassthrough: ["SLOT_HOOK_PASS"], protectedEnv: ["KOJO_RELAY_SECRET"] }));
+});
+
+test("round 5 (N4): main() builds the runtime KojoBin with kojoBinFor, after the config is loaded", async () => {
+  const src = await readFile(new URL("../src/index.ts", import.meta.url), "utf8");
+  const load = src.indexOf("await loadEdgeConfig(");
+  const rebuilt = src.indexOf("kojoBinFor(cfg.adapters");
+  assert.ok(load > 0 && rebuilt > load, "kojoBinFor(cfg.adapters, ...) runs after loadEdgeConfig");
+  assert.equal(src.match(/new KojoBin\(/g)?.length, 1, "the only plain KojoBin is the bootstrap one");
+  assert.match(src, /kojo = kojoBinFor\(/, "the runtime KojoBin replaces the bootstrap one");
+  const worker = src.indexOf("createRuntime(");
+  assert.ok(worker > rebuilt, "everything that runs uses the rebuilt KojoBin");
 });

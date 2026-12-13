@@ -307,7 +307,7 @@ export async function handleWebhook(cfg: RelayConfig, slot: string, headers: Hea
   const nowSec = Math.floor((cfg.now ? cfg.now() : new Date()).getTime() / 1000);
   const tsNum = /^[0-9]{1,12}$/.test(ts) ? Number(ts) : NaN;
   if (!Number.isFinite(tsNum) || Math.abs(nowSec - tsNum) > capReplayWindow(cfg.replayWindowSec ?? 300)) {
-    return { status: 401, body: { ok: false, error: "missing or stale " + tsHeader + " (replay window " + String(cfg.replayWindowSec ?? 300) + "s)" } };
+    return { status: 401, body: { ok: false, error: "missing or stale " + tsHeader + " (replay window " + String(capReplayWindow(cfg.replayWindowSec ?? 300)) + "s)" } };
   }
   let payload: unknown;
   try {

@@ -3,7 +3,6 @@
  * kojo-edge CLI: serve | worker [--once] | check-ready. Every decision is made by kojo.
  */
 import { readFile } from "node:fs/promises";
-import { hostname } from "node:os";
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { loadEdgeConfig } from "./config.ts";
@@ -13,7 +12,7 @@ import { FileDedup, MemoryDedup } from "./relay.ts";
 import { createEdgeServer } from "./server.ts";
 import { checkReady } from "./sync.ts";
 import type { GateVerdict } from "./types.ts";
-import { createRuntime, runLoop, runOnce } from "./worker.ts";
+import { createRuntime, runLoop, runOnce, workerHolder } from "./worker.ts";
 
 export * from "./types.ts";
 export * from "./kojo-bin.ts";
@@ -62,7 +61,7 @@ export async function main(argv: string[]): Promise<number> {
     strict: true,
   });
   const repoRoot = resolve(values["repo-root"]);
-  const kojo = new KojoBin({ cwd: repoRoot });
+  const kojo = new KojoBin({ cwd: repoRoot, protectedEnv: [values["secret-env"]] });
 
   if (cmd === "check-ready") {
     if (!values.snapshot || !values.sha) {
@@ -133,7 +132,7 @@ export async function main(argv: string[]): Promise<number> {
     kojo,
     runtime: createRuntime(cfg.adapters.runtime, queue),
     repoRoot,
-    holder: "edge-" + hostname() + "-" + String(process.pid),
+    holder: workerHolder(),
     topic: values.topic,
     requirePinnedGuard: !values["allow-unpinned"],
   };

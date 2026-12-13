@@ -79,21 +79,31 @@ export interface DedupStore {
   forget(id: string): Promise<void>;
 }
 
-/** In-memory dedup with a TTL and a size cap. */
+/**
+ * An id recorded at time r must outlive its signature: a delivery stamped up to one replay
+ * window in the past can arrive up to one window late, so an entry stays for at least two
+ * windows (default 2 x 300 s). The size cap may only evict entries older than that.
+ */
+export const DEFAULT_PROTECT_MS = 2 * 300 * 1000;
+
+/** In-memory dedup with a TTL and a size cap that never evicts an entry still inside the window. */
 export class MemoryDedup implements DedupStore {
   private readonly ids = new Map<string, number>();
   readonly ttlMs: number;
   readonly max: number;
+  readonly protectMs: number;
 
-  constructor(ttlMs = 24 * 3600 * 1000, max = 10000) {
+  constructor(ttlMs = 24 * 3600 * 1000, max = 10000, protectMs = DEFAULT_PROTECT_MS) {
     this.ttlMs = ttlMs;
     this.max = max;
+    this.protectMs = protectMs;
   }
 
   async seen(id: string): Promise<boolean> {
     const now = Date.now();
     for (const [k, t] of this.ids) {
-      if (now - t > this.ttlMs || this.ids.size > this.max) this.ids.delete(k);
+      // Insertion order is age order: expire by age first, then trim the cap, never inside the window.
+      if (now - t > this.ttlMs || (this.ids.size > this.max && now - t > this.protectMs)) this.ids.delete(k);
       else break;
     }
     if (this.ids.has(id)) return true;
@@ -108,19 +118,23 @@ export class MemoryDedup implements DedupStore {
 
 /**
  * Dedup across processes: one file per id hash, created exclusively. A file older than the
- * TTL is a fresh id again (its mtime is reset). When the folder holds more than `max` ids, the
- * oldest are pruned, so the store never grows without bound.
+ * TTL is a fresh id again (its mtime is reset). Pruning goes by age first: expired ids go, then,
+ * when more than `max` remain, the oldest ids go, but never one younger than `protectMs` (the
+ * replay window), so the cap cannot reopen a replay hole. The folder can briefly exceed `max`
+ * while a burst is still inside the window.
  */
 export class FileDedup implements DedupStore {
   readonly dir: string;
   readonly ttlMs: number;
   readonly max: number;
+  readonly protectMs: number;
   private writes = 0;
 
-  constructor(dir: string, opts: { ttlMs?: number; max?: number } = {}) {
+  constructor(dir: string, opts: { ttlMs?: number; max?: number; protectMs?: number } = {}) {
     this.dir = dir;
     this.ttlMs = opts.ttlMs ?? 24 * 3600 * 1000;
     this.max = opts.max ?? 10000;
+    this.protectMs = opts.protectMs ?? DEFAULT_PROTECT_MS;
   }
 
   private path(id: string): string {
@@ -149,7 +163,7 @@ export class FileDedup implements DedupStore {
     return false;
   }
 
-  /** Drop expired ids, then the oldest until at most `max` remain. */
+  /** Drop expired ids, then the oldest until at most `max` remain (never one inside the window). */
   async prune(): Promise<void> {
     let names: string[];
     try {
@@ -171,7 +185,12 @@ export class FileDedup implements DedupStore {
     }
     if (files.length <= this.max) return;
     files.sort((a, b) => a.t - b.t);
-    for (const f of files.slice(0, files.length - this.max)) await rm(f.p, { force: true });
+    let excess = files.length - this.max;
+    for (const f of files) {
+      if (excess <= 0 || now - f.t <= this.protectMs) break; // sorted by age: the rest are younger
+      await rm(f.p, { force: true });
+      excess--;
+    }
   }
 
   async forget(id: string): Promise<void> {
@@ -229,9 +248,13 @@ export function normalize(
   };
 }
 
-/** Dedup key from signed content only (slot, type, body). An unsigned or re-sent id never changes it. */
-export function dedupKey(slot: string, type: string, rawBody: string): string {
-  return "sha256:" + createHash("sha256").update(slot + "\n" + type + "\n" + rawBody).digest("hex");
+/**
+ * Dedup key from signed content only: slot, type, event id and body. The event id is part of the
+ * signature, so a replay of one delivery is a duplicate, an unsigned id swap breaks the signature
+ * (401), and two different signed events that happen to share a body are both delivered.
+ */
+export function dedupKey(slot: string, type: string, eventId: string, rawBody: string): string {
+  return "sha256:" + createHash("sha256").update(slot + "\n" + type + "\n" + eventId + "\n" + rawBody).digest("hex");
 }
 
 /** Handle one inbound webhook for a slot. */
@@ -261,7 +284,7 @@ export async function handleWebhook(cfg: RelayConfig, slot: string, headers: Hea
     return { status: 400, body: { ok: false, error: "body is not JSON" } };
   }
   const env = normalize(slot, headers, rawBody, payload, cfg);
-  const key = dedupKey(slot, env.type, rawBody);
+  const key = dedupKey(slot, env.type, eventId, rawBody);
   if (await cfg.dedup.seen(key)) {
     return { status: 200, body: { ok: true, duplicate: true, id: env.id } };
   }

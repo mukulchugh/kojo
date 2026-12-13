@@ -7,7 +7,7 @@ import { spawn } from "node:child_process";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { minimalEnv } from "./adapter.ts";
+import { assertPassthrough, minimalEnv } from "./adapter.ts";
 import type { Actor, GateVerdict, PrSnapshot } from "./types.ts";
 
 export interface KojoRun {
@@ -100,6 +100,8 @@ export interface KojoBinOptions {
   env?: NodeJS.ProcessEnv;
   /** Extra variable names kojo may see, beyond PATH, HOME and LANG. */
   envPassthrough?: readonly string[];
+  /** Names that may never be passed through (for example the relay secret's env name). */
+  protectedEnv?: readonly string[];
 }
 
 export class KojoBin implements KojoLike {
@@ -112,6 +114,7 @@ export class KojoBin implements KojoLike {
   constructor(opts: KojoBinOptions = {}) {
     this.env = opts.env ?? process.env;
     this.envPassthrough = opts.envPassthrough ?? ["KOJO_PLUGIN_DIR"];
+    assertPassthrough(this.envPassthrough, opts.protectedEnv ?? []);
     this.bin = opts.bin ?? resolveKojoBin(this.env);
     this.cwd = opts.cwd;
     this.timeoutMs = opts.timeoutMs ?? 120000;

@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { LocalQueue } from "../src/queue.ts";
-import { FileDedup, handleWebhook, MemoryDedup, normalize, sign, signEvent, topicSegment, verifySignature, type Headers, type RelayConfig } from "../src/relay.ts";
+import { dedupKey, FileDedup, handleWebhook, MemoryDedup, normalize, sign, signEvent, topicSegment, verifySignature, type Headers, type RelayConfig } from "../src/relay.ts";
 import { testSecret, tmp } from "./helpers.ts";
 
 test("HMAC: valid signature verifies, everything else is refused", () => {
@@ -113,17 +113,32 @@ test("handleWebhook: accepts, dedups, and fails closed", async () => {
   assert.equal((await handleWebhook(none.cfg, "runtime", h, body)).status, 503);
 });
 
-test("replay: a new event id on the same signed body is a duplicate, never a second publish", async () => {
+test("replay: the same signed event id is a duplicate, never a second publish", async () => {
   const s = testSecret();
   const { cfg, q } = await relay(s);
   const body = JSON.stringify({ type: "job", n: 1 });
   assert.equal((await handleWebhook(cfg, "runtime", signed(s, "runtime", body, { id: "a" }), body)).status, 202);
   const swapped = { ...signed(s, "runtime", body, { id: "a" }), "x-kojo-event-id": "b" };
   assert.equal((await handleWebhook(cfg, "runtime", swapped, body)).status, 401, "an unsigned id swap breaks the signature");
-  const resigned = await handleWebhook(cfg, "runtime", signed(s, "runtime", body, { id: "b" }), body);
-  assert.equal(resigned.status, 200);
-  assert.equal(resigned.body["duplicate"], true);
+  const replay = await handleWebhook(cfg, "runtime", signed(s, "runtime", body, { id: "a" }), body);
+  assert.equal(replay.status, 200);
+  assert.equal(replay.body["duplicate"], true);
+  const later = await handleWebhook(cfg, "runtime", signed(s, "runtime", body, { id: "a", ts: String(Number(nowTs()) + 60) }), body);
+  assert.equal(later.body["duplicate"], true, "a fresh timestamp on the same signed id is still the same event");
   assert.equal(await count(q, "kojo.runtime.job"), 1, "0 extra publishes");
+});
+
+test("dedup key: a different signed event id with the same body is a different event", async () => {
+  const s = testSecret();
+  const { cfg, q } = await relay(s);
+  const body = JSON.stringify({ type: "ping" });
+  assert.equal((await handleWebhook(cfg, "runtime", signed(s, "runtime", body, { id: "e1" }), body)).status, 202);
+  assert.equal((await handleWebhook(cfg, "runtime", signed(s, "runtime", body, { id: "e2" }), body)).status, 202, "signed by the secret holder, so delivered");
+  assert.equal((await handleWebhook(cfg, "runtime", signed(s, "runtime", body, { id: "e2" }), body)).body["duplicate"], true);
+  assert.equal(await count(q, "kojo.runtime.ping"), 2);
+  assert.notEqual(dedupKey("runtime", "job", "e1", body), dedupKey("runtime", "job", "e2", body));
+  assert.notEqual(dedupKey("runtime", "job", "e1", body), dedupKey("tracker", "job", "e1", body));
+  assert.equal(dedupKey("runtime", "job", "e1", body), dedupKey("runtime", "job", "e1", body));
 });
 
 test("replay window: stale, future, missing and tampered timestamps are refused", async () => {
@@ -153,18 +168,54 @@ test("cross-slot replay is refused, and the type header is signed", async () => 
   assert.equal(await count(q, "kojo.tracker.job"), 0);
 });
 
-test("FileDedup: TTL and size cap", async () => {
+test("FileDedup: TTL expires ids, and the cap trims only entries older than the replay window", async () => {
+  const { readdir, utimes } = await import("node:fs/promises");
   const dir = join(await tmp(), "dedup");
-  const d = new FileDedup(dir, { ttlMs: 20, max: 5 });
+  const d = new FileDedup(dir, { ttlMs: 20, max: 5, protectMs: 0 });
   assert.equal(await d.seen("a"), false);
   assert.equal(await d.seen("a"), true);
   await new Promise((r) => setTimeout(r, 40));
   assert.equal(await d.seen("a"), false, "expired id is fresh again");
-  const big = new FileDedup(join(await tmp(), "dedup"), { max: 5 });
-  for (let i = 0; i < 12; i++) await big.seen("id" + String(i));
-  await big.prune();
-  const { readdir } = await import("node:fs/promises");
-  assert.ok((await readdir(big.dir)).length <= 5, "capped at max");
+
+  // protectMs 0: the cap behaves as a plain size limit.
+  const plain = new FileDedup(join(await tmp(), "dedup"), { max: 5, protectMs: 0 });
+  for (let i = 0; i < 12; i++) await plain.seen("id" + String(i));
+  await new Promise((r) => setTimeout(r, 5));
+  await plain.prune();
+  assert.ok((await readdir(plain.dir)).length <= 5, "capped at max");
+
+  // Default window: 12 fresh ids over a cap of 5 are all kept, so none can be replayed.
+  const burst = new FileDedup(join(await tmp(), "dedup"), { max: 5 });
+  for (let i = 0; i < 12; i++) await burst.seen("id" + String(i));
+  await burst.prune();
+  assert.equal((await readdir(burst.dir)).length, 12, "nothing inside the window is evicted");
+  for (let i = 0; i < 12; i++) assert.equal(await burst.seen("id" + String(i)), true, "id" + String(i) + " is still a duplicate");
+
+  // Age first: ids past the window go (oldest first) down to the cap; younger ones stay.
+  const aged = new FileDedup(join(await tmp(), "dedup"), { max: 3, protectMs: 600000 });
+  for (let i = 0; i < 8; i++) await aged.seen("a" + String(i));
+  const names = (await readdir(aged.dir)).sort();
+  const old = new Date(Date.now() - 700000);
+  for (const n of names.slice(0, 4)) await utimes(join(aged.dir, n), old, old);
+  await aged.prune();
+  assert.equal((await readdir(aged.dir)).length, 4, "old ones trimmed only as far as the cap needs; 4 young ones kept above the cap");
+  const gone = new FileDedup(join(await tmp(), "dedup"), { ttlMs: 1000, max: 100, protectMs: 0 });
+  await gone.seen("z");
+  const stale = new Date(Date.now() - 5000);
+  await utimes(join(gone.dir, (await readdir(gone.dir))[0]!), stale, stale);
+  await gone.prune();
+  assert.equal((await readdir(gone.dir)).length, 0, "expired ids are pruned by age before the cap applies");
+});
+
+test("MemoryDedup: the cap never evicts an id inside the window", async () => {
+  const m = new MemoryDedup(24 * 3600 * 1000, 3);
+  for (let i = 0; i < 10; i++) assert.equal(await m.seen("m" + String(i)), false);
+  for (let i = 0; i < 10; i++) assert.equal(await m.seen("m" + String(i)), true, "m" + String(i) + " still dedups");
+  const tight = new MemoryDedup(24 * 3600 * 1000, 3, 0);
+  for (let i = 0; i < 10; i++) await tight.seen("t" + String(i));
+  await new Promise((r) => setTimeout(r, 3));
+  await tight.seen("t-last");
+  assert.equal(await tight.seen("t0"), false, "with no protection window the cap evicts the oldest");
 });
 
 test("handleWebhook: custom signature header, and a failed publish can be retried", async () => {

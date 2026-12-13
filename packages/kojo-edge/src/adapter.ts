@@ -28,18 +28,39 @@ export function minimalEnv(source: NodeJS.ProcessEnv = process.env, passthrough:
   return out;
 }
 
-/** Names from adapters.<slot>.options.envPassthrough (strings only). */
+/** Names that carry a relay or webhook signing secret. They never reach a child process. */
+const SECRET_NAME = /(RELAY|SIGNING|HMAC|WEBHOOK_(SECRET|KEY|TOKEN))/i;
+
+/**
+ * Refuse relay or signing secret names in a passthrough list: the relay secret (by its usual
+ * name, or by name in `protectedEnv`) and any signingSecretEnv. A command adapter or the kojo
+ * binary is not a place for them; the edge reads them itself.
+ */
+export function assertPassthrough(names: readonly string[], protectedEnv: readonly string[] = []): void {
+  for (const n of names) {
+    if (SECRET_NAME.test(n) || protectedEnv.includes(n)) {
+      throw new AdapterError("envPassthrough may not name a relay or signing secret (" + n + ")");
+    }
+  }
+}
+
+/** Names from adapters.<slot>.options.envPassthrough (strings only). Throws on a secret name. */
 export function passthroughOf(ref: AdapterSlot | undefined): string[] {
   const v = ref?.options?.["envPassthrough"];
-  return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string" && /^[A-Za-z_][A-Za-z0-9_]*$/.test(x)) : [];
+  const names = Array.isArray(v) ? v.filter((x): x is string => typeof x === "string" && /^[A-Za-z_][A-Za-z0-9_]*$/.test(x)) : [];
+  const signing = ref?.options?.["signingSecretEnv"];
+  assertPassthrough(names, typeof signing === "string" ? [signing] : []);
+  return names;
 }
 
 export interface CallOptions {
   timeoutMs?: number;
   /** Where variables are read from (default process.env). Children get only minimalEnv of it. */
   env?: NodeJS.ProcessEnv;
-  /** Extra variable names a command adapter may see. */
+  /** Extra variable names a command adapter may see. Relay and signing secret names are refused. */
   envPassthrough?: readonly string[];
+  /** More names that must never be passed through (for example the relay secret's env name). */
+  protectedEnv?: readonly string[];
   /** Tests only: allow plain http to 127.0.0.1 or localhost. Default false. */
   allowHttpLoopback?: boolean;
 }
@@ -65,6 +86,7 @@ function parseReply(text: string, where: string): unknown {
 
 export function runCommand(command: string, req: AdapterRequest, opts: CallOptions = {}): Promise<unknown> {
   return new Promise((resolve, reject) => {
+    assertPassthrough(opts.envPassthrough ?? [], opts.protectedEnv ?? []);
     const child = spawn("sh", ["-c", command], {
       stdio: ["pipe", "pipe", "pipe"],
       env: minimalEnv(opts.env ?? process.env, opts.envPassthrough ?? []),
@@ -152,7 +174,7 @@ export function hasEndpoint(ref: AdapterSlot): boolean {
 }
 
 /** Call one op on a slot through its command or webhook. */
-export function callAdapter(
+export async function callAdapter(
   slot: SlotName,
   ref: AdapterSlot,
   op: string,

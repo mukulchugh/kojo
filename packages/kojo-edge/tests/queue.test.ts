@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
-import { readFile, writeFile, mkdir } from "node:fs/promises";
+import { readFile, writeFile, mkdir, rm, stat, utimes } from "node:fs/promises";
+import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
+import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import { test } from "node:test";
 import { AdapterError, webhookAllowed } from "../src/adapter.ts";
@@ -21,15 +24,17 @@ const lease = (holder: string, expiresAt = 100): BranchLease => ({
 
 test("local layout matches kojo-core LocalQueue", async () => {
   const q = new LocalQueue(await tmp());
-  assert.equal(leaseFileName("kojo/ABC-1-x"), "kojo_ABC-1-x.json");
-  assert.equal(leaseFileName("a b/c.d"), "a_b_c.d.json");
+  // Same vectors as the Rust test lease_file_names_match_the_typescript_queue.
+  assert.equal(leaseFileName("kojo/ABC-1-x"), "kojo_ABC-1-x-1f5b8e2c6872.json");
+  assert.equal(leaseFileName("a b/c.d"), "a_b_c.d-a4d325b993b3.json");
+  assert.notEqual(leaseFileName("a/b"), leaseFileName("a_b"), "branches that sanitize alike get distinct leases");
   await q.publish("kojo.intake", { id: 1 });
   await q.publish("kojo.intake", { id: 2, s: "x" });
   assert.equal(await readFile(join(q.dir, "topics", "kojo.intake.jsonl"), "utf8"), "{\"id\":1}\n{\"id\":2,\"s\":\"x\"}\n");
   await assert.rejects(q.publish("../evil", {}), AdapterError);
   await assert.rejects(q.publish("", {}), AdapterError);
   await q.acquireLease(lease("m1"), 1);
-  const onDisk = JSON.parse(await readFile(join(q.dir, "leases", "kojo_ABC-1-x.json"), "utf8"));
+  const onDisk = JSON.parse(await readFile(join(q.dir, "leases", leaseFileName("kojo/ABC-1-x")), "utf8"));
   assert.deepEqual(Object.keys(onDisk), ["branch", "workItemId", "holder", "baseSha", "acquiredAt", "expiresAt"]);
 });
 
@@ -62,14 +67,14 @@ test("20 workers race one expired lease: exactly one wins, and it holds the leas
   const onDisk = JSON.parse(await readFile(q.leasePath("kojo/ABC-1-x"), "utf8"));
   assert.equal(onDisk.holder, winner);
   const { readdir } = await import("node:fs/promises");
-  assert.deepEqual((await readdir(join(q.dir, "leases"))).sort(), ["kojo_ABC-1-x.json"], "no lock or temp files left");
+  assert.deepEqual((await readdir(join(q.dir, "leases"))).sort(), [leaseFileName("kojo/ABC-1-x")], "no lock or temp files left");
 });
 
 test("lock tokens: a stale lock is broken, and an old holder never deletes a new lock", async () => {
   const q = new LocalQueue(await tmp(), { lockStaleMs: 20 });
   await mkdir(join(q.dir, "leases"), { recursive: true });
   const lockPath = q.leasePath("kojo/ABC-1-x") + ".lock";
-  assert.ok(lockPath.endsWith("leases/kojo_ABC-1-x.json.lock"), "same lock path as kojo-core");
+  assert.ok(lockPath.endsWith("leases/" + leaseFileName("kojo/ABC-1-x") + ".lock"), "same lock path as kojo-core");
   await writeFile(lockPath, "someone-else");
   await new Promise((r) => setTimeout(r, 40));
   assert.equal(await q.acquireLease(lease("m1"), 1), true, "stale lock broken");
@@ -77,6 +82,101 @@ test("lock tokens: a stale lock is broken, and an old holder never deletes a new
   const patient = new LocalQueue(q.dir, { lockStaleMs: 60000, lockWaitMs: 50 });
   await assert.rejects(patient.releaseLease("kojo/ABC-1-x", "m1"), /busy/);
   assert.equal(await readFile(lockPath, "utf8"), "other-token", "a foreign lock is never removed");
+});
+
+async function raceProcesses(rounds: number, contenders: number): Promise<number[]> {
+  const child = fileURLToPath(new URL("./contender.ts", import.meta.url));
+  const wins: number[] = [];
+  for (let round = 0; round < rounds; round++) {
+    const dir = await tmp();
+    await mkdir(join(dir, "leases"), { recursive: true });
+    const lock = join(dir, "leases", leaseFileName("kojo/ABC-1-x") + ".lock");
+    await writeFile(lock, "crashed-holder");
+    const old = new Date(Date.now() - 120000);
+    await utimes(lock, old, old);
+    const go = join(dir, "go");
+    const runs = Array.from({ length: contenders }, (_, i) => {
+      const p = spawn(process.execPath, [child, dir, "p" + String(i), go], { stdio: ["ignore", "pipe", "inherit"] });
+      let out = "";
+      p.stdout.setEncoding("utf8").on("data", (d: string) => (out += d));
+      return new Promise<string>((resolve, reject) => {
+        p.on("error", reject);
+        p.on("close", (code) => (code === 0 ? resolve(out.trim()) : reject(new Error("contender exited " + String(code)))));
+      });
+    });
+    const deadline = Date.now() + 30000;
+    while (Array.from({ length: contenders }, (_, i) => existsSync(go + ".p" + String(i) + ".ready")).includes(false)) {
+      if (Date.now() > deadline) throw new Error("contenders did not start");
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    await writeFile(go, "");
+    const results = await Promise.all(runs);
+    wins.push(results.filter((r) => r === "WON").length);
+    assert.equal(results.filter((r) => r === "LOST").length, contenders - wins[round]!, "every contender answered");
+  }
+  return wins;
+}
+
+test("8 processes race one stale lock for 25 rounds: exactly one winner every round", async () => {
+  const wins = await raceProcesses(25, 8);
+  assert.deepEqual(wins, new Array<number>(25).fill(1));
+});
+
+test("consumer lock: next() uses the same token and breaker protocol", async () => {
+  const q = new LocalQueue(await tmp(), { lockStaleMs: 20 });
+  await q.publish("kojo.jobs", { n: 1 });
+  await q.publish("kojo.jobs", { n: 2 });
+  await mkdir(join(q.dir, "locks"), { recursive: true });
+  const lock = join(q.dir, "locks", "kojo.jobs.worker.lock");
+  await writeFile(lock, "crashed-consumer");
+  await new Promise((r) => setTimeout(r, 40));
+  assert.deepEqual(await q.next("kojo.jobs", "worker"), { n: 1 }, "stale consumer lock broken");
+  assert.equal(existsSync(lock), false, "released");
+  assert.equal(existsSync(lock + ".breaker"), false, "breaker released");
+  const patient = new LocalQueue(q.dir, { lockStaleMs: 60000, lockWaitMs: 50 });
+  await writeFile(lock, "another-consumer");
+  await assert.rejects(patient.next("kojo.jobs", "worker"), /busy/);
+  assert.equal(await readFile(lock, "utf8"), "another-consumer", "a live foreign lock is never removed");
+});
+
+test("unlock only removes the lock it took, for lease and consumer locks alike", async () => {
+  const q = new LocalQueue(await tmp());
+  await mkdir(join(q.dir, "locks"), { recursive: true });
+  const p = join(q.dir, "locks", "x.lock");
+  const unlock = await q.fileLock(p, "test lock");
+  await rm(p);
+  await writeFile(p, "new-holder-token");
+  await unlock();
+  assert.equal(await readFile(p, "utf8"), "new-holder-token", "the old holder cannot delete the new lock");
+});
+
+test("a stale lock is broken only if it is still the file that was seen, and only under the breaker", async () => {
+  const q = new LocalQueue(await tmp(), { lockStaleMs: 20, lockWaitMs: 200 });
+  await mkdir(join(q.dir, "locks"), { recursive: true });
+  const p = join(q.dir, "locks", "y.lock");
+  await writeFile(p, "dead");
+  const s0 = await stat(p, { bigint: true });
+  const seen = { ino: s0.ino, mtimeNs: s0.mtimeNs };
+  await new Promise((r) => setTimeout(r, 40));
+  // The stale lock was replaced by a fresh one before the breaker looked again.
+  await rm(p);
+  await writeFile(p, "fresh-holder");
+  await q.breakStale(p, seen);
+  assert.equal(await readFile(p, "utf8"), "fresh-holder", "a fresh lock that replaced the stale one is never removed");
+  assert.equal(existsSync(p + ".breaker"), false, "breaker always released");
+  // A live breaker holds everyone else off, even from a stale lock.
+  await new Promise((r) => setTimeout(r, 40));
+  const s1 = await stat(p, { bigint: true });
+  await writeFile(p + ".breaker", "someone-breaking");
+  await q.breakStale(p, { ino: s1.ino, mtimeNs: s1.mtimeNs });
+  assert.equal(existsSync(p), true, "no break while another breaker is active");
+  // A crashed breaker (stale) does not wedge the lock forever.
+  await new Promise((r) => setTimeout(r, 40));
+  const unlock = await q.fileLock(p, "test lock");
+  assert.equal(existsSync(p), true);
+  await unlock();
+  assert.equal(existsSync(p), false);
+  assert.equal(existsSync(p + ".breaker"), false);
 });
 
 test("unreadable lease file fails closed", async () => {

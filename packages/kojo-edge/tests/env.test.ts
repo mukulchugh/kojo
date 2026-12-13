@@ -30,3 +30,25 @@ test("the kojo binary gets the same minimal env", async () => {
   const passed = new KojoBin({ bin: "sh", env: { ...process.env, [NAME]: secret }, envPassthrough: [NAME] });
   assert.equal((await passed.run(["-c", "printf '%s' \"$" + NAME + "\""])).stdout, secret);
 });
+
+test("relay and signing secret names are refused in envPassthrough", async () => {
+  const req = { slot: "queue" as const, op: "x", payload: {} };
+  const env = { ...process.env };
+  for (const name of ["KOJO_RELAY_SECRET", "MY_SIGNING_KEY", "GH_WEBHOOK_SECRET", "HMAC_KEY"]) {
+    await assert.rejects(runCommand("true", req, { env, envPassthrough: [name] }), /relay or signing secret/, name);
+  }
+  await assert.rejects(runCommand("true", req, { env, envPassthrough: ["CUSTOM_ONE"], protectedEnv: ["CUSTOM_ONE"] }), /relay or signing secret/);
+  await assert.rejects(
+    callAdapter("queue", { kind: "custom", command: "true", options: { envPassthrough: ["KOJO_RELAY_SECRET"] } }, "x", {}, { env }),
+    /relay or signing secret/,
+    "from adapters.<slot>.options.envPassthrough",
+  );
+  await assert.rejects(
+    callAdapter("queue", { kind: "custom", command: "true", options: { envPassthrough: ["SIGN_WITH"], signingSecretEnv: "SIGN_WITH" } }, "x", {}, { env }),
+    /relay or signing secret/,
+    "the adapter's own signingSecretEnv",
+  );
+  assert.throws(() => new KojoBin({ bin: "sh", envPassthrough: ["KOJO_RELAY_SECRET"] }), /relay or signing secret/);
+  assert.throws(() => new KojoBin({ bin: "sh", envPassthrough: ["TOKEN_X"], protectedEnv: ["TOKEN_X"] }), /relay or signing secret/);
+  assert.equal(await runCommand(echo, req, { env: { ...process.env, [NAME]: "v" }, envPassthrough: [NAME] }), "v|path|home", "ordinary names still pass");
+});

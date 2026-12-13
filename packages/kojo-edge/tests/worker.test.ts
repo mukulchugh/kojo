@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { LocalQueue } from "../src/queue.ts";
 import type { BranchLease } from "../src/types.ts";
-import { createRuntime, EndpointRuntime, ManualRuntime, parseWorkerJob, runLoop, runOnce, type RuntimeClient, type WorkerConfig } from "../src/worker.ts";
+import { createRuntime, EndpointRuntime, workerHolder, ManualRuntime, parseWorkerJob, runLoop, runOnce, type RuntimeClient, type WorkerConfig } from "../src/worker.ts";
 import { StubKojo, tmp } from "./helpers.ts";
 
 const msg = (over: Record<string, unknown> = {}) => ({
@@ -219,4 +219,34 @@ test("lease lost while gates run: no dispatch", async () => {
   assert.match(r.kind === "error" ? r.error : "", /lost before dispatch/);
   assert.equal(rt.jobs.length, 0);
   assert.equal(await q.holdsLease("kojo/ABC-1-thing", "thief", 1000), true, "the other holder's lease is untouched");
+});
+
+test("fallback re-acquire before dispatch renews expiresAt to now + ttl", async () => {
+  const { q, rt, cfg } = await setup();
+  let late = false;
+  const kojo = new StubKojo();
+  kojo.check = async () => {
+    late = true;
+    return { ok: true, code: 0, lines: [], fixes: [] };
+  };
+  const seen: BranchLease[] = [];
+  const noHolds = Object.assign(Object.create(q) as LocalQueue, {
+    holdsLease: undefined,
+    acquireLease: async (l: BranchLease, t: number) => {
+      seen.push(l);
+      return q.acquireLease(l, t);
+    },
+  });
+  await q.publish("kojo.jobs", msg());
+  const r = await runOnce({ ...cfg, queue: noHolds, kojo, leaseTtlSec: 600, now: () => (late ? 1400 : 1000) });
+  assert.equal(r.kind, "dispatched");
+  assert.equal(rt.jobs.length, 1);
+  assert.deepEqual(seen.map((l) => [l.acquiredAt, l.expiresAt]), [[1000, 1600], [1400, 2000]], "the renewed lease lasts a full ttl from the renewal");
+});
+
+test("workerHolder is unique per call and carries host, pid and a random id", () => {
+  const a = workerHolder("h", 42);
+  const b = workerHolder("h", 42);
+  assert.match(a, /^edge-h-42-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+  assert.notEqual(a, b);
 });

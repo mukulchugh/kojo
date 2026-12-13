@@ -7,8 +7,8 @@
  * The edge adds <dir>/cursors/<topic>.<consumer> (byte offset) and <dir>/locks/ for consuming;
  * kojo-core ignores both. Any other kind goes through its command or webhook (no vendor code).
  */
-import { randomUUID } from "node:crypto";
-import { appendFile, mkdir, open, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { appendFile, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { AdapterError, callAdapter, hasEndpoint, type CallOptions } from "./adapter.ts";
 import { leaseExpired, parseBranchLease, type AdapterSlot, type BranchLease } from "./types.ts";
@@ -31,11 +31,47 @@ export function assertTopic(topic: string): void {
   if (!TOPIC_RE.test(topic)) throw new AdapterError("bad topic name " + topic);
 }
 
-/** Same mapping as LocalQueue::lease_path: keep ASCII alphanumerics, '-' and '.', else '_'. */
+/**
+ * Same name as LocalQueue::lease_path: the sanitized branch (ASCII alphanumerics, '-' and '.',
+ * else '_'), then '-' and the first 12 hex of the SHA-256 of the real branch name, so branches
+ * that sanitize alike ("a/b", "a_b") never share a lease.
+ */
 export function leaseFileName(branch: string): string {
   let s = "";
   for (const c of branch) s += /^[A-Za-z0-9.-]$/.test(c) ? c : "_";
-  return s + ".json";
+  return s + "-" + createHash("sha256").update(branch).digest("hex").slice(0, 12) + ".json";
+}
+
+/** Identity of a lock file at one moment: inode and mtime, both exact (bigint). */
+interface Stamp {
+  ino: bigint;
+  mtimeNs: bigint;
+}
+
+async function stampOf(p: string): Promise<Stamp | undefined> {
+  try {
+    const s = await stat(p, { bigint: true });
+    return { ino: s.ino, mtimeNs: s.mtimeNs };
+  } catch {
+    return undefined;
+  }
+}
+
+function sameStamp(a: Stamp | undefined, b: Stamp | undefined): boolean {
+  return a !== undefined && b !== undefined && a.ino === b.ino && a.mtimeNs === b.mtimeNs;
+}
+
+function ageMs(s: Stamp): number {
+  return Date.now() - Number(s.mtimeNs / 1_000_000n);
+}
+
+/** Remove `p` only while it still holds `token`. */
+async function removeIfToken(p: string, token: string): Promise<void> {
+  try {
+    if ((await readFile(p, "utf8")).trim() === token) await rm(p, { force: true });
+  } catch {
+    /* already gone */
+  }
 }
 
 function isErrno(e: unknown, code: string): boolean {
@@ -66,41 +102,57 @@ export class LocalQueue implements QueueClient {
   }
 
   /**
-   * Per-branch lock at <lease>.lock, the same path kojo-core's LocalQueue uses, so the Rust and
-   * TypeScript queues exclude each other. The lock file holds a random token; unlock removes it
-   * only when the token is still ours, so a lock broken as stale and retaken is never deleted by
-   * its old holder.
+   * A lock file created with O_EXCL that holds a random token. Unlock removes it only while the
+   * token is still ours, so a lock broken as stale and retaken is never deleted by its old holder.
+   * A lock older than lockStaleMs is from a crashed holder. It is broken only while holding a
+   * short-lived `<lock>.breaker` mutex (also O_EXCL), and only if its inode and mtime still match
+   * what was seen as stale, so a fresh lock that replaced it is never removed.
    */
-  private async leaseLock(leaseFile: string): Promise<() => Promise<void>> {
-    const lp = leaseFile + ".lock";
+  /** @internal Exposed for tests. */
+  async fileLock(lp: string, what: string): Promise<() => Promise<void>> {
     const token = randomUUID();
     const deadline = Date.now() + this.lockWaitMs;
     for (;;) {
       try {
         await writeFile(lp, token, { flag: "wx" });
-        return async () => {
-          try {
-            if ((await readFile(lp, "utf8")).trim() === token) await rm(lp, { force: true });
-          } catch {
-            /* already gone */
-          }
-        };
+        return () => removeIfToken(lp, token);
       } catch (e) {
         if (!isErrno(e, "EEXIST")) throw e;
       }
-      try {
-        const s = await stat(lp);
-        if (Date.now() - s.mtimeMs > this.lockStaleMs) {
-          const aside = lp + "." + randomUUID() + ".stale";
-          await rename(lp, aside).then(() => rm(aside, { force: true }), () => undefined);
-          continue;
-        }
-      } catch {
+      const seen = await stampOf(lp);
+      if (seen === undefined) continue; // released between the create and the stat
+      if (ageMs(seen) > this.lockStaleMs) {
+        await this.breakStale(lp, seen);
         continue;
       }
-      if (Date.now() > deadline) throw new AdapterError("lease lock " + lp + " is busy");
+      if (Date.now() > deadline) throw new AdapterError(what + " " + lp + " is busy");
       await new Promise((r) => setTimeout(r, 2 + Math.floor(Math.random() * 5)));
     }
+  }
+
+  /** @internal Exposed for tests. */
+  async breakStale(lp: string, seen: Stamp): Promise<void> {
+    const bp = lp + ".breaker";
+    const btoken = randomUUID();
+    try {
+      await writeFile(bp, btoken, { flag: "wx" });
+    } catch (e) {
+      if (!isErrno(e, "EEXIST")) throw e;
+      // Someone is breaking it. If that breaker crashed, clear it the same careful way.
+      const b = await stampOf(bp);
+      if (b !== undefined && ageMs(b) > this.lockStaleMs && sameStamp(await stampOf(bp), b)) await rm(bp, { force: true });
+      return;
+    }
+    try {
+      if (sameStamp(await stampOf(lp), seen)) await rm(lp, { force: true });
+    } finally {
+      await removeIfToken(bp, btoken);
+    }
+  }
+
+  /** Per-branch lock at <lease>.lock, the same path kojo-core's LocalQueue uses. */
+  private leaseLock(leaseFile: string): Promise<() => Promise<void>> {
+    return this.fileLock(leaseFile + ".lock", "lease lock");
   }
 
   private async readLease(p: string): Promise<BranchLease | undefined> {
@@ -179,27 +231,11 @@ export class LocalQueue implements QueueClient {
     }
   }
 
+  /** Consumer lock for one topic and consumer: the same token and breaker protocol. */
   private async lock(name: string): Promise<() => Promise<void>> {
     const d = join(this.dir, "locks");
     await mkdir(d, { recursive: true });
-    const p = join(d, name + ".lock");
-    for (let i = 0; i < 200; i++) {
-      try {
-        const fh = await open(p, "wx");
-        await fh.close();
-        return () => rm(p, { force: true });
-      } catch (e) {
-        if (!isErrno(e, "EEXIST")) throw e;
-        try {
-          const s = await stat(p);
-          if (Date.now() - s.mtimeMs > this.lockStaleMs) await rm(p, { force: true });
-        } catch {
-          /* raced with the holder releasing it */
-        }
-        await new Promise((r) => setTimeout(r, 10));
-      }
-    }
-    throw new AdapterError("could not lock " + name + " (another consumer holds it)");
+    return this.fileLock(join(d, name + ".lock"), "consumer lock");
   }
 
   async next(topic: string, consumer = "default"): Promise<unknown> {

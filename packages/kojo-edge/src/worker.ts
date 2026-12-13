@@ -4,12 +4,22 @@
  * the runtime adapter only when every gate passed, release the lease. Any error fails closed
  * (no dispatch). There is no merge code path anywhere in the edge.
  */
+import { randomUUID } from "node:crypto";
+import { hostname } from "node:os";
 import { callAdapter, hasEndpoint, type CallOptions } from "./adapter.ts";
 import { guardVerifyReport, toVerdict, type KojoLike } from "./kojo-bin.ts";
 import type { QueueClient } from "./queue.ts";
 import { parseStationJob, type Actor, type AdapterSlot, type BranchLease, type GateVerdict, type StationJob } from "./types.ts";
 
 /** A job message on the queue (bare, or as the payload of a relay Envelope). */
+/**
+ * A lease holder id that is unique per worker process start: host, pid and a random id, so a
+ * recycled pid on the same host never looks like the worker that held an old lease.
+ */
+export function workerHolder(host: string = hostname(), pid: number = process.pid): string {
+  return "edge-" + host + "-" + String(pid) + "-" + randomUUID();
+}
+
 export interface WorkerJob {
   job: StationJob;
   branch: string;
@@ -195,7 +205,7 @@ export async function runOnce(cfg: WorkerConfig): Promise<RunOnceResult> {
     if (late) return { kind: "stopped", reason: late };
     // Gates can take minutes: confirm the lease is still ours right before dispatch.
     const t = (cfg.now ?? nowSec)();
-    const still = q.holdsLease ? await q.holdsLease(wj.branch, cfg.holder, t) : await q.acquireLease({ ...lease, acquiredAt: t }, t);
+    const still = q.holdsLease ? await q.holdsLease(wj.branch, cfg.holder, t) : await q.acquireLease({ ...lease, acquiredAt: t, expiresAt: t + (cfg.leaseTtlSec ?? 1800) }, t);
     if (!still) {
       const error = "lease on " + wj.branch + " was lost before dispatch";
       await q.publish(dead, { reason: error, message: wj }).catch(() => undefined);

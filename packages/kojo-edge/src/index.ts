@@ -7,6 +7,7 @@ import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { loadEdgeConfig } from "./config.ts";
 import { KojoBin } from "./kojo-bin.ts";
+import { assertSlotsSafe, protectedEnvOf } from "./adapter.ts";
 import { createQueue, localQueueDir } from "./queue.ts";
 import { FileDedup, MemoryDedup } from "./relay.ts";
 import { createEdgeServer } from "./server.ts";
@@ -24,7 +25,7 @@ export * from "./server.ts";
 export * from "./config.ts";
 
 const USAGE = [
-  "kojo-edge serve       [--repo-root DIR] [--port 8787] [--host 127.0.0.1] [--secret-env KOJO_RELAY_SECRET] [--signature-header x-kojo-signature]",
+  "kojo-edge serve       [--repo-root DIR] [--port 8787] [--host 127.0.0.1] [--secret-env KOJO_RELAY_SECRET] [--signature-header x-kojo-signature] [--replay-window 300]",
   "kojo-edge worker      [--repo-root DIR] [--once] [--interval 2000] [--topic kojo.jobs] [--allow-unpinned]",
   "kojo-edge check-ready --snapshot FILE|- --sha SHA [--base B] [--flagged] [--verdicts FILE] [--critic-sha S] [--witness-sha S] [--sentinel-sha S]",
 ].join("\n");
@@ -45,6 +46,7 @@ export async function main(argv: string[]): Promise<number> {
       host: { type: "string", default: "127.0.0.1" },
       "secret-env": { type: "string", default: "KOJO_RELAY_SECRET" },
       "signature-header": { type: "string", default: "x-kojo-signature" },
+      "replay-window": { type: "string", default: "300" },
       once: { type: "boolean", default: false },
       interval: { type: "string", default: "2000" },
       topic: { type: "string", default: "kojo.jobs" },
@@ -105,10 +107,17 @@ export async function main(argv: string[]): Promise<number> {
     return 2;
   }
   const cfg = await loadEdgeConfig(repoRoot, kojo);
-  const queue = createQueue(cfg.adapters.queue, repoRoot);
+  // The relay secret's name and every slot's signingSecretEnv never reach a child process,
+  // whichever slot names them. Checked once here, and again on every call through CallOptions.
+  const protectedEnv = protectedEnvOf(cfg.adapters, values["secret-env"]);
+  assertSlotsSafe(cfg.adapters, protectedEnv);
+  const callOpts = { protectedEnv };
+  const replayWindowSec = Number.parseInt(values["replay-window"], 10);
+  if (!Number.isFinite(replayWindowSec) || replayWindowSec <= 0) throw new Error("--replay-window must be a positive number of seconds");
+  const queue = createQueue(cfg.adapters.queue, repoRoot, callOpts);
 
   if (cmd === "serve") {
-    const dedup = queue.kind === "local" ? new FileDedup(resolve(localQueueDir(cfg.adapters.queue, repoRoot), "dedup")) : new MemoryDedup();
+    const dedup = queue.kind === "local" ? new FileDedup(resolve(localQueueDir(cfg.adapters.queue, repoRoot), "dedup"), { replayWindowSec }) : new MemoryDedup(undefined, undefined, { replayWindowSec });
     const server = createEdgeServer({
       queue,
       kojo,
@@ -116,6 +125,7 @@ export async function main(argv: string[]): Promise<number> {
       relay: {
         secret: process.env[values["secret-env"]],
         signatureHeader: values["signature-header"].toLowerCase(),
+        replayWindowSec,
         dedup,
         queue,
       },
@@ -130,7 +140,7 @@ export async function main(argv: string[]): Promise<number> {
   const wcfg = {
     queue,
     kojo,
-    runtime: createRuntime(cfg.adapters.runtime, queue),
+    runtime: createRuntime(cfg.adapters.runtime, queue, callOpts),
     repoRoot,
     holder: workerHolder(),
     topic: values.topic,

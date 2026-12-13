@@ -235,6 +235,9 @@ export function parseBranchLease(x: unknown): BranchLease {
   ) {
     throw new Error("BranchLease has missing or mistyped fields");
   }
+  if (!Number.isFinite(acquiredAt) || !Number.isFinite(expiresAt)) {
+    throw new Error("BranchLease times must be finite numbers");
+  }
   return { branch, workItemId, holder, baseSha, acquiredAt, expiresAt };
 }
 

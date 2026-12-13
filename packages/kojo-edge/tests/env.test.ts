@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { callAdapter, minimalEnv, runCommand } from "../src/adapter.ts";
+import { assertSlotsSafe, callAdapter, minimalEnv, protectedEnvOf, runCommand } from "../src/adapter.ts";
+import { createQueue } from "../src/queue.ts";
+import { createTracker } from "../src/sync.ts";
+import { createRuntime } from "../src/worker.ts";
+import type { AdapterSlot } from "../src/types.ts";
 import { KojoBin } from "../src/kojo-bin.ts";
 import { testSecret } from "./helpers.ts";
 
@@ -51,4 +55,33 @@ test("relay and signing secret names are refused in envPassthrough", async () =>
   assert.throws(() => new KojoBin({ bin: "sh", envPassthrough: ["KOJO_RELAY_SECRET"] }), /relay or signing secret/);
   assert.throws(() => new KojoBin({ bin: "sh", envPassthrough: ["TOKEN_X"], protectedEnv: ["TOKEN_X"] }), /relay or signing secret/);
   assert.equal(await runCommand(echo, req, { env: { ...process.env, [NAME]: "v" }, envPassthrough: [NAME] }), "v|path|home", "ordinary names still pass");
+});
+
+test("protectedEnv flows through CallOptions into createQueue, createRuntime and createTracker", async () => {
+  const env = { ...process.env, HOOK_NAME: "v" };
+  const ref: AdapterSlot = { kind: "custom", command: "true", options: { envPassthrough: ["HOOK_NAME"] } };
+  const opts = { env, protectedEnv: ["HOOK_NAME"] };
+  const q = createQueue(ref, "/nonexistent", opts);
+  await assert.rejects(q.stopped(), /relay or signing secret/, "queue");
+  const rt = createRuntime(ref, q, opts);
+  await assert.rejects(rt.dispatch({ station: "maker", workItemId: "A-1", sha: "a".repeat(40), freshContext: false }), /relay or signing secret/, "runtime");
+  const tr = createTracker(ref, "/nonexistent", opts);
+  await assert.rejects(tr.post("A-1", "x"), /relay or signing secret/, "tracker");
+  // Without the protected name the same call is fine, so the refusal comes from protectedEnv.
+  const open = createQueue({ ...ref, command: "echo '{\"ok\":true,\"result\":true}'" }, "/nonexistent", { env });
+  assert.equal(await open.stopped(), true);
+});
+
+test("protectedEnvOf collects --secret-env and every slot's signingSecretEnv, and startup refuses them", () => {
+  const adapters: Record<string, AdapterSlot> = {
+    queue: { kind: "custom", command: "true", options: { envPassthrough: ["B_SIGN_VALUE"] } },
+    tracker: { kind: "custom", webhook: "https://hooks.example.com/t", options: { signingSecretEnv: "B_SIGN_VALUE" } },
+    runtime: { kind: "manual" },
+  };
+  assert.deepEqual(protectedEnvOf(adapters, "MY_HOOK_TOKEN").sort(), ["B_SIGN_VALUE", "MY_HOOK_TOKEN"]);
+  assert.throws(() => assertSlotsSafe(adapters, protectedEnvOf(adapters, "MY_HOOK_TOKEN")), /adapters\.queue: .*B_SIGN_VALUE/);
+  adapters["queue"] = { kind: "custom", command: "true", options: { envPassthrough: ["MY_HOOK_TOKEN"] } };
+  assert.throws(() => assertSlotsSafe(adapters, protectedEnvOf(adapters, "MY_HOOK_TOKEN")), /MY_HOOK_TOKEN/);
+  adapters["queue"] = { kind: "custom", command: "true", options: { envPassthrough: ["PLAIN_NAME"] } };
+  assert.doesNotThrow(() => assertSlotsSafe(adapters, protectedEnvOf(adapters, "MY_HOOK_TOKEN")));
 });

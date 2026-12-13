@@ -8,6 +8,7 @@
  * kojo-core ignores both. Any other kind goes through its command or webhook (no vendor code).
  */
 import { createHash, randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import { appendFile, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { AdapterError, callAdapter, hasEndpoint, type CallOptions } from "./adapter.ts";
@@ -61,6 +62,22 @@ function sameStamp(a: Stamp | undefined, b: Stamp | undefined): boolean {
   return a !== undefined && b !== undefined && a.ino === b.ino && a.mtimeNs === b.mtimeNs;
 }
 
+/** "<inode>-<mtime ns>": names one instance of a file (same as kojo-core's stamp_id). */
+function stampId(s: Stamp): string {
+  return String(s.ino) + "-" + String(s.mtimeNs);
+}
+
+/** Same name as LocalQueue::legacy_lease_path: the lease name used before the hash suffix. */
+export function legacyLeaseFileName(branch: string): string {
+  let s = "";
+  for (const c of branch) s += /^[A-Za-z0-9.-]$/.test(c) ? c : "_";
+  return s + ".json";
+}
+
+const BREAKER_CHAIN = 4;
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
 function ageMs(s: Stamp): number {
   return Date.now() - Number(s.mtimeNs / 1_000_000n);
 }
@@ -83,15 +100,22 @@ export class LocalQueue implements QueueClient {
   readonly dir: string;
   readonly lockStaleMs: number;
   readonly lockWaitMs: number;
+  /** @internal Tests widen the check-then-remove window to make races visible. 0 in real use. */
+  readonly racePauseMs: number;
 
-  constructor(dir: string, opts: { lockStaleMs?: number; lockWaitMs?: number } = {}) {
+  constructor(dir: string, opts: { lockStaleMs?: number; lockWaitMs?: number; racePauseMs?: number } = {}) {
     this.dir = resolve(dir);
     this.lockStaleMs = opts.lockStaleMs ?? 30000;
     this.lockWaitMs = opts.lockWaitMs ?? 10000;
+    this.racePauseMs = opts.racePauseMs ?? 0;
   }
 
   leasePath(branch: string): string {
     return join(this.dir, "leases", leaseFileName(branch));
+  }
+
+  legacyLeasePath(branch: string): string {
+    return join(this.dir, "leases", legacyLeaseFileName(branch));
   }
 
   async publish(topic: string, payload: unknown): Promise<void> {
@@ -104,14 +128,14 @@ export class LocalQueue implements QueueClient {
   /**
    * A lock file created with O_EXCL that holds a random token. Unlock removes it only while the
    * token is still ours, so a lock broken as stale and retaken is never deleted by its old holder.
-   * A lock older than lockStaleMs is from a crashed holder. It is broken only while holding a
-   * short-lived `<lock>.breaker` mutex (also O_EXCL), and only if its inode and mtime still match
-   * what was seen as stale, so a fresh lock that replaced it is never removed.
+   * A lock older than lockStaleMs is from a crashed holder; breakStale removes it. Waits back off
+   * (2 ms doubling to 50 ms) and give up at lockWaitMs, also while another breaker is at work.
    */
   /** @internal Exposed for tests. */
   async fileLock(lp: string, what: string): Promise<() => Promise<void>> {
     const token = randomUUID();
     const deadline = Date.now() + this.lockWaitMs;
+    let pause = 2;
     for (;;) {
       try {
         await writeFile(lp, token, { flag: "wx" });
@@ -121,32 +145,51 @@ export class LocalQueue implements QueueClient {
       }
       const seen = await stampOf(lp);
       if (seen === undefined) continue; // released between the create and the stat
-      if (ageMs(seen) > this.lockStaleMs) {
-        await this.breakStale(lp, seen);
-        continue;
-      }
-      if (Date.now() > deadline) throw new AdapterError(what + " " + lp + " is busy");
-      await new Promise((r) => setTimeout(r, 2 + Math.floor(Math.random() * 5)));
+      if (ageMs(seen) > this.lockStaleMs && (await this.breakStale(lp, seen))) continue;
+      if (Date.now() >= deadline) throw new AdapterError(what + " " + lp + " is busy");
+      await sleep(Math.min(pause, Math.max(1, deadline - Date.now())));
+      pause = Math.min(pause * 2, 50);
     }
   }
 
-  /** @internal Exposed for tests. */
-  async breakStale(lp: string, seen: Stamp): Promise<void> {
-    const bp = lp + ".breaker";
-    const btoken = randomUUID();
-    try {
-      await writeFile(bp, btoken, { flag: "wx" });
-    } catch (e) {
-      if (!isErrno(e, "EEXIST")) throw e;
-      // Someone is breaking it. If that breaker crashed, clear it the same careful way.
-      const b = await stampOf(bp);
-      if (b !== undefined && ageMs(b) > this.lockStaleMs && sameStamp(await stampOf(bp), b)) await rm(bp, { force: true });
-      return;
-    }
-    try {
-      if (sameStamp(await stampOf(lp), seen)) await rm(lp, { force: true });
-    } finally {
-      await removeIfToken(bp, btoken);
+  /**
+   * Break the stale lock `seen` while holding its own breaker, "<lock>.breaker.<ino>-<mtime ns>".
+   * That name belongs to this one lock instance, so a breaker is never deleted by path while it
+   * guards a live lock. A crashed (stale) breaker is passed by taking
+   * "<breaker>.next.<its ino>-<mtime ns>", up to BREAKER_CHAIN links. The lock is removed only if
+   * its inode and mtime still match what was seen. Same protocol and names as kojo-core.
+   * True when the caller should retry at once, false when it should back off.
+   * @internal Exposed for tests.
+   */
+  async breakStale(lp: string, seen: Stamp): Promise<boolean> {
+    const chain = [lp + ".breaker." + stampId(seen)];
+    for (;;) {
+      const bp = chain[chain.length - 1]!;
+      const btoken = randomUUID();
+      try {
+        await writeFile(bp, btoken, { flag: "wx" });
+      } catch (e) {
+        if (!isErrno(e, "EEXIST")) return false;
+        if (!sameStamp(await stampOf(lp), seen)) return true; // already broken or replaced
+        const b = await stampOf(bp);
+        if (b === undefined) return true;
+        if (ageMs(b) > this.lockStaleMs && chain.length < BREAKER_CHAIN) {
+          chain.push(bp + ".next." + stampId(b));
+          continue;
+        }
+        return false; // a live breaker is at work
+      }
+      try {
+        if (sameStamp(await stampOf(lp), seen)) {
+          if (this.racePauseMs > 0) await sleep(this.racePauseMs);
+          await rm(lp, { force: true });
+        }
+        // This lock instance is gone, so no one can need its breakers again.
+        for (const older of chain.slice(0, -1)) await rm(older, { force: true });
+      } finally {
+        await removeIfToken(bp, btoken);
+      }
+      return true;
     }
   }
 
@@ -178,6 +221,13 @@ export class LocalQueue implements QueueClient {
     try {
       const cur = await this.readLease(p);
       if (cur && cur.holder !== lease.holder && !leaseExpired(cur, nowSec)) return false;
+      // A lease written under the old (unhashed) name still counts until it expires.
+      const legacy = this.legacyLeasePath(lease.branch);
+      const old = await this.readLease(legacy);
+      if (old && old.branch === lease.branch) {
+        if (old.holder !== lease.holder && !leaseExpired(old, nowSec)) return false;
+        await rm(legacy, { force: true });
+      }
       const tmpFile = p + "." + String(process.pid) + "." + randomUUID() + ".tmp";
       await writeFile(tmpFile, JSON.stringify(lease), { flag: "wx" });
       await rename(tmpFile, p);
@@ -191,13 +241,21 @@ export class LocalQueue implements QueueClient {
   /** Delete only our own lease, under the same lock. */
   async releaseLease(branch: string, holder: string): Promise<void> {
     const p = this.leasePath(branch);
-    try {
-      await stat(p);
-    } catch {
-      return;
-    }
+    const legacy = this.legacyLeasePath(branch);
+    if (!existsSync(p) && !existsSync(legacy)) return;
+    await mkdir(join(this.dir, "leases"), { recursive: true });
     const unlock = await this.leaseLock(p);
     try {
+      let old: BranchLease | undefined;
+      try {
+        old = await this.readLease(legacy);
+      } catch {
+        old = undefined;
+      }
+      if (old && old.branch === branch) {
+        if (old.holder !== holder) throw new AdapterError("lease on " + branch + " is held by " + old.holder);
+        await rm(legacy, { force: true });
+      }
       let cur: BranchLease | undefined;
       try {
         cur = await this.readLease(p);

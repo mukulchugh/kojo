@@ -84,7 +84,22 @@ export interface DedupStore {
  * window in the past can arrive up to one window late, so an entry stays for at least two
  * windows (default 2 x 300 s). The size cap may only evict entries older than that.
  */
-export const DEFAULT_PROTECT_MS = 2 * 300 * 1000;
+export const DEFAULT_REPLAY_WINDOW_SEC = 300;
+
+/** How long an id must stay remembered: two replay windows (a stamp can be a window early or late). */
+export function protectMsFor(replayWindowSec: number): number {
+  return 2 * replayWindowSec * 1000;
+}
+
+export const DEFAULT_PROTECT_MS = protectMsFor(DEFAULT_REPLAY_WINDOW_SEC);
+
+/** An explicit protect time in ms, or the replay window in seconds it derives from. */
+export type Protect = number | { replayWindowSec: number };
+
+function protectOf(p: Protect | undefined): number {
+  if (p === undefined) return DEFAULT_PROTECT_MS;
+  return typeof p === "number" ? p : protectMsFor(p.replayWindowSec);
+}
 
 /** In-memory dedup with a TTL and a size cap that never evicts an entry still inside the window. */
 export class MemoryDedup implements DedupStore {
@@ -93,10 +108,10 @@ export class MemoryDedup implements DedupStore {
   readonly max: number;
   readonly protectMs: number;
 
-  constructor(ttlMs = 24 * 3600 * 1000, max = 10000, protectMs = DEFAULT_PROTECT_MS) {
+  constructor(ttlMs = 24 * 3600 * 1000, max = 10000, protect?: Protect) {
     this.ttlMs = ttlMs;
     this.max = max;
-    this.protectMs = protectMs;
+    this.protectMs = protectOf(protect);
   }
 
   async seen(id: string): Promise<boolean> {
@@ -130,11 +145,11 @@ export class FileDedup implements DedupStore {
   readonly protectMs: number;
   private writes = 0;
 
-  constructor(dir: string, opts: { ttlMs?: number; max?: number; protectMs?: number } = {}) {
+  constructor(dir: string, opts: { ttlMs?: number; max?: number; protectMs?: number; replayWindowSec?: number } = {}) {
     this.dir = dir;
     this.ttlMs = opts.ttlMs ?? 24 * 3600 * 1000;
     this.max = opts.max ?? 10000;
-    this.protectMs = opts.protectMs ?? DEFAULT_PROTECT_MS;
+    this.protectMs = opts.protectMs ?? protectOf(opts.replayWindowSec === undefined ? undefined : { replayWindowSec: opts.replayWindowSec });
   }
 
   private path(id: string): string {

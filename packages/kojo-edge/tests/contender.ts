@@ -2,9 +2,9 @@
 import { existsSync, writeFileSync } from "node:fs";
 import { LocalQueue } from "../src/queue.ts";
 
-const [dir, holder, go] = process.argv.slice(2);
-if (!dir || !holder || !go) throw new Error("usage: contender DIR HOLDER GOFILE");
-const q = new LocalQueue(dir);
+const [dir, holder, go, pause] = process.argv.slice(2);
+if (!dir || !holder || !go) throw new Error("usage: contender DIR HOLDER GOFILE [PAUSE_MS]");
+const q = new LocalQueue(dir, { racePauseMs: Number(pause ?? "0") });
 writeFileSync(go + "." + holder + ".ready", "");
 while (!existsSync(go)) {
   /* spin: all contenders start together */

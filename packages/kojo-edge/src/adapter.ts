@@ -45,12 +45,36 @@ export function assertPassthrough(names: readonly string[], protectedEnv: readon
 }
 
 /** Names from adapters.<slot>.options.envPassthrough (strings only). Throws on a secret name. */
-export function passthroughOf(ref: AdapterSlot | undefined): string[] {
+export function passthroughOf(ref: AdapterSlot | undefined, protectedEnv: readonly string[] = []): string[] {
   const v = ref?.options?.["envPassthrough"];
   const names = Array.isArray(v) ? v.filter((x): x is string => typeof x === "string" && /^[A-Za-z_][A-Za-z0-9_]*$/.test(x)) : [];
   const signing = ref?.options?.["signingSecretEnv"];
-  assertPassthrough(names, typeof signing === "string" ? [signing] : []);
+  assertPassthrough(names, [...(typeof signing === "string" ? [signing] : []), ...protectedEnv]);
   return names;
+}
+
+/**
+ * Every env name that must never reach a child: the relay secret's name and every slot's
+ * signingSecretEnv. One slot's signing secret is refused in all slots, not only its own.
+ */
+export function protectedEnvOf(adapters: Readonly<Record<string, AdapterSlot | undefined>>, secretEnv: string): string[] {
+  const out = new Set<string>([secretEnv]);
+  for (const ref of Object.values(adapters)) {
+    const s = ref?.options?.["signingSecretEnv"];
+    if (typeof s === "string" && s.length > 0) out.add(s);
+  }
+  return [...out];
+}
+
+/** Startup check: no slot's envPassthrough may name a protected secret. Throws before anything runs. */
+export function assertSlotsSafe(adapters: Readonly<Record<string, AdapterSlot | undefined>>, protectedEnv: readonly string[]): void {
+  for (const [slot, ref] of Object.entries(adapters)) {
+    try {
+      passthroughOf(ref, protectedEnv);
+    } catch (e) {
+      throw new AdapterError("adapters." + slot + ": " + (e as Error).message);
+    }
+  }
 }
 
 export interface CallOptions {
@@ -183,7 +207,7 @@ export async function callAdapter(
 ): Promise<unknown> {
   const req: AdapterRequest = { slot, op, payload };
   if (ref.command) {
-    return runCommand(ref.command, req, { ...opts, envPassthrough: [...(opts.envPassthrough ?? []), ...passthroughOf(ref)] });
+    return runCommand(ref.command, req, { ...opts, envPassthrough: [...(opts.envPassthrough ?? []), ...passthroughOf(ref, opts.protectedEnv ?? [])] });
   }
   if (ref.webhook) return callWebhook(ref.webhook, req, ref, opts);
   return Promise.reject(

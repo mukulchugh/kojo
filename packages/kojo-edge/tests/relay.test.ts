@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { LocalQueue } from "../src/queue.ts";
-import { dedupKey, FileDedup, handleWebhook, MemoryDedup, normalize, sign, signEvent, topicSegment, verifySignature, type Headers, type RelayConfig } from "../src/relay.ts";
+import { DEFAULT_PROTECT_MS, protectMsFor, dedupKey, FileDedup, handleWebhook, MemoryDedup, normalize, sign, signEvent, topicSegment, verifySignature, type Headers, type RelayConfig } from "../src/relay.ts";
 import { testSecret, tmp } from "./helpers.ts";
 
 test("HMAC: valid signature verifies, everything else is refused", () => {
@@ -243,4 +243,20 @@ test("handleWebhook: custom signature header, and a failed publish can be retrie
   assert.equal((await handleWebhook(flaky, "vcs", h, body)).status, 502);
   fail = false;
   assert.equal((await handleWebhook(flaky, "vcs", h, body)).status, 202, "dedup forgot the failed id");
+});
+
+test("protectMs is two replay windows, derived from replayWindowSec", async () => {
+  assert.equal(protectMsFor(300), 600000);
+  assert.equal(DEFAULT_PROTECT_MS, 600000);
+  assert.equal(protectMsFor(900), 1800000);
+  assert.equal(new MemoryDedup(undefined, undefined, { replayWindowSec: 900 }).protectMs, 1800000);
+  assert.equal(new MemoryDedup(undefined, undefined, { replayWindowSec: 30 }).protectMs, 60000);
+  assert.equal(new MemoryDedup().protectMs, 600000, "default window 300 s");
+  assert.equal(new FileDedup(join(await tmp(), "d"), { replayWindowSec: 900 }).protectMs, 1800000);
+  assert.equal(new FileDedup(join(await tmp(), "d")).protectMs, 600000);
+  assert.equal(new FileDedup(join(await tmp(), "d"), { replayWindowSec: 900, protectMs: 5 }).protectMs, 5, "an explicit protectMs wins");
+  // A wide window protects ids longer than the default would: the cap keeps a burst inside it.
+  const wide = new FileDedup(join(await tmp(), "d"), { max: 2, replayWindowSec: 900 });
+  for (const id of ["a", "b", "c", "d"]) await wide.seen(id);
+  for (const id of ["a", "b", "c", "d"]) assert.equal(await wide.seen(id), true, id + " still remembered");
 });

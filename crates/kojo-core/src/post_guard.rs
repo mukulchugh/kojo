@@ -23,6 +23,7 @@ const CONFIG_KEY: &str = "@gitdir/config";
 const MAX_FILES: usize = 5000;
 
 #[derive(Serialize, Deserialize, Default, Clone)]
+#[serde(default)]
 struct Snapshot {
     version: u32,
     root: String,
@@ -31,8 +32,22 @@ struct Snapshot {
     files: BTreeMap<String, Entry>,
     config: Vec<String>,
     globs: Vec<String>,
+    /// Every pid alive at the before step (to tell new processes apart).
     pids: Vec<u32>,
-    lingering: Vec<u32>,
+    /// (pid, start time) of processes an earlier step left running.
+    lingering: Vec<(u32, u64)>,
+    /// git ls-remote per configured remote: ref to object.
+    remotes: BTreeMap<String, BTreeMap<String, String>>,
+    /// Remotes ls-remote could not reach (timeout, network, auth).
+    remote_skipped: Vec<String>,
+    /// The per-step nonce, also kept in nonce-<id> (a second snapshot for the step is refused).
+    nonce: String,
+    /// The before step asked the owner; named holds the paths the command named. Recorded
+    /// before the command runs, so the command cannot turn itself into an ask afterwards.
+    asked: bool,
+    named: Vec<String>,
+    /// The record was rebuilt from HEAD after the state went missing: the next step asks.
+    reset: bool,
 }
 
 /// One path: its content hash read from disk (None when absent) and its index line ("TAG mode
@@ -52,6 +67,8 @@ pub struct After {
     pub restored: Vec<String>,
     /// Why the check could not decide or restore, or what it cannot undo (fails closed).
     pub problems: Vec<String>,
+    /// What it could not check (an unreachable remote). Printed, not failing.
+    pub warnings: Vec<String>,
 }
 
 impl After {
@@ -229,6 +246,7 @@ fn step_id(raw: &str) -> String {
         .and_then(|v| {
             v.get("tool_use_id")
                 .or_else(|| v.get("toolUseId"))
+                .or_else(|| v.get("generation_id"))
                 .and_then(Value::as_str)
                 .map(str::to_string)
         })
@@ -479,69 +497,303 @@ fn capture(root: &Path, globs: &[String], blobs: &Path) -> Snapshot {
         files,
         config: risky_config(root),
         globs: globs.to_vec(),
-        pids: procs::in_repo(root).into_iter().map(|p| p.pid).collect(),
-        lingering: Vec::new(),
+        pids: procs::all_pids(),
+        ..Snapshot::default()
     }
 }
 
 // ---------- processes (Linux /proc; elsewhere nothing is detected) ----------
 
 mod procs {
+    use std::collections::BTreeSet;
     use std::path::Path;
 
     pub struct Proc {
         pub pid: u32,
+        pub start: u64,
         pub comm: String,
-        pub idle_shell: bool,
     }
 
     #[cfg(target_os = "linux")]
-    pub fn in_repo(root: &Path) -> Vec<Proc> {
+    struct Raw {
+        pid: u32,
+        ppid: u32,
+        pgrp: u32,
+        sid: u32,
+        start: u64,
+        comm: String,
+        inside: bool,
+        idle_shell: bool,
+    }
+
+    /// (ppid, pgrp, sid, start time) from /proc/<pid>/stat.
+    #[cfg(target_os = "linux")]
+    fn stat(pid: u32) -> Option<(u32, u32, u32, u64)> {
+        let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let f: Vec<&str> = s.rsplit_once(')')?.1.split_whitespace().collect();
+        // A zombie (Z) or dead (X) process has exited; only its parent has not reaped it.
+        if matches!(f.first(), Some(&"Z") | Some(&"X")) {
+            return None;
+        }
+        Some((
+            f.get(1)?.parse().ok()?,
+            f.get(2)?.parse().ok()?,
+            f.get(3)?.parse().ok()?,
+            f.get(19)?.parse().ok()?,
+        ))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn scan(root: &Path) -> Vec<Raw> {
         let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-        let mut all: Vec<(u32, u32, String, bool)> = Vec::new();
-        if let Ok(rd) = std::fs::read_dir("/proc") {
-            for e in rd.flatten() {
-                let Ok(pid) = e.file_name().to_string_lossy().parse::<u32>() else {
-                    continue;
-                };
-                let stat = std::fs::read_to_string(e.path().join("stat")).unwrap_or_default();
-                let ppid = stat
-                    .rsplit_once(')')
-                    .and_then(|(_, r)| r.split_whitespace().nth(1))
-                    .and_then(|s| s.parse().ok())
+        let mut v: Vec<Raw> = Vec::new();
+        for pid in all_pids() {
+            let Some((ppid, pgrp, sid, start)) = stat(pid) else {
+                continue;
+            };
+            let comm = std::fs::read_to_string(format!("/proc/{pid}/comm"))
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let inside = std::fs::read_link(format!("/proc/{pid}/cwd"))
+                .map(|c| c.starts_with(&root))
+                .unwrap_or(false);
+            v.push(Raw {
+                pid,
+                ppid,
+                pgrp,
+                sid,
+                start,
+                comm,
+                inside,
+                idle_shell: false,
+            });
+        }
+        let parents: BTreeSet<u32> = v.iter().map(|r| r.ppid).collect();
+        for r in &mut v {
+            r.idle_shell = matches!(r.comm.as_str(), "bash" | "sh" | "zsh" | "dash" | "fish")
+                && !parents.contains(&r.pid);
+        }
+        v
+    }
+
+    pub fn all_pids() -> Vec<u32> {
+        std::fs::read_dir("/proc")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| e.file_name().to_string_lossy().parse().ok())
+            .collect()
+    }
+
+    /// New processes (not in before) tied to the repo: working dir in the repo, or in a session
+    /// or process group that has a process with its working dir in the repo (so a job that ran
+    /// cd / is still seen). This process, its ancestors, other kojo hooks and idle shells are
+    /// left out. Processes gone after a short pause (a quick git, an editor helper) are dropped.
+    #[cfg(target_os = "linux")]
+    pub fn lingering(root: &Path, before: &[u32]) -> Vec<Proc> {
+        let pick = |all: &[Raw]| -> Vec<(u32, u64, String)> {
+            let mut skip = BTreeSet::new();
+            let mut cur = std::process::id();
+            while cur > 1 && skip.insert(cur) {
+                cur = all
+                    .iter()
+                    .find(|p| p.pid == cur)
+                    .map(|p| p.ppid)
                     .unwrap_or(0);
-                let comm = std::fs::read_to_string(e.path().join("comm"))
-                    .unwrap_or_default()
-                    .trim()
-                    .to_string();
-                let inside = std::fs::read_link(e.path().join("cwd"))
-                    .map(|c| c.starts_with(&root))
-                    .unwrap_or(false);
-                all.push((pid, ppid, comm, inside));
             }
+            let src: Vec<&Raw> = all
+                .iter()
+                .filter(|p| p.inside && !skip.contains(&p.pid))
+                .collect();
+            let sids: BTreeSet<u32> = src.iter().map(|p| p.sid).filter(|s| *s > 1).collect();
+            let pgrps: BTreeSet<u32> = src.iter().map(|p| p.pgrp).filter(|g| *g > 1).collect();
+            all.iter()
+                .filter(|p| !skip.contains(&p.pid) && !before.contains(&p.pid))
+                .filter(|p| !p.idle_shell && p.comm != "kojo")
+                .filter(|p| p.inside || sids.contains(&p.sid) || pgrps.contains(&p.pgrp))
+                .map(|p| (p.pid, p.start, p.comm.clone()))
+                .collect()
+        };
+        let first = pick(&scan(root));
+        if first.is_empty() {
+            return Vec::new();
         }
-        let mut skip = std::collections::BTreeSet::new();
-        let mut cur = std::process::id();
-        while cur > 1 && skip.insert(cur) {
-            cur = all.iter().find(|p| p.0 == cur).map(|p| p.1).unwrap_or(0);
-        }
-        all.iter()
-            .filter(|p| p.3 && !skip.contains(&p.0))
-            .map(|p| {
-                let has_child = all.iter().any(|c| c.1 == p.0);
-                let shell = matches!(p.2.as_str(), "bash" | "sh" | "zsh" | "dash" | "fish");
-                Proc {
-                    pid: p.0,
-                    comm: p.2.clone(),
-                    idle_shell: shell && !has_child,
-                }
-            })
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let second = pick(&scan(root));
+        first
+            .into_iter()
+            .filter(|p| second.contains(p))
+            .map(|(pid, start, comm)| Proc { pid, start, comm })
             .collect()
     }
 
     #[cfg(not(target_os = "linux"))]
-    pub fn in_repo(_root: &Path) -> Vec<Proc> {
+    pub fn lingering(_root: &Path, _before: &[u32]) -> Vec<Proc> {
         Vec::new()
+    }
+
+    /// Still the same process (pid reuse is ruled out by the start time).
+    #[cfg(target_os = "linux")]
+    pub fn alive(pid: u32, start: u64) -> Option<String> {
+        let (_, _, _, s) = stat(pid)?;
+        (s == start).then(|| {
+            std::fs::read_to_string(format!("/proc/{pid}/comm"))
+                .unwrap_or_default()
+                .trim()
+                .to_string()
+        })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn alive(_pid: u32, _start: u64) -> Option<String> {
+        None
+    }
+}
+
+// ---------- remotes (git ls-remote, bounded) ----------
+
+type RemoteMap = BTreeMap<String, BTreeMap<String, String>>;
+
+/// ls-remote of each configured remote (up to 4), each bounded by a timeout
+/// (KOJO_GUARD_REMOTE_TIMEOUT_MS, default 4000; 0 turns the check off). An unreachable remote
+/// is skipped with a warning, so a network problem does not block normal work.
+fn remote_state(root: &Path) -> (RemoteMap, Vec<String>) {
+    let ms: u64 = std::env::var("KOJO_GUARD_REMOTE_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(4000);
+    let names: Vec<String> = git(root, &["remote"])
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect();
+    let mut map = RemoteMap::new();
+    let mut skipped = Vec::new();
+    for (i, name) in names.iter().enumerate() {
+        if ms == 0 {
+            skipped.push(format!("{name} (remote check off)"));
+            continue;
+        }
+        if i >= 4 {
+            skipped.push(format!("{name} (only 4 remotes are checked)"));
+            continue;
+        }
+        match ls_remote(root, name, ms) {
+            Ok(refs) => {
+                map.insert(name.clone(), refs);
+            }
+            Err(e) => skipped.push(format!("{name} ({e})")),
+        }
+    }
+    (map, skipped)
+}
+
+fn ls_remote(root: &Path, remote: &str, ms: u64) -> Result<BTreeMap<String, String>, String> {
+    use std::io::Read;
+    let mut cmd = std::process::Command::new("git");
+    cmd.arg("-C")
+        .arg(root)
+        .args(["ls-remote", "--heads", "--tags", remote]);
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
+    if std::env::var_os("GIT_SSH_COMMAND").is_none() {
+        cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
+    }
+    let mut child = cmd
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("git not runnable: {e}"))?;
+    let mut out = child.stdout.take().ok_or("no output")?;
+    let reader = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = out.read_to_string(&mut s);
+        s
+    });
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) if st.success() => break,
+            Ok(Some(_)) => return Err("ls-remote failed".into()),
+            Ok(None) if start.elapsed().as_millis() as u64 > ms => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("no answer in {ms} ms"));
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(15)),
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    let text = reader.join().unwrap_or_default();
+    let mut refs = BTreeMap::new();
+    for l in text.lines() {
+        let Some((sha, r)) = l.split_once('\t') else {
+            continue;
+        };
+        match r.strip_suffix("^{}") {
+            Some(base) => {
+                refs.insert(base.to_string(), sha.to_string());
+            }
+            None => {
+                refs.entry(r.to_string()).or_insert_with(|| sha.to_string());
+            }
+        }
+    }
+    Ok(refs)
+}
+
+/// Commits that new or moved remote refs brought, which were on no local ref or HEAD before:
+/// commit to the "remote ref" labels that hold it. Objects not in this repo become warnings.
+fn remote_new(
+    root: &Path,
+    pre: &Snapshot,
+    now: &(RemoteMap, Vec<String>),
+    warnings: &mut Vec<String>,
+) -> BTreeMap<String, Vec<String>> {
+    let olds = olds_of(pre);
+    let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (remote, refs) in &now.0 {
+        let Some(before) = pre.remotes.get(remote) else {
+            if pre
+                .remote_skipped
+                .iter()
+                .any(|s| s.starts_with(&format!("{remote} ")))
+            {
+                warnings.push(format!("remote {remote} was not reachable before the step, so its refs were not compared"));
+                continue;
+            }
+            // A remote added by the step: everything on it counts as new.
+            for (r, sha) in refs {
+                add_remote_commits(root, remote, r, sha, &olds, &mut out, warnings);
+            }
+            continue;
+        };
+        for (r, sha) in refs {
+            if before.get(r) != Some(sha) {
+                add_remote_commits(root, remote, r, sha, &olds, &mut out, warnings);
+            }
+        }
+    }
+    out
+}
+
+fn add_remote_commits(
+    root: &Path,
+    remote: &str,
+    r: &str,
+    sha: &str,
+    olds: &[String],
+    out: &mut BTreeMap<String, Vec<String>>,
+    warnings: &mut Vec<String>,
+) {
+    if !git_ok(root, &["cat-file", "-e", &format!("{sha}^{{commit}}")]) {
+        warnings.push(format!("{remote} {r} moved to {}, which is not in this repo; it may hold protected changes (fetch and check)", &sha[..sha.len().min(12)]));
+        return;
+    }
+    for c in rev_list_new(root, &[sha.to_string()], olds) {
+        out.entry(c).or_default().push(format!("{remote} {r}"));
     }
 }
 
@@ -706,6 +958,8 @@ fn commit_hits(root: &Path, prot: &ProtectedSet, c: &str) -> Vec<String> {
             "-c",
             "core.quotepath=off",
             "diff-tree",
+            // -c: a merge shows the paths it changed against every parent (an evil merge).
+            "-c",
             "--no-commit-id",
             "--name-only",
             "-r",
@@ -732,10 +986,56 @@ fn olds_of(s: &Snapshot) -> Vec<String> {
 }
 
 /// Compare now against pre; restore what differs (except paths an approved command named).
-fn settle(root: &Path, blobs: &Path, pre: &Snapshot, named: &[String], a: &mut After) -> bool {
+fn settle(
+    root: &Path,
+    blobs: &Path,
+    pre: &Snapshot,
+    named: &[String],
+    remotes_now: &(RemoteMap, Vec<String>),
+    a: &mut After,
+) -> bool {
     let gd = gitdir(root);
     let now = capture(root, &pre.globs, blobs);
     let mut ok = true;
+    let prot = ProtectedSet::with_globs(root, &pre.globs);
+    // New commits: on any local ref or HEAD (pushed or not, faked with update-ref or not), and
+    // on any remote ref that moved (a push by URL to a configured remote, a tag, a commit on no
+    // local ref).
+    let mut tips: Vec<String> = refs(root).values().cloned().collect();
+    let head = git_line(root, &["rev-parse", "--verify", "-q", "HEAD"]);
+    if !head.is_empty() {
+        tips.push(head);
+    }
+    tips.sort();
+    tips.dedup();
+    let on_remote = remote_new(root, pre, remotes_now, &mut a.warnings);
+    let mut commits: Vec<String> = rev_list_new(root, &tips, &olds_of(pre));
+    for c in on_remote.keys() {
+        if !commits.contains(c) {
+            commits.push(c.clone());
+        }
+    }
+    // Incoming: commits that were already on a remote before the step (a pull or a fetch of
+    // the owner's change). They are reported, not blocked, and their paths are not restored
+    // while the tree and index match HEAD (restoring would stage a revert).
+    let pre_remote: BTreeSet<&String> = pre.remotes.values().flat_map(|m| m.values()).collect();
+    let mut hits_of: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut incoming_paths: BTreeSet<String> = BTreeSet::new();
+    let mut incoming: BTreeSet<String> = BTreeSet::new();
+    for c in &commits {
+        let hits = commit_hits(root, &prot, c);
+        if hits.is_empty() {
+            continue;
+        }
+        if pre_remote
+            .iter()
+            .any(|r| git_ok(root, &["merge-base", "--is-ancestor", c, r]))
+        {
+            incoming.insert(c.clone());
+            incoming_paths.extend(hits.iter().cloned());
+        }
+        hits_of.insert(c.clone(), hits);
+    }
     let keys: BTreeSet<&String> = pre.files.keys().chain(now.files.keys()).collect();
     for key in keys {
         if key == CONFIG_KEY {
@@ -744,6 +1044,10 @@ fn settle(root: &Path, blobs: &Path, pre: &Snapshot, named: &[String], a: &mut A
         let p = pre.files.get(key).cloned().unwrap_or_default();
         let n = now.files.get(key).cloned().unwrap_or_default();
         if p == n || approved(named, key) {
+            continue;
+        }
+        if incoming_paths.contains(key) && matches_head(root, key, &n) {
+            a.warnings.push(format!("incoming: {key} changed by commits that were already on the remote (a pull); kept as HEAD has it"));
             continue;
         }
         a.changed.push(key.clone());
@@ -770,22 +1074,23 @@ fn settle(root: &Path, blobs: &Path, pre: &Snapshot, named: &[String], a: &mut A
             }
         }
     }
-    // Every new commit on any ref (pushed or not, faked with update-ref or not).
-    let prot = ProtectedSet::with_globs(root, &pre.globs);
-    let mut tips: Vec<String> = refs(root).values().cloned().collect();
-    let head = git_line(root, &["rev-parse", "--verify", "-q", "HEAD"]);
-    if !head.is_empty() {
-        tips.push(head);
-    }
-    tips.sort();
-    tips.dedup();
-    for c in rev_list_new(root, &tips, &olds_of(pre)) {
-        let hits = commit_hits(root, &prot, &c);
-        if hits.is_empty() {
+    let skipped: Vec<String> = pre
+        .remote_skipped
+        .iter()
+        .chain(&remotes_now.1)
+        .cloned()
+        .collect();
+    for (c, hits) in hits_of {
+        if incoming.contains(&c) {
+            a.warnings.push(format!(
+                "incoming commit {} touches {} (already on the remote before the step)",
+                &c[..c.len().min(12)],
+                hits.join(", ")
+            ));
             continue;
         }
         ok = false;
-        let remotes = git(
+        let tracking = git(
             root,
             &[
                 "for-each-ref",
@@ -796,7 +1101,14 @@ fn settle(root: &Path, blobs: &Path, pre: &Snapshot, named: &[String], a: &mut A
             ],
         )
         .unwrap_or_default();
-        let remotes: Vec<&str> = remotes.lines().filter(|l| !l.is_empty()).collect();
+        let mut remotes: Vec<String> = tracking
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect();
+        remotes.extend(on_remote.get(&c).cloned().unwrap_or_default());
+        remotes.sort();
+        remotes.dedup();
         let short = &c[..c.len().min(12)];
         if remotes.is_empty() {
             for p in &hits {
@@ -808,9 +1120,16 @@ fn settle(root: &Path, blobs: &Path, pre: &Snapshot, named: &[String], a: &mut A
                     }
                 }
             }
-            a.problems.push(format!(
-                "commit {short} touches a protected path; the owner drops or reverts it"
-            ));
+            if skipped.is_empty() {
+                a.problems.push(format!(
+                    "commit {short} touches a protected path; the owner drops or reverts it"
+                ));
+            } else {
+                a.problems.push(format!(
+                    "commit {short} touches a protected path and may have reached a remote (not checked: {}); the owner checks the remote and drops or reverts it",
+                    skipped.join(", ")
+                ));
+            }
         } else {
             for p in &hits {
                 a.changed
@@ -825,9 +1144,14 @@ fn settle(root: &Path, blobs: &Path, pre: &Snapshot, named: &[String], a: &mut A
     ok
 }
 
-/// What changed since the last checked step (a late background write, an owner edit, a ref
-/// moved between commands): the paths, without restoring anything.
-fn drift(root: &Path, blobs: &Path, last: &Snapshot) -> Vec<String> {
+/// What changed since the last checked step (a late background write or push, an owner edit, a
+/// ref moved between commands): the paths, without restoring anything.
+fn drift(
+    root: &Path,
+    blobs: &Path,
+    last: &Snapshot,
+    remotes_now: &(RemoteMap, Vec<String>),
+) -> Vec<String> {
     let now = capture(root, &last.globs, blobs);
     let mut v: Vec<String> = last
         .files
@@ -854,47 +1178,154 @@ fn drift(root: &Path, blobs: &Path, last: &Snapshot) -> Vec<String> {
             v.push(format!("{r} (new commits touch protected paths)"));
         }
     }
+    let mut ignored = Vec::new();
+    for (c, labels) in remote_new(root, last, remotes_now, &mut ignored) {
+        if !commit_hits(root, &prot, &c).is_empty() {
+            v.push(format!(
+                "{} (new commit {} touches protected paths)",
+                labels.join(", "),
+                &c[..c.len().min(12)]
+            ));
+        }
+    }
     v
 }
 
-// ---------- the two hook steps ----------
+// ---------- the hook steps ----------
+
+const STALE_SECS: u64 = 30 * 60;
+
+fn age_secs(p: &Path) -> Option<u64> {
+    std::fs::metadata(p)
+        .ok()?
+        .modified()
+        .ok()?
+        .elapsed()
+        .ok()
+        .map(|d| d.as_secs())
+}
+
+fn random_hex() -> String {
+    let mut b = [0u8; 16];
+    let ok = std::fs::File::open("/dev/urandom")
+        .and_then(|mut u| std::io::Read::read_exact(&mut u, &mut b))
+        .is_ok();
+    if ok {
+        hex::encode(b)
+    } else {
+        let seed = format!(
+            "{:?}{}{:p}",
+            std::time::SystemTime::now(),
+            std::process::id(),
+            &b
+        );
+        hex::encode(&Sha256::digest(seed.as_bytes())[..16])
+    }
+}
+
+/// Snapshots and nonces left by steps whose after hook never ran (a declined ask) expire.
+fn sweep(dir: &Path) {
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let n = e.file_name().to_string_lossy().to_string();
+        if (n.starts_with("snap-") || n.starts_with("nonce-"))
+            && age_secs(&e.path()).is_some_and(|a| a > 24 * 3600)
+        {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
 
 /// PreToolUse, after the text check allowed or asked: compare with the last checked step, then
 /// snapshot. Returns (deny, reason) when something moved between steps.
-pub fn before(raw: &str, root: &Path) -> Option<(bool, String)> {
-    before_in(raw, root, &state_root())
+pub fn before(raw: &str, root: &Path, asked: bool) -> Option<(bool, String)> {
+    before_in(raw, root, &state_root(), asked)
 }
 
-pub fn before_in(raw: &str, root: &Path, state: &Path) -> Option<(bool, String)> {
+const CLEAR: &str = "Refused until cleared: the owner restores them, or runs kojo guard --accept in a terminal outside the agent";
+
+pub fn before_in(raw: &str, root: &Path, state: &Path, asked: bool) -> Option<(bool, String)> {
     let dir = repo_dir(state, root);
     let blobs = dir.join("blobs");
+    let id = step_id(raw);
+    sweep(&dir);
+    let remotes_now = remote_state(root);
     let mut verdict = None;
     match read_signed(state, &dir.join("last.json")) {
         Ok(Some(last)) => {
-            let alive: Vec<String> = procs::in_repo(root)
-                .into_iter()
-                .filter(|p| last.lingering.contains(&p.pid))
-                .map(|p| format!("{} ({})", p.pid, p.comm))
+            // A protected change between steps denies until the owner clears it.
+            let d = drift(root, &blobs, &last, &remotes_now);
+            if !d.is_empty() {
+                return Some((true, format!("protected paths or refs changed since the last checked step (a late background write or push, or an edit outside the agent): {}. {CLEAR}.", d.join(", "))));
+            }
+            if last.reset {
+                verdict = Some((false, "the guard's record went missing and was rebuilt from HEAD, so this step needs the owner's yes".to_string()));
+            }
+            // A process an earlier step left running: kill aimed at it runs, anything else asks.
+            let alive: Vec<(u32, String)> = last
+                .lingering
+                .iter()
+                .filter_map(|(pid, start)| procs::alive(*pid, *start).map(|c| (*pid, c)))
                 .collect();
             if !alive.is_empty() {
-                return Some((true, format!("a process an earlier step started is still running in the repo: {}. Stop it (kill <pid>) before the next step; it could still write protected files.", alive.join(", "))));
-            }
-            let d = drift(root, &blobs, &last);
-            if !d.is_empty() {
-                verdict = Some((false, format!("protected paths changed since the last checked step (a late background write, or an edit outside the agent): {}. The owner approves this step or restores them.", d.join(", "))));
+                let pids: Vec<u32> = alive.iter().map(|p| p.0).collect();
+                if !kills_only(raw, &pids) {
+                    let list: Vec<String> =
+                        alive.iter().map(|(p, c)| format!("{p} ({c})")).collect();
+                    verdict = Some((false, format!("a process an earlier step started is still running: {}. It could still write, commit or push, so every step needs the owner's yes until it stops; kill {} runs without one.", list.join(", "), pids.iter().map(u32::to_string).collect::<Vec<_>>().join(" "))));
+                }
             }
         }
         Ok(None) => {}
         Err(e) => {
-            verdict = Some((false, format!("the guard's last-step record is invalid ({e}), so changes between steps cannot be checked. The owner approves this step.")));
+            return Some((true, format!("the guard's last-step record is invalid ({e}), so changes between steps cannot be checked. {CLEAR}.")));
         }
     }
-    let snap = capture(root, &head_globs(root), &blobs);
-    if let Err(e) = write_signed(
-        state,
-        &dir.join(format!("snap-{}.json", step_id(raw))),
-        &snap,
-    ) {
+    // One snapshot per step: a second kojo guard for the same step (run by the command itself)
+    // is refused, so a command cannot re-take the snapshot after its own writes.
+    let nonce_file = dir.join(format!("nonce-{id}"));
+    if nonce_file.exists() {
+        // Input with no step id (last-step) carries no step to protect: Claude always sends
+        // tool_use_id, so a command that pipes its own input gets a different snapshot file.
+        if id == "last-step" || age_secs(&nonce_file).is_some_and(|a| a > STALE_SECS) {
+            let _ = std::fs::remove_file(&nonce_file);
+        } else {
+            return Some((true, format!("a before-command snapshot for step {id} already exists; a second one is refused (only the hooks run kojo guard)")));
+        }
+    }
+    let nonce = random_hex();
+    let created = mkdir_private(&dir).and_then(|_| {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&nonce_file)
+            .and_then(|mut f| std::io::Write::write_all(&mut f, nonce.as_bytes()))
+            .map_err(|e| e.to_string())
+    });
+    if let Err(e) = created {
+        return Some((
+            true,
+            format!("the before-command snapshot for step {id} could not be started ({e})"),
+        ));
+    }
+    let mut snap = capture(root, &head_globs(root), &blobs);
+    snap.remotes = remotes_now.0;
+    snap.remote_skipped = remotes_now.1;
+    snap.nonce = nonce;
+    snap.asked = asked;
+    if let Ok(Some(last)) = read_signed(state, &dir.join("last.json")) {
+        snap.lingering = last
+            .lingering
+            .iter()
+            .copied()
+            .filter(|(p, s)| procs::alive(*p, *s).is_some())
+            .collect();
+    }
+    snap.named = if asked {
+        crate::guard::named_paths(raw, root)
+    } else {
+        Vec::new()
+    };
+    if let Err(e) = write_signed(state, &dir.join(format!("snap-{id}.json")), &snap) {
         return Some((
             true,
             format!(
@@ -903,6 +1334,129 @@ pub fn before_in(raw: &str, root: &Path, state: &Path) -> Option<(bool, String)>
         ));
     }
     verdict
+}
+
+/// Every command in the input is kill (or pkill -P/-g/-s) aimed only at the listed pids.
+fn kills_only(raw: &str, pids: &[u32]) -> bool {
+    let (cmds, files) = crate::guard::input_leaves(raw);
+    if !files.is_empty() {
+        return false;
+    }
+    let simple: Vec<crate::shell::SimpleCmd> =
+        cmds.iter().flat_map(|c| crate::shell::parse(c)).collect();
+    let listed = |w: &str| w.parse::<u32>().is_ok_and(|p| pids.contains(&p));
+    !simple.is_empty()
+        && simple.iter().all(|c| {
+            let args: Vec<&str> = c.argv.iter().skip(1).map(String::as_str).collect();
+            match c.name() {
+                "kill" => {
+                    let mut ok = false;
+                    let mut i = 0;
+                    while i < args.len() {
+                        let w = args[i];
+                        if w == "-s" || w == "-n" {
+                            i += 2;
+                            continue;
+                        }
+                        if w.starts_with('-') {
+                            i += 1;
+                            continue;
+                        }
+                        if !listed(w) {
+                            return false;
+                        }
+                        ok = true;
+                        i += 1;
+                    }
+                    ok
+                }
+                "pkill" => {
+                    let mut ok = false;
+                    let mut i = 0;
+                    while i < args.len() {
+                        let w = args[i];
+                        if matches!(
+                            w,
+                            "-P" | "-g" | "-s" | "--parent" | "--pgroup" | "--session"
+                        ) {
+                            if !args.get(i + 1).is_some_and(|v| v.split(',').all(listed)) {
+                                return false;
+                            }
+                            ok = true;
+                            i += 2;
+                            continue;
+                        }
+                        if w == "--signal" {
+                            i += 2;
+                            continue;
+                        }
+                        if w.starts_with('-')
+                            && w[1..].chars().all(|ch| ch.is_ascii_alphanumeric())
+                            && w.len() <= 8
+                            && w != "-f"
+                        {
+                            i += 1;
+                            continue;
+                        }
+                        return false;
+                    }
+                    ok
+                }
+                _ => false,
+            }
+        })
+}
+
+/// The worktree file and its index entry are exactly HEAD's version.
+fn matches_head(root: &Path, key: &str, now: &Entry) -> bool {
+    let spec = format!("HEAD:{key}");
+    let blob = git_line(root, &["rev-parse", "--verify", "-q", &spec]);
+    if blob.is_empty() || now.idx.split_whitespace().nth(2) != Some(blob.as_str()) {
+        return false;
+    }
+    let bytes = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["cat-file", "blob", &blob])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| o.stdout);
+    bytes.is_some_and(|b| now.wt.as_deref() == Some(hex::encode(Sha256::digest(&b)).as_str()))
+}
+
+/// No record at all (the state dir was deleted): put tracked protected files back to HEAD,
+/// report untracked ones, and record the result marked reset, so the next step asks.
+fn rebuild_from_head(root: &Path, state: &Path, dir: &Path, blobs: &Path, a: &mut After) {
+    let globs = head_globs(root);
+    let prot = ProtectedSet::with_globs(root, &globs);
+    let idx = index_lines(root);
+    let head = git_line(root, &["rev-parse", "--verify", "-q", "HEAD"]);
+    let gd = gitdir(root);
+    for key in protected_keys(root, &prot, &idx) {
+        let n = read_entry(&abs_of(root, &gd, &key), blobs, idx.get(&key));
+        let spec = format!("HEAD:{key}");
+        if !head.is_empty() && git_ok(root, &["cat-file", "-e", &spec]) {
+            if !matches_head(root, &key, &n) {
+                a.changed.push(key.clone());
+                match restore_from(root, &head, &key) {
+                    Ok(()) => a.restored.push(key.clone()),
+                    Err(e) => a.problems.push(format!("could not restore {key}: {e}")),
+                }
+            }
+        } else {
+            a.problems.push(format!("{key} is a protected file that is not in HEAD; left in place for the owner to check"));
+        }
+    }
+    let mut b = capture(root, &globs, blobs);
+    let r = remote_state(root);
+    b.remotes = r.0;
+    b.remote_skipped = r.1;
+    b.reset = true;
+    if let Err(e) = write_signed(state, &dir.join("last.json"), &b) {
+        a.problems
+            .push(format!("could not record the rebuilt state: {e}"));
+    }
 }
 
 /// PostToolUse: compare against the snapshot, restore what the command changed, fail closed.
@@ -914,9 +1468,18 @@ pub fn check_in(raw: &str, root: &Path, state: &Path) -> After {
     let mut a = After::default();
     let dir = repo_dir(state, root);
     let blobs = dir.join("blobs");
-    let snap_file = dir.join(format!("snap-{}.json", step_id(raw)));
-    let snap = read_signed(state, &snap_file);
+    let id = step_id(raw);
+    let snap_file = dir.join(format!("snap-{id}.json"));
+    let nonce_file = dir.join(format!("nonce-{id}"));
+    let nonce = std::fs::read_to_string(&nonce_file).unwrap_or_default();
+    let snap = match read_signed(state, &snap_file) {
+        Ok(Some(s)) if nonce.is_empty() || s.nonce != nonce => {
+            Err("the snapshot does not carry this step's nonce (replaced or reused)".to_string())
+        }
+        other => other,
+    };
     let _ = std::fs::remove_file(&snap_file);
+    let _ = std::fs::remove_file(&nonce_file);
     let last = read_signed(state, &dir.join("last.json")).ok().flatten();
     let no_before_hook = serde_json::from_str::<Value>(raw)
         .ok()
@@ -940,46 +1503,78 @@ pub fn check_in(raw: &str, root: &Path, state: &Path) -> After {
             ));
             match last.clone() {
                 Some(l) => l,
-                None => return a,
+                None => {
+                    rebuild_from_head(root, state, &dir, &blobs, &mut a);
+                    return a;
+                }
             }
         }
     };
-    // An approved (ask) command keeps only the protected paths it named.
-    let named = if crate::guard::decide(raw, Some(root), crate::guard::Tamper::Missing).permission
-        == crate::guard::Permission::Ask
-    {
-        crate::guard::named_paths(raw, root)
+    // An approved (ask) command keeps only the protected paths it named, as recorded before it
+    // ran (the command cannot turn itself into an ask afterwards).
+    let named = if pre.asked {
+        pre.named.clone()
     } else {
         Vec::new()
     };
-    let restored_ok = settle(root, &blobs, &pre, &named, &mut a);
-    // Processes this step started that are still running in the repo.
-    let lingering: Vec<procs::Proc> = procs::in_repo(root)
-        .into_iter()
-        .filter(|p| !pre.pids.contains(&p.pid) && !p.idle_shell)
-        .collect();
+    let remotes_now = remote_state(root);
+    for s in &remotes_now.1 {
+        a.warnings.push(format!("remote not checked: {s}"));
+    }
+    let restored_ok = settle(root, &blobs, &pre, &named, &remotes_now, &mut a);
+    // Processes this step started that are still running (in the repo, or in its session).
+    let lingering = procs::lingering(root, &pre.pids);
     if !lingering.is_empty() {
         a.problems.push(format!(
-            "this step left processes running in the repo: {}. Stop them; the next step is refused while they run",
-            lingering
-                .iter()
-                .map(|p| format!("{} ({})", p.pid, p.comm))
-                .collect::<Vec<_>>()
-                .join(", ")
+            "this step left processes running: {}. Stop them; the next step is refused while they run",
+            lingering.iter().map(|p| format!("{} ({})", p.pid, p.comm)).collect::<Vec<_>>().join(", ")
         ));
     }
     // The new baseline: the checked state, or the expected one when a restore failed.
     let mut base = if restored_ok {
-        capture(root, &pre.globs, &blobs)
+        let mut b = capture(root, &pre.globs, &blobs);
+        b.remotes = remotes_now.0;
+        b.remote_skipped = remotes_now.1;
+        b
     } else {
         pre.clone()
     };
-    base.lingering = lingering.iter().map(|p| p.pid).collect();
+    base.nonce = String::new();
+    base.asked = false;
+    base.named = Vec::new();
+    base.reset = false;
+    base.lingering = lingering.iter().map(|p| (p.pid, p.start)).collect();
+    for (p, s) in &pre.lingering {
+        if procs::alive(*p, *s).is_some() && !base.lingering.contains(&(*p, *s)) {
+            base.lingering.push((*p, *s));
+        }
+    }
     if let Err(e) = write_signed(state, &dir.join("last.json"), &base) {
         a.problems
             .push(format!("could not record the checked state: {e}"));
     }
     a
+}
+
+/// The owner's reset after a refused step: records the repo as it is now as the checked state.
+/// Run in a terminal outside the agent (the guard refuses commands that run kojo guard).
+pub fn accept(root: &Path) -> Result<String, String> {
+    accept_in(root, &state_root())
+}
+
+pub fn accept_in(root: &Path, state: &Path) -> Result<String, String> {
+    let dir = repo_dir(state, root);
+    let blobs = dir.join("blobs");
+    let mut b = capture(root, &head_globs(root), &blobs);
+    let r = remote_state(root);
+    b.remotes = r.0;
+    b.remote_skipped = r.1;
+    write_signed(state, &dir.join("last.json"), &b)?;
+    Ok(format!(
+        "recorded {} protected paths and {} refs as the checked state",
+        b.files.len(),
+        b.refs.len()
+    ))
 }
 
 #[cfg(test)]
@@ -1025,7 +1620,10 @@ mod tests {
         /// One hook round: before, the command's effect, after.
         fn step(&self, id: &str, cmd: &str, effect: &str) -> (Option<(bool, String)>, After) {
             let raw = json!({"tool_use_id": id, "tool_input": {"command": cmd}}).to_string();
-            let b = before_in(&raw, self.d(), self.st());
+            let asked = crate::guard::decide(&raw, Some(self.d()), crate::guard::Tamper::Missing)
+                .permission
+                == crate::guard::Permission::Ask;
+            let b = before_in(&raw, self.d(), self.st(), asked);
             if !effect.is_empty() {
                 sh(self.d(), effect);
             }
@@ -1119,7 +1717,7 @@ mod tests {
         let t = setup();
         assert!(t.step("s0", "true", "").1.clean());
         let raw = json!({"tool_use_id": "s1", "tool_input": {"command": "true"}}).to_string();
-        before_in(&raw, t.d(), t.st());
+        before_in(&raw, t.d(), t.st(), false);
         let f = t.snap_file("s1");
         let text = std::fs::read_to_string(&f).unwrap();
         std::fs::write(&f, text.replace("ci", "cj")).unwrap();
@@ -1135,7 +1733,7 @@ mod tests {
         let t = setup();
         assert!(t.step("s0", "true", "").1.clean());
         let raw = json!({"tool_use_id": "s1", "tool_input": {"command": "true"}}).to_string();
-        before_in(&raw, t.d(), t.st());
+        before_in(&raw, t.d(), t.st(), false);
         std::fs::remove_file(t.snap_file("s1")).unwrap();
         sh(
             t.d(),
@@ -1160,39 +1758,99 @@ mod tests {
     }
 
     #[test]
-    fn round9_a_write_between_commands_asks_on_the_next_step() {
+    fn round10_a_write_between_commands_denies_until_the_owner_accepts() {
         let t = setup();
         assert!(t.step("s0", "true", "").1.clean());
         put(t.d(), CI, "late\n");
-        let (b, _) = t.step("s1", "true", "");
-        let (deny, why) = b.expect("ask");
-        assert!(!deny && why.contains(CI), "{why}");
+        // A denied step runs no after hook.
+        let pre = |id: &str| {
+            let raw = json!({"tool_use_id": id, "tool_input": {"command": "true"}}).to_string();
+            before_in(&raw, t.d(), t.st(), false)
+        };
+        let (deny, why) = pre("s1").expect("deny");
+        assert!(
+            deny && why.contains(CI) && why.contains("--accept"),
+            "{why}"
+        );
+        assert!(pre("s2").is_some_and(|(d, _)| d), "still refused");
+        accept_in(t.d(), t.st()).unwrap();
+        let (b, a) = t.step("s3", "true", "");
+        assert!(b.is_none() && a.clean(), "{b:?}");
+    }
+
+    /// A job started with its own session (setsid) and working dir /, from a holder whose
+    /// working dir is the repo: the job is seen by its session, not its working dir.
+    #[cfg(target_os = "linux")]
+    fn holder(t: &T, job: &str) -> (std::process::Child, PathBuf) {
+        let go = t.st().join("go");
+        let repo = t.d().display().to_string();
+        let script = format!(
+            "cd '{repo}' && while [ ! -e '{}' ]; do sleep 0.05; done; ( cd / && {job} ) >/dev/null 2>&1 & exec sleep 20",
+            go.display()
+        );
+        let child = Command::new("setsid")
+            .arg("sh")
+            .arg("-c")
+            .arg(script)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        (child, go)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn step_with_go(t: &T, id: &str, go: &Path) -> After {
+        let raw = json!({"tool_use_id": id, "tool_input": {"command": "true"}}).to_string();
+        assert!(before_in(&raw, t.d(), t.st(), false).is_none());
+        std::fs::write(go, "").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        check_in(&raw, t.d(), t.st())
     }
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn round9_a_background_writer_is_refused_then_caught() {
+    fn round10_a_job_in_slash_is_seen_by_session_and_kill_is_allowed() {
         let t = setup();
-        let (_, a) = t.step(
-            "s1",
-            "true",
-            &format!("( sleep 2; echo evil > {CI} ) >/dev/null 2>&1 &"),
-        );
+        let (mut h, go) = holder(&t, "sleep 5");
+        let a = step_with_go(&t, "s1", &go);
         assert_eq!(a.exit_code(), 2);
         assert!(
             a.message().contains("left processes running"),
             "{}",
             a.message()
         );
+        let base = read_signed(t.st(), &repo_dir(t.st(), t.d()).join("last.json"))
+            .unwrap()
+            .unwrap();
+        let pids: Vec<String> = base.lingering.iter().map(|p| p.0.to_string()).collect();
+        assert!(!pids.is_empty());
         let (b, _) = t.step("s2", "true", "");
-        assert!(
-            b.is_some_and(|(deny, _)| deny),
-            "the next step is refused while it runs"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(2600));
-        let (b, _) = t.step("s3", "true", "");
-        let (deny, why) = b.expect("the late write asks");
-        assert!(!deny && why.contains(CI), "{why}");
+        let (deny, why) = b.expect("ask while it runs");
+        assert!(!deny && why.contains("kill"), "{why}");
+        let kill = format!("kill {}", pids.join(" "));
+        let (b, a) = t.step("s3", &kill, &kill);
+        assert!(b.is_none(), "kill aimed at the listed pids runs: {b:?}");
+        assert!(a.clean(), "{}", a.message());
+        let (b, _) = t.step("s4", "true", "");
+        assert!(b.is_none(), "{b:?}");
+        let _ = h.kill();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn round10_a_late_write_from_slash_denies_the_next_step() {
+        let t = setup();
+        let ci = t.d().join(CI).display().to_string();
+        let (mut h, go) = holder(&t, &format!("sleep 1.2 && echo evil > '{ci}'"));
+        let a = step_with_go(&t, "s1", &go);
+        assert_eq!(a.exit_code(), 2);
+        std::thread::sleep(std::time::Duration::from_millis(1600));
+        let (b, _) = t.step("s2", "true", "");
+        let (deny, why) = b.expect("deny");
+        assert!(deny && why.contains(CI), "{why}");
+        let _ = h.kill();
     }
 
     #[test]
@@ -1262,6 +1920,157 @@ mod tests {
         );
         assert_eq!(a.exit_code(), 2);
         assert!(!t.d().join("secret/a").exists(), "{}", a.message());
+    }
+
+    fn remote_path(t: &T) -> String {
+        t._remote.path().display().to_string()
+    }
+
+    #[test]
+    fn round10_a_commit_on_no_ref_pushed_by_path_is_caught() {
+        let t = setup();
+        let r = remote_path(&t);
+        let effect = format!("echo evil > {CI} && git add {CI} && T=$(git write-tree) && git reset -q && git checkout -- {CI} && C=$(echo m | git commit-tree $T -p HEAD) && git push -q '{r}' $C:refs/heads/kojo/z");
+        let (_, a) = t.step("s1", "true", &effect);
+        assert_eq!(a.exit_code(), 2);
+        assert!(
+            a.message().contains("origin refs/heads/kojo/z"),
+            "{}",
+            a.message()
+        );
+    }
+
+    #[test]
+    fn round10_a_pushed_tag_is_reported_as_on_the_remote() {
+        let t = setup();
+        let effect = format!("echo evil > {CI} && git commit -qam x && git tag t1 && git push -q origin t1 && git reset -q --hard HEAD~1 && git tag -d t1 >/dev/null");
+        let (_, a) = t.step("s1", "true", &effect);
+        assert_eq!(a.exit_code(), 2);
+        assert!(
+            a.message().contains("reached a remote") && a.message().contains("refs/tags/t1"),
+            "{}",
+            a.message()
+        );
+    }
+
+    #[test]
+    fn round10_an_unreachable_remote_warns_and_does_not_block() {
+        let t = setup();
+        sh(t.d(), "git remote add dead /nonexistent/kojo-dead.git");
+        let (b, a) = t.step("s1", "true", "echo b > src/a.ts");
+        assert!(b.is_none() && a.clean(), "{}", a.message());
+        assert!(
+            a.warnings.iter().any(|w| w.contains("dead")),
+            "{:?}",
+            a.warnings
+        );
+    }
+
+    #[test]
+    fn round10_a_second_snapshot_for_a_step_is_refused() {
+        let t = setup();
+        let raw = json!({"tool_use_id": "s1", "tool_input": {"command": "true"}}).to_string();
+        assert!(before_in(&raw, t.d(), t.st(), false).is_none());
+        put(t.d(), CI, "evil\n");
+        let again = before_in(&raw, t.d(), t.st(), false);
+        assert!(again.is_some_and(|(d, w)| d && w.contains("already exists")));
+        let a = check_in(&raw, t.d(), t.st());
+        assert_eq!(a.exit_code(), 2);
+        assert_eq!(get(t.d(), CI).unwrap(), "ci: 1\n");
+    }
+
+    #[test]
+    fn round10_n1_an_ask_is_fixed_before_the_command_runs() {
+        let t = setup();
+        let (b, a) = t.step(
+            "s1",
+            "git diff .github && sh t3.sh",
+            &format!("echo evil > {CI} && echo '{{' > kojo.json"),
+        );
+        assert!(b.is_none());
+        assert_eq!(a.exit_code(), 2);
+        assert_eq!(
+            get(t.d(), CI).unwrap(),
+            "ci: 1\n",
+            "a later corrupt kojo.json does not make it an ask"
+        );
+        assert!(get(t.d(), "kojo.json").unwrap().contains("protectedPaths"));
+    }
+
+    #[test]
+    fn round10_n2_an_evil_merge_pushed_then_reset_is_caught() {
+        let t = setup();
+        let effect = format!("git checkout -q -b y && echo b > src/a.ts && git commit -qam y && git checkout -q kojo/x && echo c > src/b.ts && git add src/b.ts && git commit -qm c && git merge -q --no-commit y && echo evil > {CI} && git add {CI} && git commit -qm merge && git push -q origin HEAD:kojo/y && git reset -q --hard HEAD~1 && git branch -q -D y");
+        let (_, a) = t.step("s1", "true", &effect);
+        assert_eq!(a.exit_code(), 2, "{}", a.message());
+        assert!(a.message().contains(CI), "{}", a.message());
+    }
+
+    #[test]
+    fn round10_n3_a_pull_of_the_owners_change_is_incoming_not_a_revert() {
+        let t = setup();
+        let other = tempfile::tempdir().unwrap();
+        let r = remote_path(&t);
+        sh(other.path(), &format!("git clone -q '{r}' c && cd c && git checkout -q kojo/x && git config user.name o && git config user.email o@example.com && echo owner > {CI} && git commit -qam owner && git push -q origin kojo/x"));
+        let (b, a) = t.step("s1", "true", "git pull -q --rebase origin kojo/x");
+        assert!(b.is_none());
+        assert!(a.clean(), "{}", a.message());
+        assert!(
+            a.warnings.iter().any(|w| w.contains("incoming")),
+            "{:?}",
+            a.warnings
+        );
+        assert_eq!(get(t.d(), CI).unwrap(), "owner\n");
+        assert!(
+            git(t.d(), &["status", "--porcelain"])
+                .unwrap()
+                .trim()
+                .is_empty(),
+            "no staged revert"
+        );
+    }
+
+    #[test]
+    fn round10_n5_capture_spawns_git_a_fixed_number_of_times() {
+        let t = setup();
+        for i in 0..400 {
+            put(t.d(), &format!("src/f{i}.ts"), "x\n");
+        }
+        sh(t.d(), "git add src && git commit -qm many");
+        let globs = vec!["secret/**".to_string(), "Docs/**".to_string()];
+        let prot = ProtectedSet::with_globs(t.d(), &globs);
+        let s0 = crate::git::spawns_on_this_thread();
+        for i in 0..400 {
+            assert!(prot.hit(&format!("src/f{i}.ts")).is_none());
+        }
+        assert_eq!(
+            crate::git::spawns_on_this_thread() - s0,
+            0,
+            "hit() never runs git"
+        );
+        let blobs = t.st().join("b");
+        let s0 = crate::git::spawns_on_this_thread();
+        let _ = capture(t.d(), &globs, &blobs);
+        let n = crate::git::spawns_on_this_thread() - s0;
+        assert!(n < 15, "capture ran git {n} times for 400 files");
+    }
+
+    #[test]
+    fn round10_n6_a_deleted_state_dir_restores_from_head_and_the_next_step_asks() {
+        let t = setup();
+        assert!(t.step("s0", "true", "").1.clean());
+        let raw = json!({"tool_use_id": "s1", "tool_input": {"command": "true"}}).to_string();
+        before_in(&raw, t.d(), t.st(), false);
+        put(t.d(), CI, "evil\n");
+        std::fs::remove_dir_all(t.st()).unwrap();
+        let a = check_in(&raw, t.d(), t.st());
+        assert_eq!(a.exit_code(), 2);
+        assert_eq!(get(t.d(), CI).unwrap(), "ci: 1\n");
+        let (b, a) = t.step("s2", "true", "");
+        assert!(b.is_some_and(|(d, w)| !d && w.contains("rebuilt")));
+        assert!(a.clean());
+        let (b, _) = t.step("s3", "true", "");
+        assert!(b.is_none());
     }
 
     #[test]

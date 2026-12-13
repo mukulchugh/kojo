@@ -3,8 +3,20 @@
   "hooks": {
     "beforeShellExecution": [
       {
-        "command": "./scripts/kojo-guard.sh",
+        "command": "kojo guard || exit 2",
         "timeout": 10
+      }
+    ],
+    "afterShellExecution": [
+      {
+        "command": "kojo guard --post || exit 2",
+        "timeout": 30
+      }
+    ],
+    "afterFileEdit": [
+      {
+        "command": "kojo guard --post || exit 2",
+        "timeout": 30
       }
     ]
   }

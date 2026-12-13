@@ -431,7 +431,25 @@ fn run_guard(verify: bool, post: bool) -> i32 {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let root = kojo_core::git::toplevel(&cwd);
     if post {
+        let blocked = |msg: &str| {
+            let a = kojo_core::post_guard::After::problem(msg);
+            eprintln!("{}", a.message());
+            println!("{}", a.to_json());
+            a.exit_code()
+        };
+        if raw.trim().is_empty() {
+            return blocked("the hook input is empty, so the step cannot be checked");
+        }
         let Some(root) = root else {
+            let git_runs = std::process::Command::new("git")
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| o.status.success());
+            if !git_runs {
+                return blocked(
+                    "git is not installed or does not run, so protected paths cannot be checked",
+                );
+            }
             println!("{}", serde_json::json!({"continue": true}));
             return 0;
         };
@@ -442,12 +460,11 @@ fn run_guard(verify: bool, post: bool) -> i32 {
         println!("{}", a.to_json());
         return a.exit_code();
     }
-    let d = guard::decide(&raw, root.as_deref(), tamper);
+    let mut d = guard::decide(&raw, root.as_deref(), tamper);
     if let Some(root) = root.as_deref() {
         if d.permission != guard::Permission::Deny {
-            let asked = d.permission == guard::Permission::Ask;
-            if let Err(e) = kojo_core::post_guard::snapshot(&raw, root, asked) {
-                eprintln!("kojo guard: the before-command snapshot failed ({e}); the after-command check will fail closed");
+            if let Some((deny, why)) = kojo_core::post_guard::before(&raw, root) {
+                d = d.stronger(deny, &why);
             }
         }
     }
@@ -510,10 +527,31 @@ fn run_install(
         ));
         return emit(&r.done(2), false);
     }
-    emit(
+    let code = emit(
         &install::install(&plugin, &h, target.as_deref(), dry_run),
         false,
-    )
+    );
+    if dry_run {
+        return code;
+    }
+    // Skills alone leave the guard unwired; wire both steps in the repo this runs in.
+    // Only a Kojo-ready repo (kojo.json at its root) is wired; kojo init wires the rest.
+    let ready = kojo_core::git::toplevel(&cwd).filter(|t| t.join(kojo_core::CONFIG_NAME).is_file());
+    match ready.map(|t| kojo_core::hooks::wire(&t)) {
+        Some(Ok(c)) if !c.is_empty() => {
+            eprintln!(
+                "WIRED kojo guard (before) and kojo guard --post (after) in {}",
+                c.join(", ")
+            );
+            code
+        }
+        Some(Err(e)) => {
+            eprintln!("ERROR hooks: {e}");
+            eprintln!("FIX: wire PreToolUse kojo guard and PostToolUse kojo guard --post by hand, then run kojo doctor");
+            code.max(1)
+        }
+        _ => code,
+    }
 }
 
 fn main() {

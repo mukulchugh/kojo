@@ -93,9 +93,9 @@ kojo-skills/
   skills.lock.json              SHA-256 pin per skill folder
   agents/*.md                   subagents
   commands/*.md                 slash commands
-  cursor-hooks/hooks.json       guard hook (Cursor format)
-  hooks/hooks.json              guard hook (Claude Code format)
-  scripts/kojo-guard.sh         the guard both hooks call (+ kojo-guard.sh.sha256 pin)
+  cursor-hooks/hooks.json       kojo guard before, kojo guard --post after (Cursor format)
+  hooks/hooks.json              kojo guard before, kojo guard --post after (Claude Code format)
+  scripts/kojo-guard.sh         the older shell guard (+ kojo-guard.sh.sha256 pin); the hooks now call the kojo binary
   scripts/kojo-install.py       hash-pinned installer for any harness
   scripts/kojo-check.py         deterministic gates with exit codes
   scripts/kojo_config.py        kojo.json validator behind kojo-check.py config (stdlib only)

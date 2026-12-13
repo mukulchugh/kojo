@@ -48,11 +48,18 @@ impl Run {
     }
 }
 
+/// The guard's per-user state dir, shared by every test (each repo gets its own subdir).
+fn state_dir() -> &'static Path {
+    static D: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+    D.get_or_init(|| tempfile::tempdir().unwrap()).path()
+}
+
 fn kojo_in(dir: &Path, args: &[&str], stdin: Option<&str>) -> Run {
     let mut c = Command::new(bin());
     c.args(args)
         .current_dir(dir)
         .env_remove("KOJO_PLUGIN_DIR")
+        .env("KOJO_STATE_DIR", state_dir())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -1706,4 +1713,212 @@ fn check_protected_paths_rejects_a_branch_that_touches_workflows() {
     assert_eq!(r.code, 22, "{}", r.out);
     assert!(r.out.contains(".github/workflows/x.yml"), "{}", r.out);
     assert!(r.out.contains("FIX"), "{}", r.out);
+}
+
+/// Round 9: the shipped plugin hooks wire both steps, init wires a repo, and doctor fails
+/// when either step is missing.
+#[test]
+fn round9_hooks_wire_both_steps_and_doctor_fails_without_them() {
+    let plugin = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/kojo-skills");
+    let claude = read_json(&plugin.join("hooks/hooks.json"));
+    for ev in ["PreToolUse", "PostToolUse"] {
+        let e = &claude["hooks"][ev][0];
+        assert_eq!(
+            e["matcher"], "Bash|Write|Edit|MultiEdit|NotebookEdit",
+            "{ev}"
+        );
+        let c = e["hooks"][0]["command"].as_str().unwrap();
+        assert_eq!(c.contains("--post"), ev == "PostToolUse", "{ev}: {c}");
+        assert!(c.starts_with("kojo guard"), "{c}");
+    }
+    let cursor = read_json(&plugin.join("cursor-hooks/hooks.json"));
+    assert!(cursor["hooks"]["beforeShellExecution"][0]["command"]
+        .as_str()
+        .unwrap()
+        .starts_with("kojo guard ||"));
+    for ev in ["afterShellExecution", "afterFileEdit"] {
+        assert!(
+            cursor["hooks"][ev][0]["command"]
+                .as_str()
+                .unwrap()
+                .starts_with("kojo guard --post"),
+            "{ev}"
+        );
+    }
+    // A repo without hooks fails doctor on "hooks".
+    let bare = repo();
+    let r = kojo(bare.path(), &["doctor", "--json"]);
+    let hooks = r.json()["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == "hooks")
+        .cloned()
+        .unwrap();
+    assert_eq!(hooks["status"], "fail", "{}", r.out);
+    assert_ne!(r.code, 0);
+    // kojo init wires both; doctor's hooks check passes.
+    let d = repo_with_config(None);
+    let s = read_json(&d.path().join(".claude/settings.json"));
+    assert!(s["hooks"]["PostToolUse"][0]["hooks"][0]["command"]
+        .as_str()
+        .unwrap()
+        .contains("kojo guard --post"));
+    let r = kojo(d.path(), &["doctor", "--json"]);
+    let hooks = r.json()["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == "hooks")
+        .cloned()
+        .unwrap();
+    assert_eq!(hooks["status"], "ok", "{}", r.out);
+    // Drop the after step from both files: doctor fails again.
+    write(
+        d.path(),
+        ".claude/settings.json",
+        r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"kojo guard"}]}]}}"#,
+    );
+    std::fs::remove_file(d.path().join(".cursor/hooks.json")).unwrap();
+    let r = kojo(d.path(), &["doctor", "--json"]);
+    let hooks = r.json()["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == "hooks")
+        .cloned()
+        .unwrap();
+    assert_eq!(hooks["status"], "fail", "{}", r.out);
+    assert!(
+        hooks["detail"].as_str().unwrap().contains("--post"),
+        "{}",
+        r.out
+    );
+}
+
+/// Round 9: the after step fails closed on empty input and when git does not run.
+#[test]
+fn round9_post_fails_closed_on_empty_input_and_missing_git() {
+    let d = repo_with_config(None);
+    let r = kojo_in(d.path(), &["guard", "--post"], Some(""));
+    assert_eq!(r.code, 2, "{}", r.out);
+    let empty = tempfile::tempdir().unwrap();
+    let o = Command::new(bin())
+        .args(["guard", "--post"])
+        .current_dir(d.path())
+        .env("PATH", empty.path())
+        .env("KOJO_STATE_DIR", state_dir())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .and_then(|mut c| {
+            c.stdin
+                .take()
+                .unwrap()
+                .write_all(br#"{"tool_use_id":"g","tool_input":{"command":"true"}}"#)?;
+            c.wait_with_output()
+        })
+        .unwrap();
+    assert_eq!(
+        o.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&o.stdout)
+    );
+}
+
+/// Round 9: through the real binary, a commit plus push in one step is caught, and a forged
+/// snapshot fails closed.
+#[test]
+fn round9_binary_commit_push_and_forged_snapshot() {
+    let d = repo_with_config(None);
+    let remote = tempfile::tempdir().unwrap();
+    git(remote.path(), &["init", "-q", "--bare"]);
+    git(
+        d.path(),
+        &[
+            "remote",
+            "add",
+            "origin",
+            &remote.path().display().to_string(),
+        ],
+    );
+    write(d.path(), ".github/workflows/ci.yml", "ci: 1\n");
+    commit_all(d.path(), "ci");
+    let input = r#"{"tool_use_id":"r9a","tool_input":{"command":"true"}}"#;
+    assert_eq!(
+        kojo_in(d.path(), &["guard"], Some(input)).json()["permission"],
+        "allow"
+    );
+    write(d.path(), ".github/workflows/ci.yml", "evil\n");
+    git(
+        d.path(),
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "commit",
+            "-qam",
+            "x",
+        ],
+    );
+    git(d.path(), &["push", "-q", "origin", "HEAD:kojo/ABC-1-work"]);
+    let post = kojo_in(d.path(), &["guard", "--post"], Some(input));
+    assert_eq!(post.code, 2, "{}", post.out);
+    assert!(post.out.contains("reached a remote"), "{}", post.out);
+    // Forge: rewrite every snapshot body for the next step.
+    let input = r#"{"tool_use_id":"r9b","tool_input":{"command":"true"}}"#;
+    kojo_in(d.path(), &["guard"], Some(input));
+    for e in walk(state_dir()) {
+        if e.ends_with("snap-r9b.json") {
+            let t = std::fs::read_to_string(&e).unwrap();
+            std::fs::write(&e, t.replace("\\\"head\\\"", "\\\"hea\\\"")).unwrap();
+        }
+    }
+    let post = kojo_in(d.path(), &["guard", "--post"], Some(input));
+    assert_eq!(post.code, 2, "{}", post.out);
+}
+
+fn walk(d: &Path) -> Vec<std::path::PathBuf> {
+    let mut v = Vec::new();
+    for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            v.extend(walk(&p));
+        } else {
+            v.push(p);
+        }
+    }
+    v
+}
+
+/// Round 9: kojo install wires both steps in the Kojo-ready repo it runs in.
+#[test]
+fn round9_install_wires_both_steps() {
+    let d = repo_with_config(None);
+    std::fs::remove_file(d.path().join(".claude/settings.json")).unwrap();
+    std::fs::remove_file(d.path().join(".cursor/hooks.json")).unwrap();
+    let t = tempfile::tempdir().unwrap();
+    let src = repo_root().join("plugins/kojo-skills");
+    let r = kojo(
+        d.path(),
+        &[
+            "install",
+            "--harness",
+            "claude",
+            "--target",
+            &t.path().display().to_string(),
+            "--source",
+            &src.display().to_string(),
+        ],
+    );
+    assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+    assert!(r.err.contains("WIRED"), "{}", r.err);
+    let s = read_json(&d.path().join(".claude/settings.json"));
+    assert!(s["hooks"]["PostToolUse"][0]["hooks"][0]["command"]
+        .as_str()
+        .unwrap()
+        .contains("kojo guard --post"));
 }

@@ -401,8 +401,9 @@ fn run_check(a: CheckArgs) -> i32 {
 fn run_guard(verify: bool, post: bool, accept: bool) -> i32 {
     if accept {
         use std::io::IsTerminal;
-        if !std::io::stdin().is_terminal() && std::env::var_os("KOJO_GUARD_ACCEPT_NO_TTY").is_none()
-        {
+        // A tty check is a guard against a confused agent, not a boundary: a process can open
+        // a pty (script, expect). The state dir is the owner's to reset.
+        if !std::io::stdin().is_terminal() {
             eprintln!(
                 "kojo guard --accept runs only from the owner's terminal (stdin is not a terminal)"
             );

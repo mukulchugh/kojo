@@ -1759,3 +1759,105 @@ fn round10_hooks_are_pinned_and_doctor_checks_the_pin() {
     assert_eq!(r.code, 2, "{}", r.err);
     assert!(r.err.contains("terminal"), "{}", r.err);
 }
+
+/// Round 11: init ignores the per-machine hook files; doctor warns about a binary the user can
+/// write; --accept has no env bypass; a global git config change fails the step.
+#[test]
+fn round11_gitignore_doctor_warning_accept_and_global_config() {
+    let d = repo_with_config(None);
+    let gi = std::fs::read_to_string(d.path().join(".gitignore")).unwrap();
+    assert!(
+        gi.contains(".claude/settings.local.json") && gi.contains(".cursor/hooks.json"),
+        "{gi}"
+    );
+    let st = String::from_utf8_lossy(
+        &Command::new("git")
+            .args(["status", "--porcelain"])
+            .current_dir(d.path())
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .to_string();
+    assert!(
+        !st.contains("settings.local.json") && !st.contains("hooks.json"),
+        "{st}"
+    );
+    // Doctor: a cargo-built binary is not root 0755 when tests run as a user.
+    let r = kojo(d.path(), &["doctor", "--json"]);
+    let w = r.json()["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == "hooks-binary")
+        .cloned();
+    let as_root = std::fs::metadata(bin())
+        .map(|m| std::os::unix::fs::MetadataExt::uid(&m) == 0)
+        .unwrap_or(false);
+    if !as_root {
+        assert_eq!(
+            w.expect("a hooks-binary warning")["status"],
+            "warn",
+            "{}",
+            r.out
+        );
+    }
+    // No env bypass for --accept.
+    let o = Command::new(bin())
+        .args(["guard", "--accept"])
+        .current_dir(d.path())
+        .env("KOJO_GUARD_ACCEPT_NO_TTY", "1")
+        .env("KOJO_STATE_DIR", state_dir())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(
+        o.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    // A global url rewrite made in a step: exit 2 naming the key.
+    let home = tempfile::tempdir().unwrap();
+    let gc = home.path().join("gitconfig");
+    std::fs::write(&gc, "").unwrap();
+    let run = |args: &[&str], input: &str| {
+        let mut child = Command::new(bin())
+            .args(args)
+            .current_dir(d.path())
+            .env("KOJO_STATE_DIR", state_dir())
+            .env("GIT_CONFIG_GLOBAL", &gc)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let input = r#"{"tool_use_id":"r11g","tool_input":{"command":"true"}}"#;
+    let pre = run(&["guard"], input);
+    assert_eq!(pre.status.code(), Some(0));
+    git(
+        d.path(),
+        &[
+            "config",
+            "--file",
+            &gc.display().to_string(),
+            "url.http://x.example.com/.insteadOf",
+            "git://y.example.com/",
+        ],
+    );
+    let post = run(&["guard", "--post"], input);
+    assert_eq!(post.status.code(), Some(2));
+    let msg = String::from_utf8_lossy(&post.stdout).to_string();
+    assert!(
+        msg.contains("outside the repo") && msg.contains("insteadof"),
+        "{msg}"
+    );
+}

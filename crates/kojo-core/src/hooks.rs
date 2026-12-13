@@ -43,12 +43,12 @@ fn file_sha(p: &Path) -> Result<String, String> {
 /// The hook command: check the pinned sha256, then run the guard. Any failure exits 2.
 pub fn command(exe: &str, sha: &str, post: bool) -> String {
     let step = if post { "guard --post" } else { "guard" };
-    format!("{CHECK_HEAD}{exe}{CHECK_MID}{exe}{CHECK_CUT}{sha}{CHECK_FAIL}{exe}' {step} || exit 2")
+    format!("[ -x '{exe}' ] || {{ echo 'kojo hook: the pinned kojo binary {exe} is missing, so the guard cannot run. The owner reinstalls kojo and runs kojo init.' >&2; exit 2; }}; {CHECK_HEAD}{exe}{CHECK_MID}{exe}{CHECK_CUT}{sha}{CHECK_FAIL}{exe}' {step} || exit 2")
 }
 
 /// (post, exe, sha) when cmd is exactly a command this module writes.
 fn parse(cmd: &str) -> Option<(bool, String, String)> {
-    let rest = cmd.strip_prefix(CHECK_HEAD)?;
+    let rest = &cmd[cmd.find(CHECK_HEAD)? + CHECK_HEAD.len()..];
     let (exe, _) = rest.split_once(CHECK_MID)?;
     let (_, after) = rest.split_once(CHECK_CUT)?;
     let (sha, _) = after.split_once(CHECK_FAIL)?;
@@ -337,6 +337,26 @@ pub fn wire_with(root: &Path, exe: &str, sha: &str) -> Result<Vec<String>, Strin
             changed.push(file.to_string());
         }
     }
+    // Both files hold this machine's absolute binary path: keep them out of git.
+    let gi = root.join(".gitignore");
+    let cur = std::fs::read_to_string(&gi).unwrap_or_default();
+    let missing: Vec<&str> = [CLAUDE, CURSOR]
+        .into_iter()
+        .filter(|f| !cur.lines().any(|l| l.trim().trim_start_matches('/') == *f))
+        .collect();
+    if !missing.is_empty() {
+        let mut text = cur.clone();
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str("# kojo guard hooks (absolute binary path, per machine)\n");
+        for f in missing {
+            text.push_str(f);
+            text.push('\n');
+        }
+        std::fs::write(&gi, text).map_err(|e| format!("cannot write .gitignore: {e}"))?;
+        changed.push(".gitignore".to_string());
+    }
     Ok(changed)
 }
 
@@ -367,6 +387,47 @@ pub fn check(root: &Path) -> Result<String, String> {
     ))
 }
 
+/// Why a pinned binary is not hardened: a binary the agent's user owns or can write can be
+/// swapped between the hook's sha256 check and its run. Hardened means root-owned, mode 0755.
+pub fn hardening_warning(exe: &str) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::metadata(exe).ok()?;
+        if m.uid() != 0 || m.mode() & 0o7777 != 0o755 {
+            return Some(format!(
+                "{exe} is owned by uid {} with mode {:o}; a process running as this user can swap it between the hook's sha256 check and its run",
+                m.uid(),
+                m.mode() & 0o7777
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = exe;
+    None
+}
+
+/// Hardening warnings for every pinned binary the repo's hooks name.
+pub fn binary_warnings(root: &Path) -> Vec<String> {
+    let mut exes: Vec<String> = Vec::new();
+    for file in [CLAUDE_SHARED, CLAUDE, CURSOR] {
+        let Ok(Some(v)) = read_json(&root.join(file)) else {
+            continue;
+        };
+        let (pre, post) = events(file);
+        for ev in pre.iter().chain(post) {
+            for (c, _) in commands(&v, ev) {
+                if let Some((_, exe, _)) = parse(&c) {
+                    exes.push(exe);
+                }
+            }
+        }
+    }
+    exes.sort();
+    exes.dedup();
+    exes.iter().filter_map(|e| hardening_warning(e)).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -389,7 +450,9 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let (exe, sha) = fake_exe(d.path());
         assert!(check(d.path()).is_err());
-        assert_eq!(wire_with(d.path(), &exe, &sha).unwrap().len(), 2);
+        assert_eq!(wire_with(d.path(), &exe, &sha).unwrap().len(), 3);
+        let gi = std::fs::read_to_string(d.path().join(".gitignore")).unwrap();
+        assert!(gi.contains(".claude/settings.local.json") && gi.contains(".cursor/hooks.json"));
         assert!(check(d.path()).is_ok(), "{:?}", check(d.path()));
         assert!(
             wire_with(d.path(), &exe, &sha).unwrap().is_empty(),
@@ -426,6 +489,42 @@ mod tests {
             "the hook itself refuses a swapped binary"
         );
         assert!(!String::from_utf8_lossy(&o.stdout).contains("swapped"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn round11_a_user_owned_or_writable_binary_gets_a_hardening_warning() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let (exe, sha) = fake_exe(d.path());
+        let w =
+            hardening_warning(&exe).expect("a temp binary is not root 0755 (or is not root-owned)");
+        assert!(w.contains("swap it"), "{w}");
+        wire_with(d.path(), &exe, &sha).unwrap();
+        assert_eq!(binary_warnings(d.path()).len(), 1);
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(hardening_warning(&exe).unwrap().contains("775"));
+    }
+
+    #[test]
+    fn round11_a_missing_pinned_binary_says_missing() {
+        let d = tempfile::tempdir().unwrap();
+        let (exe, sha) = fake_exe(d.path());
+        wire_with(d.path(), &exe, &sha).unwrap();
+        std::fs::remove_file(&exe).unwrap();
+        let e = check(d.path()).unwrap_err();
+        assert!(e.contains("is missing"), "{e}");
+        let o = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(command(&exe, &sha, false))
+            .output()
+            .unwrap();
+        assert_eq!(o.status.code(), Some(2));
+        assert!(
+            String::from_utf8_lossy(&o.stderr).contains("is missing"),
+            "{}",
+            String::from_utf8_lossy(&o.stderr)
+        );
     }
 
     #[test]

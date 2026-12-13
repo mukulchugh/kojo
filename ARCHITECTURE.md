@@ -164,8 +164,8 @@ kojo init  ->  kojo init --baseline  ->  kojo doctor  ->  kojo try  ->  kojo ins
 | `kojo install --verify` / `--write-lock` | 0 | 4 lock drift / 1 write failed |
 | `kojo validate` / `kojo lint skills` | 0 | 1 errors (missing shellcheck is an error) |
 | `kojo doctor --station NAME` | 0 | 1 a station need is missing or unreachable |
-| `kojo station list\|print NAME` | 0 | 1 unknown station |
-| `kojo routines list\|print\|prompt\|install` | 0 | 1 unknown runtime or routine |
+| `kojo station list\|print NAME` | 0 | 2 unknown station |
+| `kojo routines list\|print\|prompt\|install` | 0 | 1 or 2 unknown runtime or routine |
 | `kojo mcp` | stdio JSON-RPC server (read-only tools) | |
 
 - `kojo check ready` reads a normalized `PrSnapshot` from the vcs adapter. Gates never call a vendor API.

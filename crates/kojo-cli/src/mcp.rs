@@ -91,6 +91,10 @@ fn card_status(root: &Path, card: &str) -> Result<Value, String> {
         "note": if branches.is_empty() { "no local or fetched branch names this card; the tracker card is the source of truth" } else { "git view only; the tracker card is the source of truth" }}))
 }
 
+/// Largest single field and whole handoff text (bytes of text returned to the agent).
+const HANDOFF_FIELD_MAX: usize = 2000;
+const HANDOFF_MAX: usize = 8000;
+
 fn handoff(a: &Value) -> Result<String, String> {
     let get = |k: &str| a[k].as_str().map(str::trim).unwrap_or("");
     for k in [
@@ -103,6 +107,29 @@ fn handoff(a: &Value) -> Result<String, String> {
     ] {
         if get(k).is_empty() {
             return Err(format!("{k} is required"));
+        }
+    }
+    // A post is read cold and fits one comment: cap each part and the whole text.
+    for k in [
+        "card",
+        "station",
+        "what_happened",
+        "why",
+        "evidence",
+        "next",
+        "needed_from_owner",
+        "did_not_run",
+    ] {
+        let cap = if matches!(k, "card" | "station") {
+            80
+        } else {
+            HANDOFF_FIELD_MAX
+        };
+        if get(k).chars().count() > cap {
+            return Err(format!(
+                "{k} is {} characters; the limit is {cap}. Shorten it and link the proof instead",
+                get(k).chars().count()
+            ));
         }
     }
     let needed = if get("needed_from_owner").is_empty() {
@@ -119,6 +146,12 @@ fn handoff(a: &Value) -> Result<String, String> {
         "**{} handoff from {}**\n\n**What happened:** {}\n\n**Why:** {}\n\n**Evidence:** {}\n\n**What is next:** {}\n\n**Needed from the owner:** {}\n\n**What did not run:** {}\n\nWritten by Kojo ({})\n",
         get("card"), get("station"), get("what_happened"), get("why"), get("evidence"), get("next"), needed, dnr, get("station")
     );
+    if text.len() > HANDOFF_MAX {
+        return Err(format!(
+            "the handoff is {} bytes; the limit is {HANDOFF_MAX}. Shorten it and link the proof instead",
+            text.len()
+        ));
+    }
     if text.contains('\u{2014}') {
         return Err("the handoff contains an em dash; use a comma, colon or period".into());
     }
@@ -300,6 +333,19 @@ mod tests {
             assert!(ok.contains(h), "{h}");
         }
         assert!(handoff(&json!({"card": "ABC-1"})).is_err());
+    }
+
+    #[test]
+    fn handoff_output_is_capped() {
+        let big = "x".repeat(HANDOFF_FIELD_MAX + 1);
+        let e = handoff(&json!({"card": "ABC-1", "station": "maker", "what_happened": big, "why": "s", "evidence": "e", "next": "n"})).unwrap_err();
+        assert!(e.contains("what_happened") && e.contains("limit"), "{e}");
+        // Every field under its cap can still add up to more than the whole-text cap.
+        let f = "y".repeat(HANDOFF_FIELD_MAX);
+        let e = handoff(&json!({"card": "ABC-1", "station": "maker", "what_happened": f, "why": f, "evidence": f, "next": f, "needed_from_owner": f})).unwrap_err();
+        assert!(e.contains("bytes"), "{e}");
+        let ok = "z".repeat(HANDOFF_FIELD_MAX);
+        assert!(handoff(&json!({"card": "ABC-1", "station": "maker", "what_happened": ok, "why": "s", "evidence": "e", "next": "n"})).is_ok());
     }
 
     #[test]

@@ -98,17 +98,29 @@ fn value_for(key: &str, cfg: Option<&Value>) -> Option<String> {
     (!s.is_empty() && !placeholder.contains(&s.as_str())).then_some(s)
 }
 
+/// Standard base64. The prompt goes into the workflow encoded, so nothing in it (a `${{` expression from
+/// kojo.json, a line that ends a heredoc) can be read by GitHub Actions or the shell as code.
+fn b64(s: &str) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for c in s.as_bytes().chunks(3) {
+        let n = (u32::from(c[0]) << 16)
+            | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*c.get(2).unwrap_or(&0));
+        for i in 0..4 {
+            if i <= c.len() {
+                out.push(A[((n >> (18 - 6 * i)) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
 /// The marker every written form carries, one per routine, so doctor can find it.
 pub fn marker(name: &str) -> String {
     format!("kojo-routine: {name}")
-}
-
-fn indent(s: &str, n: usize) -> String {
-    let pad = " ".repeat(n);
-    s.lines()
-        .map(|l| format!("{pad}{l}"))
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 /// The files one runtime needs: (file name, contents).
@@ -168,15 +180,14 @@ pub fn render(runtime: &str, cfg: Option<&Value>) -> Result<Vec<(String, String)
             .map(|r| {
                 let (p, _) = fill(&r.prompt, cfg);
                 let y = format!(
-                    "# {}\n# Written by kojo as a file only. Review it, then move it to .github/workflows/ yourself.\n# Kojo never pushes or enables a workflow. Set the repo variable KOJO_AGENT_CMD to your\n# runtime's headless command (reads the prompt on stdin) and its secrets in the runner.\nname: kojo {}\non:\n  schedule:\n    - cron: \"{}\"\n  workflow_dispatch: {{}}\npermissions:\n  contents: read\njobs:\n  run:\n    runs-on: ubuntu-latest\n    timeout-minutes: 30\n    steps:\n      - uses: actions/checkout@v4\n      - name: Write the {} prompt\n        run: |\n          cat > \"$RUNNER_TEMP/prompt.txt\" <<'KOJO_PROMPT'\n{}\n          KOJO_PROMPT\n      - name: Run the {} station\n        env:\n          KOJO_AGENT_CMD: DOLLAR{{{{ vars.KOJO_AGENT_CMD }}}}\n        run: $KOJO_AGENT_CMD < \"$RUNNER_TEMP/prompt.txt\"\n",
+                    "# {}\n# Written by kojo as a file only. Review it, then move it to .github/workflows/ yourself.\n# Kojo never pushes or enables a workflow. Set the repo variable KOJO_AGENT_CMD to your\n# runtime's headless command (reads the prompt on stdin) and its secrets in the runner.\nname: kojo {}\non:\n  schedule:\n    - cron: \"{}\"\n  workflow_dispatch: {{}}\npermissions:\n  contents: read\njobs:\n  run:\n    runs-on: ubuntu-latest\n    timeout-minutes: 30\n    steps:\n      - uses: actions/checkout@v4\n      - name: Write the {} prompt\n        run: |\n          echo '{}' | base64 -d > \"$RUNNER_TEMP/prompt.txt\"\n      - name: Run the {} station\n        env:\n          KOJO_AGENT_CMD: ${{{{ vars.KOJO_AGENT_CMD }}}}\n        run: $KOJO_AGENT_CMD < \"$RUNNER_TEMP/prompt.txt\"\n",
                     marker(&r.name),
                     r.name,
                     r.trigger.schedule,
                     r.station,
-                    indent(&p, 10),
+                    b64(&p),
                     r.station
-                )
-                .replace("DOLLAR", "$");
+                );
                 (format!("kojo-{}.yml", r.name), y)
             })
             .collect()),
@@ -278,6 +289,42 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A kojo.json value must not become workflow code: it is written base64-encoded.
+    #[test]
+    fn github_actions_prompt_is_encoded_so_an_expression_cannot_inject() {
+        let mut c = cfg();
+        c["repo"]["name"] = json!("x ${{ secrets.TOKEN }}\nKOJO_PROMPT\necho pwned");
+        let files = render("github-actions", Some(&c)).unwrap();
+        for (_, y) in &files {
+            assert!(
+                !y.contains("secrets.TOKEN"),
+                "expression left in the workflow"
+            );
+            assert!(!y.contains("pwned") && !y.contains("KOJO_PROMPT"));
+            assert!(y.contains("base64 -d"));
+            // The only expression is the repo variable the template itself names.
+            assert_eq!(y.matches("${{").count(), 1, "{y}");
+        }
+        let y = &files[0].1;
+        let enc = y
+            .split("echo '")
+            .nth(1)
+            .unwrap()
+            .split('\'')
+            .next()
+            .unwrap();
+        let o = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("echo '{enc}' | base64 -d"))
+            .output()
+            .unwrap();
+        let back = String::from_utf8_lossy(&o.stdout);
+        assert!(
+            back.contains("secrets.TOKEN") && back.contains("pwned"),
+            "round trip: {back}"
+        );
     }
 
     #[test]

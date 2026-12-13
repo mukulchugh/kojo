@@ -1616,7 +1616,12 @@ fn gate_ready_needs_matching_station_and_distinct_sessions() {
 #[test]
 fn guard_cli_empty_or_cut_off_stdin_is_denied() {
     let d = repo_with_config(None);
-    for input in ["", "{\"tool_input\":{\"command\":\"ls"] {
+    for input in [
+        "",
+        "{\"tool_input\":{\"command\":\"ls",
+        "{}",
+        "{\"tool_name\":\"Bash\"}",
+    ] {
         let r = kojo_in(d.path(), &["guard"], Some(input));
         assert_eq!(r.code, 2, "{input:?}: {}", r.out);
         assert_eq!(r.json()["permission"], "deny", "{input:?}");

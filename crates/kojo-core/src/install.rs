@@ -439,6 +439,34 @@ fn default_target(harness: &str) -> Option<String> {
         .map(String::from)
 }
 
+/// Where `install` puts a harness's skills (the harness file's install_target, else the adapter
+/// default) and the folder its runtime reads when that differs (`link_target`).
+pub fn skills_folders(p: &Plugin, harness: &str) -> Result<(PathBuf, Option<PathBuf>), String> {
+    let hfile = p.root.join("harness").join(format!("{harness}.yaml"));
+    let h = std::fs::read_to_string(&hfile)
+        .ok()
+        .and_then(|t| load_yaml(&t).ok());
+    let key = |k: &str| {
+        h.as_ref()
+            .and_then(|h| h.get(k))
+            .and_then(Value::as_str)
+            .map(String::from)
+    };
+    let t = key("install_target")
+        .or_else(|| default_target(harness))
+        .ok_or_else(|| format!("no install folder known for harness {harness}"))?;
+    let link = key("link_target").map(|l| safe_target(&l)).transpose()?;
+    Ok((safe_target(&t)?, link))
+}
+
+/// How many pinned skills the Kojo manifest in `dir` lists (None when nothing was installed there).
+pub fn installed_count(dir: &Path) -> Option<usize> {
+    let v: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join(".kojo-installed.json")).ok()?)
+            .ok()?;
+    Some(v.get("skills")?.as_object()?.len())
+}
+
 /// Install pinned skills for one harness into `target` (or the harness default).
 pub fn install(p: &Plugin, harness: &str, target: Option<&Path>, dry: bool) -> Report {
     let mut r = Report::new();

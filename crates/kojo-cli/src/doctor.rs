@@ -37,6 +37,89 @@ fn fail(id: &'static str, detail: impl Into<String>, fix: impl Into<String>) -> 
     }
 }
 
+/// The harness name for the repo's runtime (None for a runtime kojo install does not know).
+fn harness_of(root: &Path) -> Option<&'static str> {
+    let kind = config::load(root).ok().and_then(|c| {
+        c.raw
+            .pointer("/adapters/runtime/kind")
+            .and_then(Value::as_str)
+            .map(String::from)
+    })?;
+    match kind.as_str() {
+        "claude-code" => Some("claude"),
+        "codex" => Some("codex"),
+        "grok" => Some("grok"),
+        "cursor" => Some("cursor"),
+        "pi" => Some("pi"),
+        _ => None,
+    }
+}
+
+/// Checks the folder the skills actually went into (the harness install_target), and, when the
+/// runtime reads another folder (link_target), that the skills are visible there too.
+fn installed_skills_check(root: &Path, p: &install::Plugin) -> Check {
+    let Some(h) = harness_of(root) else {
+        return ok(
+            "skills-installed",
+            "this runtime has no skills folder to check",
+        );
+    };
+    let (dir, link) = match install::skills_folders(p, h) {
+        Ok(x) => x,
+        Err(e) => {
+            return warn(
+                "skills-installed",
+                e,
+                format!("kojo install --harness {h} --target <skills folder>"),
+            );
+        }
+    };
+    let want = install::skill_names(&p.skills_dir()).len();
+    match install::installed_count(&dir) {
+        None => warn(
+            "skills-installed",
+            format!("no Kojo skills installed in {}", dir.display()),
+            format!("kojo install --harness {h}"),
+        ),
+        Some(n) if n < want => warn(
+            "skills-installed",
+            format!("{n} of {want} skills installed in {}", dir.display()),
+            format!("kojo install --harness {h}"),
+        ),
+        Some(n) => match link {
+            Some(l) if !l.join(".kojo-installed.json").exists() && !skills_visible(&dir, &l) => {
+                warn(
+                    "skills-installed",
+                    format!(
+                        "{n} skills in {}, but {h} reads {}",
+                        dir.display(),
+                        l.display()
+                    ),
+                    format!(
+                        "link them: mkdir -p {l} && for s in {d}/*/; do ln -s \"$s\" {l}/; done",
+                        l = l.display(),
+                        d = dir.display()
+                    ),
+                )
+            }
+            _ => ok(
+                "skills-installed",
+                format!("{n} skills installed in {}", dir.display()),
+            ),
+        },
+    }
+}
+
+/// True when the link folder holds an entry for the first installed skill (a link or a copy).
+fn skills_visible(dir: &Path, link: &Path) -> bool {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .any(|e| link.join(e.file_name()).exists())
+}
+
 fn checks(root: &Path) -> Vec<Check> {
     let mut c = Vec::new();
     match git::toplevel(root) {
@@ -296,6 +379,9 @@ fn checks(root: &Path) -> Vec<Check> {
     match install::find_plugin(root) {
         Some(p) => {
             let probs = install::verify_lock(&p);
+            if probs.is_empty() {
+                c.push(installed_skills_check(root, &p));
+            }
             c.push(if probs.is_empty() {
                 ok(
                     "skills",

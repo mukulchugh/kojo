@@ -2215,3 +2215,81 @@ fn round12_accept_is_gone_even_through_script() {
         assert_ne!(o.status.code(), Some(0), "{out}");
     }
 }
+
+/// Round 12 R2: doctor checks the folder the skills actually went into, and the folder the
+/// runtime reads (link_target) when that differs.
+#[test]
+fn round12_doctor_checks_the_folder_the_skills_went_into() {
+    let d = repo_with_config(None);
+    let mut cfg: Value =
+        serde_json::from_str(&std::fs::read_to_string(d.path().join("kojo.json")).unwrap())
+            .unwrap();
+    cfg["adapters"]["runtime"]["kind"] = Value::String("claude-code".into());
+    std::fs::write(
+        d.path().join("kojo.json"),
+        serde_json::to_string_pretty(&cfg).unwrap(),
+    )
+    .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let plugin = repo_root().join("plugins/kojo-skills");
+    let check = |home: &Path| -> Value {
+        let r = kojo_env(
+            d.path(),
+            &["doctor", "--json"],
+            "",
+            &[("HOME", home), ("KOJO_PLUGIN_DIR", plugin.as_path())],
+        );
+        r.json()["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == "skills-installed")
+            .cloned()
+            .unwrap_or_else(|| panic!("no skills-installed check: {}", r.out))
+    };
+    let c = check(home.path());
+    assert_eq!(c["status"], "warn", "{c}");
+    assert!(
+        c["detail"].as_str().unwrap().contains(".agents/skills"),
+        "{c}"
+    );
+    assert!(
+        c["fix"]
+            .as_str()
+            .unwrap()
+            .contains("kojo install --harness claude"),
+        "{c}"
+    );
+    let r = kojo_env(
+        d.path(),
+        &[
+            "install",
+            "--harness",
+            "claude",
+            "--source",
+            plugin.to_str().unwrap(),
+        ],
+        "",
+        &[("HOME", home.path())],
+    );
+    assert_eq!(r.code, 0, "{}", r.out);
+    // Installed to ~/.agents/skills, but Claude reads ~/.claude/skills: say so, with the command.
+    let c = check(home.path());
+    assert_eq!(c["status"], "warn", "{c}");
+    assert!(
+        c["detail"].as_str().unwrap().contains(".claude/skills"),
+        "{c}"
+    );
+    assert!(c["fix"].as_str().unwrap().contains("ln -s"), "{c}");
+    let link = home.path().join(".claude/skills");
+    std::fs::create_dir_all(&link).unwrap();
+    for e in std::fs::read_dir(home.path().join(".agents/skills"))
+        .unwrap()
+        .flatten()
+    {
+        if e.path().is_dir() {
+            std::os::unix::fs::symlink(e.path(), link.join(e.file_name())).unwrap();
+        }
+    }
+    assert_eq!(check(home.path())["status"], "ok");
+}

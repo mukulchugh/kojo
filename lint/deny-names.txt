@@ -1,7 +1,7 @@
-# Names that must never appear in the skills plugin or in crates/, packages/ and ARCHITECTURE.md.
-# One case-insensitive regex per line. kojo lint skills reads this file; the station and routine
-# tests read it too. Keep org-specific names here, not in code.
-quivly
-mukul
-\bdesk-[0-9]
-\bdesk-<
+# Names that must not appear in this repo, stored as sha256 of the lowercase name so this file does not publish them.
+# word <length> <sha256>: any text containing that word (case-insensitive, also inside longer words).
+# prefix <sha256>: that word followed by a dash and a digit or <, like a tracker card id.
+# Add one: printf %s 'name' | tr A-Z a-z | sha256sum, then add a word line with the name's length.
+word 6 485354bfb97ac69095795f05839340e2180948f1e42cdeba995554b0e8f38bc0
+word 5 df1af47fc887ed8bf1a55d8a9da8b27c41981816e7a12859cf8396582f1b6ba9
+prefix 2ff04f008fd44e89e77ffcc7fcb64e7e91b245596c642b4357448c99043c71cd

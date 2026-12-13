@@ -8,7 +8,7 @@ This directory holds the sample-org values layered on top of the generic core at
 
 | Setting | Value |
 |---|---|
-| **Owner (`<OWNER>`)** | the Owner Chugh |
+| **Owner (`<OWNER>`)** | the Owner |
 | **Target application repo** | `your-org/sample-app` |
 | **Base branch for PRs** | `staging` (never `main`) |
 | **Production branch** | `main` (Owner promotes by hand) |

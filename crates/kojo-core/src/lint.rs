@@ -62,25 +62,6 @@ fn rx(s: &str) -> Regex {
     Regex::new(s).expect("static regex")
 }
 
-fn secret_patterns(strict: bool) -> Vec<(Regex, &'static str)> {
-    let mut v = vec![
-        (rx(r"gh[pousr]_[A-Za-z0-9]{30,}"), "GitHub token"),
-        (rx(r"github_pat_[A-Za-z0-9_]{30,}"), "GitHub token"),
-        (rx(r"AKIA[0-9A-Z]{16}"), "AWS key"),
-        (rx(r"xox[baprs]-[A-Za-z0-9-]{10,}"), "chat token"),
-        (rx(r"lin_api_[A-Za-z0-9]{20,}"), "tracker key"),
-        (rx(r"sk-[A-Za-z0-9]{32,}"), "API key"),
-        (rx(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"), "private key"),
-    ];
-    if strict {
-        v.push((
-            rx(r#"(?i)(api[_-]?key|secret|token|password)\s*[:=]\s*['"][A-Za-z0-9/+_-]{16,}['"]"#),
-            "assigned secret",
-        ));
-    }
-    v
-}
-
 fn walk(root: &Path) -> impl Iterator<Item = PathBuf> {
     WalkDir::new(root)
         .sort_by_file_name()
@@ -642,7 +623,6 @@ pub fn validate(root: &Path) -> LintOut {
             skills.len()
         ));
     }
-    let secrets = secret_patterns(false);
     for f in walk(root) {
         let Some(t) = read(&f) else { continue };
         let base = f
@@ -652,10 +632,9 @@ pub fn validate(root: &Path) -> LintOut {
         if t.contains(EM) && !base.starts_with("Apache-2.0") {
             v.err(&f, "contains an em dash");
         }
-        for (r, label) in &secrets {
-            if r.is_match(&t) {
-                v.err(&f, format!("looks like it contains a secret ({label})"));
-            }
+        // One secret list for the whole tool (schema.rs), never a second copy here.
+        if let Some(label) = crate::schema::secret_problem(&t) {
+            v.err(&f, format!("looks like it contains a secret ({label})"));
         }
     }
     v.out
@@ -1148,22 +1127,124 @@ fn check_plugin_files(proot: &Path, names: &BTreeSet<String>, errors: &mut Vec<S
     }
 }
 
-/// The deny-name regex from lint/deny-names.txt (one case-insensitive pattern per line).
-pub fn deny_names(root: &Path) -> Option<Regex> {
-    let text = fs::read_to_string(root.join("lint/deny-names.txt")).ok()?;
-    let pats: Vec<&str> = text
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .collect();
-    if pats.is_empty() {
-        return None;
-    }
-    Regex::new(&format!("(?i){}", pats.join("|"))).ok()
+/// Denied names, kept as sha256 hashes so lint/deny-names.txt does not publish them.
+pub struct DenyNames {
+    words: BTreeMap<usize, BTreeSet<String>>,
+    prefixes: BTreeSet<String>,
 }
 
-fn scan_tree(proot: &Path, agnostic: Option<&Regex>, errors: &mut Vec<String>) -> usize {
-    let secrets = secret_patterns(true);
+fn sha_hex(s: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(s.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+impl DenyNames {
+    /// Parses `word <len> <sha256>` and `prefix <sha256>` lines. None when there are none.
+    pub fn parse(text: &str) -> Option<DenyNames> {
+        let mut d = DenyNames {
+            words: BTreeMap::new(),
+            prefixes: BTreeSet::new(),
+        };
+        for l in text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        {
+            let p: Vec<&str> = l.split_whitespace().collect();
+            match p.as_slice() {
+                ["word", n, h] => {
+                    if let Ok(n) = n.parse::<usize>() {
+                        d.words.entry(n).or_default().insert(h.to_ascii_lowercase());
+                    }
+                }
+                ["prefix", h] => {
+                    d.prefixes.insert(h.to_ascii_lowercase());
+                }
+                _ => {}
+            }
+        }
+        (!d.words.is_empty() || !d.prefixes.is_empty()).then_some(d)
+    }
+
+    /// A short label for the first denied name in `t` (never the name itself), if any.
+    pub fn find(&self, t: &str) -> Option<String> {
+        let lower = t.to_ascii_lowercase();
+        let b = lower.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            if !b[i].is_ascii_alphanumeric() {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < b.len() && b[i].is_ascii_alphanumeric() {
+                i += 1;
+            }
+            let tok = &lower[start..i];
+            for (len, hashes) in &self.words {
+                if tok.len() < *len {
+                    continue;
+                }
+                for w in 0..=tok.len() - len {
+                    let h = sha_hex(&tok[w..w + len]);
+                    if hashes.contains(&h) {
+                        return Some(format!("a denied name (sha256 {})", &h[..8]));
+                    }
+                }
+            }
+            if !self.prefixes.is_empty() && i < b.len() && b[i] == b'-' {
+                let next = b.get(i + 1).copied().unwrap_or(0);
+                if next.is_ascii_digit() || next == b'<' {
+                    let h = sha_hex(tok);
+                    if self.prefixes.contains(&h) {
+                        return Some(format!("a denied card prefix (sha256 {})", &h[..8]));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub fn is_match(&self, t: &str) -> bool {
+        self.find(t).is_some()
+    }
+}
+
+/// The deny list from lint/deny-names.txt.
+pub fn deny_names(root: &Path) -> Option<DenyNames> {
+    DenyNames::parse(&fs::read_to_string(root.join("lint/deny-names.txt")).ok()?)
+}
+
+/// Repo files outside the plugins (root docs, examples, crates, packages, ci, routines, stations)
+/// get the same name, em dash and secret checks as the plugin files.
+fn scan_rest(root: &Path, deny: Option<&DenyNames>, errors: &mut Vec<String>) -> usize {
+    let mut n = 0;
+    for p in walk(root) {
+        let r = rel(&p, root);
+        if r.starts_with("plugins/") || r == "lint/deny-names.txt" || r == "Cargo.lock" {
+            continue;
+        }
+        let Some(t) = read(&p) else { continue };
+        n += 1;
+        // The marketplace manifests carry the publisher's name by design (owner.name).
+        let publisher = r.ends_with("/marketplace.json");
+        if let Some(m) = deny.filter(|_| !publisher).and_then(|d| d.find(&t)) {
+            errors.push(format!("{r}: names {m}; keep company and person names out of the repo (use the your-org placeholders)"));
+        }
+        if t.contains(EM) && !r.starts_with("LICENSE") && !r.contains("Apache-2.0") {
+            errors.push(format!("{r}: em dash"));
+        }
+        if let Some(l) = crate::schema::secret_problem(&t) {
+            errors.push(format!("{r}: likely secret ({l})"));
+        }
+    }
+    n
+}
+
+fn scan_tree(proot: &Path, agnostic: Option<&DenyNames>, errors: &mut Vec<String>) -> usize {
     let st = stale();
     let mut n = 0;
     for p in walk(proot) {
@@ -1173,11 +1254,13 @@ fn scan_tree(proot: &Path, agnostic: Option<&Regex>, errors: &mut Vec<String>) -
         if t.contains(EM) {
             errors.push(format!("{r}: em dash"));
         }
-        if secrets.iter().any(|(x, _)| x.is_match(&t)) {
+        if crate::schema::secret_problem(&t).is_some() {
             errors.push(format!("{r}: likely secret"));
         }
         if let Some(m) = agnostic.and_then(|a| a.find(&t)) {
-            errors.push(format!("{r}: names {:?}; the plugin must stay repo-, company- and user-agnostic (move it to examples/)", m.as_str()));
+            errors.push(format!(
+                "{r}: names {m}; the plugin must stay repo-, company- and user-agnostic"
+            ));
         }
         if (r.ends_with(".md") || r.ends_with(".mdc")) && !r.starts_with("skills/") {
             for (x, why) in &st {
@@ -1266,7 +1349,7 @@ pub fn lint_skills(o: &SkillLintOpts) -> LintOut {
     let (mut total, mut ok, mut scanned) = (0, 0, 0);
     let deny = deny_names(&o.root);
     if deny.is_none() {
-        out.errors.push("lint/deny-names.txt is missing or empty, so the company and person name check cannot run. FIX: restore lint/deny-names.txt".into());
+        out.errors.push("lint/deny-names.txt is missing or has no word or prefix lines, so the company and person name check cannot run. FIX: restore lint/deny-names.txt".into());
     }
     let mut plugins: Vec<PathBuf> = fs::read_dir(o.root.join("plugins"))
         .into_iter()
@@ -1314,6 +1397,7 @@ pub fn lint_skills(o: &SkillLintOpts) -> LintOut {
             mirror(&sroot, m, &mut out.errors);
         }
     }
+    scanned += scan_rest(&o.root, deny.as_ref(), &mut out.errors);
     let sc = find_shellcheck(o.shellcheck.as_deref());
     check_scripts(&o.root, sc.as_deref(), &mut out.errors, &mut out.notes);
     out.found.insert(
@@ -1326,3 +1410,89 @@ pub fn lint_skills(o: &SkillLintOpts) -> LintOut {
 pub const LINT_OK: &str = "every skill passes v2 shape, safety and reference checks; lock, harness, guard pin, scripts clean (shellcheck ran); 0 em dashes, 0 secrets, 0 company or person names.";
 pub const VALIDATE_OK: &str =
     "manifests parse, every skill has valid frontmatter, no em dashes, no secrets.";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Built at run time so this file never holds a key-shaped string.
+    fn fake_key() -> String {
+        format!("SG.{}.{}", "a".repeat(18), "b".repeat(18))
+    }
+
+    fn deny_text() -> String {
+        format!(
+            "# comment\nword 7 {}\nprefix {}\n",
+            sha_hex("zorbexo"),
+            sha_hex("zork")
+        )
+    }
+
+    #[test]
+    fn deny_names_are_hashed_and_never_printed() {
+        let d = DenyNames::parse(&deny_text()).unwrap();
+        assert!(
+            !deny_text().contains("zorbexo"),
+            "the list publishes no name"
+        );
+        let m = d.find("hello ZorbExo!").unwrap();
+        assert!(
+            !m.to_lowercase().contains("zorbexo"),
+            "the message hides the name: {m}"
+        );
+        assert!(d.is_match("preZORBEXOpost"), "inside a longer word");
+        assert!(!d.is_match("zorbex o and zorb"), "near misses pass");
+        assert!(d.is_match("card ZORK-12 is open"));
+        assert!(d.is_match("card zork-<n>"));
+        assert!(!d.is_match("zork is a game, zork-like, ABC-12"));
+        assert!(DenyNames::parse("# nothing\n").is_none());
+    }
+
+    #[test]
+    fn root_docs_examples_and_code_are_scanned_for_names_dashes_and_secrets() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        for (f, body) in [
+            ("README.md", "the Zorbexo team\n"),
+            ("examples/app/README.md", "owner: zork-12\n"),
+            ("crates/x/src/a.rs", "// a \u{2014} dash\n"),
+            ("docs.md", fake_key().as_str()),
+            ("plugins/p/skip.md", "Zorbexo\n"),
+            (
+                ".claude-plugin/marketplace.json",
+                "{\"owner\":{\"name\":\"Zorbexo\"}}\n",
+            ),
+        ] {
+            let p = root.join(f);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, body).unwrap();
+        }
+        let deny = DenyNames::parse(&deny_text());
+        let mut errs = Vec::new();
+        let n = scan_rest(root, deny.as_ref(), &mut errs);
+        let all = errs.join("\n");
+        assert!(all.contains("README.md: names"), "{all}");
+        assert!(all.contains("examples/app/README.md: names"), "{all}");
+        assert!(all.contains("crates/x/src/a.rs: em dash"), "{all}");
+        assert!(all.contains("docs.md: likely secret"), "{all}");
+        assert!(
+            !all.contains("plugins/"),
+            "plugins are scanned elsewhere: {all}"
+        );
+        assert!(
+            !all.contains("marketplace.json"),
+            "publisher name allowed: {all}"
+        );
+        assert_eq!(n, 5);
+    }
+
+    #[test]
+    fn the_plugin_scan_uses_the_one_secret_list() {
+        // A shape only the shared list knows (not in the old local list of seven).
+        let d = tempfile::tempdir().unwrap();
+        fs::write(d.path().join("a.md"), format!("key {}\n", fake_key())).unwrap();
+        let mut errs = Vec::new();
+        scan_tree(d.path(), None, &mut errs);
+        assert!(errs.iter().any(|e| e.contains("likely secret")), "{errs:?}");
+    }
+}

@@ -8,13 +8,25 @@ This repository is structured in two layers:
 
 ---
 
+## Install
+
+Needs Rust 1.82 or newer. Shellcheck is needed only for `kojo lint skills`.
+
+```
+cargo build --release && sudo install -m 0755 target/release/kojo /usr/local/bin/kojo
+```
+
+Root-owned 0755 keeps the guard binary out of the agent's reach (`kojo doctor` warns otherwise).
+
+---
+
 ## Quickstart
 
 1. **Fork or clone** this repository for your team's factory configuration.
 2. **Copy `examples/sample-app/`** to `examples/<your-org>/` and fill in your target app repo, Linear team key, Owner, and connectors.
 3. **Follow [`SETUP.md`](SETUP.md)** step by step to create your Linear labels, GitHub branch protections, Upstash QStash account, bots, and connectors.
 4. **Paste [`shared-template.md`](shared-template.md)** at the top of every station bot's system prompt, followed by its card from [`stations/`](stations/).
-5. **In each fresh clone of the app repo, run `kojo init` before `kojo try`.** Hook files are per machine and gitignored, so `kojo init` (or `kojo init --non-interactive`) rewires the guard, MCP and routines. Then `kojo doctor` and `kojo try`.
+5. **In each fresh clone of the app repo, run `kojo init` before `kojo try`.** Hook and MCP files are per machine and gitignored, so `kojo init` (or `kojo init --non-interactive`) writes kojo.json, stubs for `AGENTS.md` and `docs/decisions/`, the ratchet baseline, the pinned guard hooks, the MCP entry and the routine files in one run. Then `kojo doctor` (READY) and `kojo try`. What is left by hand: fill in the `AGENTS.md` commands, commit `kojo.json` and the stubs, and schedule the routines (the owner's yes; `kojo routines install` only writes files). For Claude Code, `claude mcp add kojo -- kojo mcp` also works instead of the repo `.mcp.json`.
 6. **Run the first 20 cards manually** (each station moves its own `station:*` label) before enabling automated Conveyor routing and Foreman retros.
 
 ---
@@ -46,7 +58,7 @@ Desk -> Spec -> Maker -> Critic (+ Sentinel on flags) -> Witness -> Merge packet
 | Path | Purpose |
 |---|---|
 | [`ARCHITECTURE.md`](ARCHITECTURE.md) | Universal, vendor-free architecture: core protocol, 6 adapter slots, onboarding flow |
-| [`crates/`](crates/) | Rust `kojo` CLI (`init`, `doctor`, `config`, `check`, `guard`, `try`, `install`): `cargo build --release`. `kojo try` rehearses one card in a temp clone and prints a pass/fail table (no push, no merge) |
+| [`crates/`](crates/) | Rust `kojo` CLI: `init`, `doctor`, `config`, `check`, `guard`, `try`, `install`, `station` (print a station's instructions), `routines` (portable routine specs and their cron, Claude Code, Grok Bot or GitHub Actions forms), `mcp` (read-only stdio server for agents), `lint` and `validate` (this repo's content checks). `cargo build --release`. `kojo try` rehearses one card in a temp clone and prints a pass/fail table (no push, no merge) |
 | [`packages/kojo-edge/`](packages/kojo-edge/README.md) | TypeScript edge control plane: signed webhook relay, local or custom queue, worker, tracker sync, HTTP server. Calls `kojo` for every decision. `npm test` |
 | [`SETUP.md`](SETUP.md) | End-to-end checklist to create bots, connectors, Linear labels, and QStash |
 | [`shared-template.md`](shared-template.md) | Prompt header prepended to every station |

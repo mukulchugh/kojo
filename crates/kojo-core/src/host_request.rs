@@ -6,7 +6,7 @@
 //! write. Anything not fully parsed is an ask; a write that is parsed but not allowlisted is a
 //! deny. No host names: a git host is recognized by its API path shape.
 
-use crate::shell::{base_value, Check, SimpleCmd, VCS_CLIS};
+use crate::shell::{base_value, is_vcs_cli, Check, SimpleCmd};
 use serde_json::{Map, Value};
 
 /// One request to a host API, as far as the guard could read it.
@@ -1231,7 +1231,7 @@ pub fn host_write_problem(c: &SimpleCmd) -> Option<Check> {
         return decide(&req);
     }
     let name = c.name();
-    if HTTP_CLIENTS.contains(&name) || NOT_CLIENTS.contains(&name) || VCS_CLIS.contains(&name) {
+    if HTTP_CLIENTS.contains(&name) || NOT_CLIENTS.contains(&name) || is_vcs_cli(name) {
         return None;
     }
     if c.argv

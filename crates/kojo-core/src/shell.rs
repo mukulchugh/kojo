@@ -739,7 +739,12 @@ fn merge_mutation(w: &str) -> bool {
         || l.contains("mergerequestsetautomerge")
 }
 
-pub(crate) const VCS_CLIS: [&str; 7] = ["gh", "glab", "tea", "fj", "hub", "gitea", "forgejo"];
+const VCS_CLIS: [&str; 7] = ["gh", "glab", "tea", "fj", "hub", "gitea", "forgejo"];
+
+/// True for a git host CLI (its own api and subcommand checks apply).
+pub(crate) fn is_vcs_cli(name: &str) -> bool {
+    VCS_CLIS.contains(&name)
+}
 const HTTP_CLIS: [&str; 8] = [
     "curl", "wget", "http", "https", "xh", "xhs", "httpie", "aria2c",
 ];

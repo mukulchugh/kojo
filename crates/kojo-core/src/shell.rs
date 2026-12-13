@@ -471,6 +471,15 @@ fn expand(mut c: SimpleCmd, depth: usize, out: &mut Vec<SimpleCmd>) {
             }
         }
         if let Some(n) = wrapper_skip(&name, &c.argv[1..]) {
+            if name == "env" {
+                // env NAME=value cmd: the assignments belong to cmd.
+                let moved: Vec<String> = c.argv[1..=n.min(c.argv.len() - 1)]
+                    .iter()
+                    .filter(|w| is_assign(w))
+                    .cloned()
+                    .collect();
+                c.assigns.extend(moved);
+            }
             out.push(SimpleCmd {
                 assigns: c.assigns.clone(),
                 argv: vec![first.clone()],
@@ -518,12 +527,12 @@ pub fn command_strings(rest: &[String]) -> Vec<String> {
         }
         if let Some(s) = w.strip_prefix("--command=") {
             out.push(s.to_string());
-        } else if w.len() > 2
-            && w.starts_with('-')
-            && !w.starts_with("--")
-            && w[1..].chars().all(|c| c.is_ascii_alphabetic())
-        {
-            if let Some(p) = w.find('c') {
+        } else if w.len() > 1 && w.starts_with('-') && !w.starts_with("--") {
+            // The flag letters come first (-qc); a command glued on (-cgh\ pr\ merge) is the tail.
+            if let Some(p) = w
+                .find('c')
+                .filter(|p| w[1..*p].chars().all(|c| c.is_ascii_alphabetic()))
+            {
                 let tail = &w[p + 1..];
                 if tail.is_empty() {
                     if let Some(s) = rest.get(i + 1) {
@@ -612,6 +621,30 @@ fn nested_commands(c: &SimpleCmd, depth: usize, out: &mut Vec<SimpleCmd>) {
             }
             if i + 1 < rest.len() {
                 parse_into(&rest[i + 1..].join(" "), depth + 1, out);
+            }
+        }
+        "find" => {
+            // find ... -exec CMD ... ; (or +): each CMD is checked like a top-level command.
+            let mut i = 0;
+            while i < rest.len() {
+                if matches!(rest[i].as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
+                    let words: Vec<String> = rest[i + 1..]
+                        .iter()
+                        .take_while(|w| !matches!(w.as_str(), ";" | "+" | "\\;"))
+                        .cloned()
+                        .collect();
+                    i += words.len() + 1;
+                    if depth + 1 > MAX_DEPTH {
+                        out.push(marker("<too-deep>"));
+                    } else if !words.is_empty() {
+                        let inner = SimpleCmd {
+                            argv: words,
+                            ..SimpleCmd::default()
+                        };
+                        expand(inner, depth + 1, out);
+                    }
+                }
+                i += 1;
             }
         }
         "su" | "runuser" | "script" => {
@@ -749,23 +782,50 @@ const HTTP_CLIS: [&str; 8] = [
     "curl", "wget", "http", "https", "xh", "xhs", "httpie", "aria2c",
 ];
 
-/// Positional words of a VCS CLI call: flags are dropped, and so are the values of the flags
-/// that sit between the words of a subcommand (`gh pr -R o/r merge 5` is pr, merge, 5).
-fn vcs_positionals<'a>(rest: &[&'a str]) -> Vec<&'a str> {
-    let mut out = Vec::new();
+/// The leading words of a VCS CLI call, and whether a flag sits where a word of the subcommand
+/// should be. Only -R, --repo and --hostname (with a value) and the help flags may sit before the
+/// group or between the group and the verb; any other flag there could carry a value that looks
+/// like the verb (`gh pr --body view merge 5`), so the call is an ask.
+struct VcsLead<'a> {
+    /// The group and the verb: at most two words, taken only from the leading positions.
+    pos: Vec<&'a str>,
+    flag_before_group: bool,
+    flag_before_verb: bool,
+}
+
+fn vcs_lead<'a>(rest: &[&'a str]) -> VcsLead<'a> {
+    let mut lead = VcsLead {
+        pos: Vec::new(),
+        flag_before_group: false,
+        flag_before_verb: false,
+    };
     let mut i = 0;
-    while i < rest.len() {
+    while i < rest.len() && lead.pos.len() < 2 {
         let w = rest[i];
         if matches!(w, "-R" | "--repo" | "--hostname") {
             i += 2;
             continue;
         }
-        if !w.starts_with('-') {
-            out.push(w);
+        if w.starts_with("--repo=")
+            || w.starts_with("--hostname=")
+            || (w.starts_with("-R") && !w.starts_with("--"))
+            || matches!(w, "-h" | "--help" | "--version")
+        {
+            i += 1;
+            continue;
+        }
+        if w.starts_with('-') {
+            if lead.pos.is_empty() {
+                lead.flag_before_group = true;
+            } else {
+                lead.flag_before_verb = true;
+            }
+        } else {
+            lead.pos.push(w);
         }
         i += 1;
     }
-    out
+    lead
 }
 
 /// Why a simple command merges a PR or enables auto-merge, if it does.
@@ -773,15 +833,17 @@ pub fn merge_problem(c: &SimpleCmd) -> Option<&'static str> {
     let name = c.name();
     let rest: Vec<&str> = c.argv.iter().skip(1).map(String::as_str).collect();
     if VCS_CLIS.contains(&name) {
-        let pos = vcs_positionals(&rest);
-        if pos
-            .windows(2)
-            .any(|w| matches!(w[0], "pr" | "mr" | "pulls" | "pull") && w[1] == "merge")
+        // Raw words, not positions: a flag value cannot hide the verb from this check.
+        if let Some(p) = rest
+            .iter()
+            .position(|w| matches!(*w, "pr" | "mr" | "pulls" | "pull"))
         {
-            return Some("a CLI PR merge");
+            if rest[p + 1..].contains(&"merge") {
+                return Some("a CLI PR merge");
+            }
         }
         // A GraphQL body from a file is an ask in host_write_problem.
-        if pos.contains(&"api") && rest.iter().any(|w| merge_endpoint(w) || merge_mutation(w)) {
+        if rest.contains(&"api") && rest.iter().any(|w| merge_endpoint(w) || merge_mutation(w)) {
             return Some("an API merge");
         }
     }
@@ -842,6 +904,29 @@ const CODE_FLAGS: [&str; 14] = [
     "-enc",
 ];
 
+/// What follows the code flag in `w`, when `w` is one: -c, -e, -E and the rest of CODE_FLAGS, any
+/// short bundle with c, e or E in it (-Bc, -we, -Ic), and --eval= or --print=. A command glued
+/// on to the flag (-e'code') comes back as the tail; otherwise the tail is empty.
+fn code_flag_tail(w: &str) -> Option<&str> {
+    if CODE_FLAGS.contains(&w) {
+        return Some("");
+    }
+    if let Some(t) = w
+        .strip_prefix("--eval=")
+        .or_else(|| w.strip_prefix("--print="))
+    {
+        return Some(t);
+    }
+    if w.len() > 1 && w.starts_with('-') && !w.starts_with("--") {
+        let b = &w[1..];
+        let p = b.find(['c', 'e', 'E'])?;
+        if b[..p].chars().all(|c| c.is_ascii_alphabetic()) {
+            return Some(&b[p + 1..]);
+        }
+    }
+    None
+}
+
 fn rx(cell: &'static std::sync::OnceLock<regex::Regex>, p: &str) -> &'static regex::Regex {
     cell.get_or_init(|| regex::Regex::new(p).expect("static regex"))
 }
@@ -859,6 +944,16 @@ fn exec_rx() -> &'static regex::Regex {
     rx(
         &R,
         r"(?i)(system|popen|subprocess|child_process|\bexec|spawn|shell_exec|passthru|proc_open|\bos\.(popen|exec|spawn|posix_spawn|fork)|runtime|do shell script|\x60)",
+    )
+}
+
+/// Dynamic-call primitives of the analyzed interpreters. Inline code that uses one can name any
+/// function at runtime, so the checks above cannot see what it calls.
+fn dynamic_rx() -> &'static regex::Regex {
+    static R: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    rx(
+        &R,
+        r#"(?i)(__\w+__|\bgetattr\b|\bsetattr\b|importlib|\bglobals\b|\blocals\b|\bbuiltins\b|\bcompile\b|\bbreakpoint\b|ctypes|\beval\b|(?-i:\bFunction\s*\()|\bsend\b|public_send|const_get|constantize|instance_eval|class_eval|module_eval|\bkernel\b|%x|process\.binding|\bimport\s*\(|\brequire\s*\(\s*(?:[^'"\s)]|['"][^'"]*['"]\s*[^\s)])|\brequire\s+[^'"\s])"#,
     )
 }
 
@@ -917,8 +1012,14 @@ pub fn hidden_code_problem(c: &SimpleCmd) -> Option<&'static str> {
     }
     let code_after_flag = || -> Option<String> {
         rest.iter()
-            .position(|w| CODE_FLAGS.contains(w))
-            .map(|p| rest[p + 1..].join(" "))
+            .position(|w| code_flag_tail(w).is_some())
+            .map(|p| {
+                format!(
+                    "{} {}",
+                    code_flag_tail(rest[p]).unwrap_or(""),
+                    rest[p + 1..].join(" ")
+                )
+            })
     };
     if OPAQUE.contains(&name) || name.starts_with("php") || name.starts_with("lua") {
         if code_after_flag().is_some() || here(&["<<<"]) {
@@ -963,6 +1064,11 @@ pub fn hidden_code_problem(c: &SimpleCmd) -> Option<&'static str> {
                 "inline code runs a command (os.system, subprocess, exec), so it cannot be checked",
             );
         }
+        if dynamic_rx().is_match(&text) {
+            return Some(
+                "inline code builds a call at runtime (__import__, getattr, eval, a computed require, send), so it cannot be checked",
+            );
+        }
     }
     None
 }
@@ -977,7 +1083,7 @@ fn reads_stdin_redirect(c: &SimpleCmd) -> bool {
 /// An interpreter with no code flag and no script reads its code from stdin ("-", a pipe, a
 /// here-doc or a redirect). Version and help flags are not code.
 fn interpreter_reads_stdin(rest: &[&str], c: &SimpleCmd) -> bool {
-    if rest.iter().any(|w| CODE_FLAGS.contains(w)) {
+    if rest.iter().any(|w| code_flag_tail(w).is_some()) {
         return false;
     }
     if reads_stdin_redirect(c) {
@@ -1018,7 +1124,8 @@ pub fn vcs_meta_problem(c: &SimpleCmd) -> Option<&'static str> {
         return None;
     }
     let rest: Vec<&str> = c.argv.iter().skip(1).map(String::as_str).collect();
-    let pos = vcs_positionals(&rest);
+    let lead = vcs_lead(&rest);
+    let pos = lead.pos;
     match (pos.first().copied(), pos.get(1).copied()) {
         (Some("alias"), Some("set" | "import")) => {
             Some("gh alias set or import defines commands the guard cannot see. Ask the owner.")
@@ -1037,19 +1144,28 @@ pub fn vcs_meta_problem(c: &SimpleCmd) -> Option<&'static str> {
 /// a PR title or body edit). Everything else is an ask; merge and main denies still win.
 pub fn vcs_cli_problem(c: &SimpleCmd) -> Option<Check> {
     let name = c.name();
-    if !matches!(name, "gh" | "glab" | "hub") {
+    if !VCS_CLIS.contains(&name) {
         return None;
     }
     let rest: Vec<&str> = c.argv.iter().skip(1).map(String::as_str).collect();
-    let pos = vcs_positionals(&rest);
-    let Some(group) = pos.first().copied() else {
-        return None; // gh --version, gh --help
+    let lead = vcs_lead(&rest);
+    let flag_ask = Check::Ask(
+        "a flag before the subcommand verb can fake it (gh pr --body view merge). Put flags after the verb.",
+    );
+    let Some(group) = lead.pos.first().copied() else {
+        // gh --version, gh --help are fine; any other flag alone is not a known command.
+        return lead.flag_before_group.then_some(flag_ask);
     };
+    if lead.flag_before_group {
+        return Some(flag_ask);
+    }
     if group == "api" {
         return None; // checked as a host request
     }
-    let verb = pos.get(1).copied();
-    const READ_GROUPS: [&str; 7] = [
+    let verb = lead.pos.get(1).copied();
+    const READ_GROUPS: [&str; 9] = [
+        "whoami",
+        "open",
         "status",
         "version",
         "help",
@@ -1063,7 +1179,15 @@ pub fn vcs_cli_problem(c: &SimpleCmd) -> Option<Check> {
         "download", "checkout", "clone", "get", "check", "help",
     ];
     // A noun group alone prints help (gh pr); other bare groups act (hub fork, hub sync).
-    const HELP_GROUPS: [&str; 20] = [
+    const HELP_GROUPS: [&str; 28] = [
+        "pulls",
+        "issues",
+        "repos",
+        "releases",
+        "labels",
+        "branches",
+        "logins",
+        "notifications",
         "pr",
         "mr",
         "issue",
@@ -1085,6 +1209,9 @@ pub fn vcs_cli_problem(c: &SimpleCmd) -> Option<Check> {
         "ruleset",
         "org",
     ];
+    if lead.flag_before_verb && !READ_GROUPS.contains(&group) && group != "pull-request" {
+        return Some(flag_ask);
+    }
     if READ_GROUPS.contains(&group) || (verb.is_none() && HELP_GROUPS.contains(&group)) {
         return None;
     }
@@ -1097,10 +1224,21 @@ pub fn vcs_cli_problem(c: &SimpleCmd) -> Option<Check> {
             .any(|w| f.iter().any(|x| w == x || w.starts_with(&format!("{x}="))))
     };
     match (group, verb) {
-        ("pr" | "mr", Some("create")) | ("issue", Some("create")) | ("pull-request", _) => None,
-        ("pr" | "issue", Some("comment")) | ("mr" | "issue", Some("note")) => None,
+        ("pr" | "mr" | "pulls", Some("create"))
+        | ("issue" | "issues", Some("create"))
+        | ("pull-request", _) => None,
+        ("pr" | "pulls" | "issue" | "issues", Some("comment"))
+        | ("mr" | "issue", Some("note"))
+        | ("comment", _) => None,
         ("pr", Some("review")) => {
-            if has(&["--approve", "-a"]) {
+            // -a, and any short bundle with an a in it (-ab lgtm), is --approve.
+            let bundled_a = rest.iter().any(|w| {
+                w.starts_with('-')
+                    && !w.starts_with("--")
+                    && !w.starts_with("-R")
+                    && w[1..].contains('a')
+            });
+            if has(&["--approve"]) || bundled_a {
                 Some(Check::Ask("approving a PR is the owner's call"))
             } else {
                 None
@@ -1166,7 +1304,7 @@ pub fn base_problem(c: &SimpleCmd) -> Option<Check> {
         return None;
     }
     let rest: Vec<&str> = c.argv.iter().skip(1).map(String::as_str).collect();
-    let pos = vcs_positionals(&rest);
+    let pos = vcs_lead(&rest).pos;
     let hub_pr = name == "hub" && pos.first() == Some(&"pull-request");
     let create = hub_pr
         || pos
@@ -1224,7 +1362,7 @@ pub fn base_problem(c: &SimpleCmd) -> Option<Check> {
     None
 }
 
-pub use crate::host_request::host_write_problem;
+pub use crate::host_request::{host_write_problem, rc_env_assign};
 
 const PROTECTED_BRANCHES: [&str; 3] = ["main", "master", "staging"];
 

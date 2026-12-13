@@ -268,16 +268,17 @@ impl MergePacket {
         }
         let mut sessions: BTreeMap<&str, &str> = BTreeMap::new();
         for st in &required {
-            match self
+            let mine: Vec<&GateVerdict> = self
                 .verdicts
                 .iter()
-                .find(|v| v.actor.station == *st && v.passes_on(&self.head_sha))
-            {
-                Some(v) => {
+                .filter(|v| v.gate.eq_ignore_ascii_case(st) && v.sha == self.head_sha)
+                .collect();
+            match mine.iter().find(|v| v.passes_on(&self.head_sha)) {
+                Some(v) if mine.iter().all(|m| m.passes_on(&self.head_sha)) => {
                     sessions.insert(st, v.actor.session.as_str());
                 }
-                None => why.push(format!(
-                    "{st} pass on head {} is missing",
+                _ => why.push(format!(
+                    "{st} pass on head {} is missing or has a non-pass verdict",
                     short(&self.head_sha)
                 )),
             }

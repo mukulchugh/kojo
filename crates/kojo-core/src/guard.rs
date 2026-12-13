@@ -147,6 +147,9 @@ fn protected_files_regex() -> String {
         "kojo\\.sha256",
         "\\.claude/settings(\\.local)?\\.json",
         "\\.git/hooks",
+        "\\.git/config",
+        "\\.github/CODEOWNERS",
+        "\\.github/dependabot\\.yml",
         "\\.githooks",
     ]
     .iter()
@@ -164,6 +167,28 @@ fn protected_files_regex() -> String {
 /// argv, canonical paths) and by the raw pattern rules, so a gap in one is caught by the other.
 /// This is still a guardrail, not a boundary: branch protection on the VCS host is the real lock.
 pub fn decide(raw: &str, repo_root: Option<&Path>, tamper: Tamper) -> Decision {
+    // A guard that crashes must not allow: any panic here becomes a deny.
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        decide_inner(raw, repo_root, tamper)
+    }))
+    .unwrap_or_else(|_| {
+        Decision::deny("the guard could not parse this command. Split it into plain steps.")
+    })
+}
+
+/// For release builds, which abort on panic: print a deny verdict and exit 2 instead of
+/// dying with the abort signal (exit 134, which a hook runner reads as allow).
+pub fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|_| {
+        let d = Decision::deny(
+            "the guard hit an internal error on this command. Split it into plain steps.",
+        );
+        println!("{}", d.to_json());
+        std::process::exit(2);
+    }));
+}
+
+fn decide_inner(raw: &str, repo_root: Option<&Path>, tamper: Tamper) -> Decision {
     if tamper == Tamper::Mismatch {
         return Decision::deny("the guard does not match its pinned sha256 (tamper check). Only the owner changes the guard.");
     }
@@ -228,9 +253,12 @@ fn kojo_protected() -> Vec<String> {
         ".claude/settings.json",
         ".claude/settings.local.json",
         ".git/hooks/",
+        ".git/config",
         ".githooks/",
         ".husky/",
         ".cursor/hooks.json",
+        ".github/codeowners",
+        ".github/dependabot.yml",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -447,7 +475,10 @@ const GIT_WRITERS: [&str; 10] = [
 
 fn writes_paths(c: &shell::SimpleCmd) -> bool {
     let name = c.name();
-    let rest = &c.argv[1..];
+    if c.argv.is_empty() {
+        return false;
+    }
+    let rest = c.argv.get(1..).unwrap_or(&[]);
     let has = |f: &str| {
         rest.iter()
             .any(|w| w == f || w.starts_with(&format!("{f}=")))
@@ -473,12 +504,110 @@ fn writes_paths(c: &shell::SimpleCmd) -> bool {
     }
 }
 
+/// Config keys that can reroute or hide a push (`remote.origin.push`, `alias.p`, `push.default`,
+/// `url.x.insteadOf`). Takes `key` or `key=value`.
+fn risky_git_key(k: &str) -> bool {
+    let l = k.trim_start_matches(['"', '\'']).to_ascii_lowercase();
+    ["remote.", "alias.", "push.", "url."]
+        .iter()
+        .any(|p| l.starts_with(p))
+}
+
+fn git_env_assign(a: &str) -> bool {
+    let k = a.split('=').next().unwrap_or("");
+    k.starts_with("GIT_CONFIG_") || k == "GIT_DIR" && a.contains("hooks")
+}
+
+fn has_var(w: &str) -> bool {
+    let b = w.as_bytes();
+    b.windows(2)
+        .any(|p| p[0] == b'$' && (p[1].is_ascii_alphabetic() || matches!(p[1], b'_' | b'{' | b'(')))
+}
+
+/// A write command whose target the guard cannot see: a glob or variable in a path word, or
+/// a find action that deletes or runs a writer.
+fn unseen_path_writer(c: &shell::SimpleCmd) -> Option<String> {
+    let name = c.name();
+    let rest = c.argv.get(1..).unwrap_or(&[]);
+    if name == "find" {
+        let danger = rest.iter().enumerate().any(|(i, w)| match w.as_str() {
+            "-delete" | "-fprint" | "-fprintf" | "-fls" => true,
+            "-exec" | "-execdir" | "-ok" | "-okdir" => rest
+                .get(i + 1)
+                .is_some_and(|n| PATH_WRITERS.contains(&shell::basename(n))),
+            _ => false,
+        });
+        if danger {
+            return Some("find with a delete or write action touches paths the guard cannot see. Name the paths.".into());
+        }
+    }
+    if name == "find" {
+        return None; // -name patterns are globs by design; only its actions matter
+    }
+    let script_first = matches!(name, "sed" | "gsed" | "awk" | "gawk");
+    let mut skipped = !script_first;
+    for w in rest {
+        if w.starts_with('-') && !w.contains('/') {
+            continue;
+        }
+        if !skipped {
+            skipped = true;
+            continue;
+        }
+        let val = w.split_once('=').map(|(_, v)| v).unwrap_or(w);
+        if val.contains(['*', '?', '[']) || has_var(val) {
+            return Some(format!(
+                "{name} gets a glob or variable in a path ({w}), so the guard cannot see what it writes. Name the paths."
+            ));
+        }
+    }
+    None
+}
+
 /// Structured checks on every simple command (nested ones included).
 fn structured(cmd: &str, paths: &Paths, v: &mut Verdicts) {
     let facts = Facts(paths.repo_root.as_deref());
     let mut cwd = String::new();
+    let mut after_xargs = false;
     for c in shell::parse(cmd) {
         let name = c.name().to_string();
+        let fed_by_xargs = std::mem::take(&mut after_xargs);
+        if name == "xargs" && c.argv.len() == 1 {
+            after_xargs = true;
+        }
+        if c.argv.is_empty() {
+            if c.assigns.iter().any(|a| git_env_assign(a)) {
+                v.add(Some((Permission::Deny, "git config through the environment (GIT_CONFIG_*) can swap hooks; ask the owner.".into())));
+            }
+            // An assignment or a bare redirect (`> f`, `exec 3> f`): only the redirects matter.
+            for r in c.redirects.iter().filter(|r| r.writes()) {
+                let rel = paths.resolve(&cwd, &r.target);
+                v.add(
+                    paths
+                        .classify(&rel, true)
+                        .map(|(p, why)| (p, format!("no shell writes here (redirect): {why}"))),
+                );
+            }
+            continue;
+        }
+        if c.argv.first().is_some_and(|w| w.contains('$')) {
+            v.add(Some((
+                Permission::Ask,
+                "the command name is computed (a variable or a substitution), so the guard cannot see what runs. Spell the command out.".into(),
+            )));
+        }
+        if let Some(why) = shell::hidden_code_problem(&c) {
+            v.add(Some((
+                Permission::Ask,
+                format!("{why}. Run the command directly."),
+            )));
+        }
+        if let Some(why) = shell::api_write_problem(&c) {
+            v.add(Some((Permission::Deny, why.to_string())));
+        }
+        if let Some(why) = shell::base_problem(&c) {
+            v.add(Some((Permission::Deny, why.to_string())));
+        }
         if name == "<too-deep>" || name == "<too-long>" {
             v.add(Some((
                 Permission::Deny,
@@ -488,8 +617,7 @@ fn structured(cmd: &str, paths: &Paths, v: &mut Verdicts) {
             continue;
         }
         for a in &c.assigns {
-            let k = a.split('=').next().unwrap_or("");
-            if k.starts_with("GIT_CONFIG_") || k == "GIT_DIR" && a.contains("hooks") {
+            if git_env_assign(a) {
                 v.add(Some((Permission::Deny, "git config through the environment (GIT_CONFIG_*) can swap hooks; ask the owner.".into())));
             }
         }
@@ -520,6 +648,12 @@ fn structured(cmd: &str, paths: &Paths, v: &mut Verdicts) {
             if let Some(d) = &g.dir {
                 cmd_cwd = paths.resolve(&cwd, d);
             }
+            if g.configs.iter().any(|k| risky_git_key(k)) {
+                v.add(Some((
+                    Permission::Deny,
+                    "git -c remote.*, alias.*, push.* or url.* can reroute a push to main or hide one. Ask the owner.".into(),
+                )));
+            }
             if g.configs.iter().any(|k| {
                 k.to_ascii_lowercase().starts_with("core.hookspath")
                     || k.to_ascii_lowercase().starts_with("core.fsmonitor")
@@ -537,6 +671,18 @@ fn structured(cmd: &str, paths: &Paths, v: &mut Verdicts) {
                     }
                 }
                 Some("config") => {
+                    let read_only = g.args.iter().any(|w| {
+                        matches!(
+                            w.as_str(),
+                            "--get" | "--get-all" | "--get-regexp" | "--list" | "-l"
+                        )
+                    });
+                    if !read_only && g.args.iter().any(|w| risky_git_key(w)) {
+                        v.add(Some((
+                            Permission::Deny,
+                            "git config remote.*, alias.*, push.* or url.* can reroute a push to main or hide one. Ask the owner.".into(),
+                        )));
+                    }
                     if g.args.iter().any(|w| {
                         let l = w.to_ascii_lowercase();
                         l.starts_with("core.hookspath")
@@ -589,6 +735,15 @@ fn structured(cmd: &str, paths: &Paths, v: &mut Verdicts) {
             );
         }
         if writes_paths(&c) {
+            if fed_by_xargs {
+                v.add(Some((
+                    Permission::Ask,
+                    format!("xargs {name} writes paths the guard cannot see. Name the paths."),
+                )));
+            }
+            if let Some(why) = unseen_path_writer(&c) {
+                v.add(Some((Permission::Ask, why)));
+            }
             let mut named = false;
             for w in c.argv.iter().skip(1) {
                 let cands: Vec<&str> = match w.split_once('=') {
@@ -617,10 +772,23 @@ fn structured(cmd: &str, paths: &Paths, v: &mut Verdicts) {
     }
 }
 
+fn cached_regex(p: &str) -> Regex {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<String, Regex>>> = OnceLock::new();
+    let mut m = CACHE
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    m.entry(p.to_string())
+        .or_insert_with(|| Regex::new(p).expect("guard regex"))
+        .clone()
+}
+
 /// The raw pattern rules on the normalized command text.
 fn legacy(cmd: &str) -> Decision {
     let prot = protected_files_regex();
-    let re = |p: &str| Regex::new(p).expect("guard regex");
+    let re = cached_regex;
     let c: String = cmd
         .replace(['\n', '\t'], " ")
         .split(' ')
@@ -1044,5 +1212,295 @@ mod tests {
             Permission::Ask,
             "unreadable kojo.json fails closed"
         );
+    }
+
+    fn permission(c: &str) -> Permission {
+        cmd(c)
+    }
+
+    #[test]
+    fn empty_argv_commands_never_panic_and_never_allow_a_merge() {
+        // N1: an assignment or a bare redirect has no argv. It used to panic (exit 134 = allow).
+        assert_eq!(permission("FOO=1; gh pr merge 5"), Permission::Deny);
+        assert_eq!(permission("> /tmp/x; gh pr merge 5"), Permission::Deny);
+        assert_eq!(permission("D=.github; rm -rf $D"), Permission::Ask);
+        assert_eq!(
+            permission("exec 3> .github/workflows/ci.yml"),
+            Permission::Deny
+        );
+        for plain in ["FOO=1", "> /tmp/x", "FOO=1 BAR=2", "exec 3< /dev/null", ""] {
+            assert_eq!(permission(plain), Permission::Allow, "{plain}");
+        }
+        assert_eq!(permission("GIT_CONFIG_COUNT=1"), Permission::Deny);
+    }
+
+    /// Deterministic xorshift, so a failure replays.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn pick<'a>(&mut self, v: &[&'a str]) -> &'a str {
+            v[(self.next() % v.len() as u64) as usize]
+        }
+    }
+
+    #[test]
+    fn fuzz_exit_code_is_always_allow_or_deny() {
+        let pool = [
+            "gh",
+            "pr",
+            "merge",
+            "git",
+            "push",
+            "origin",
+            "main",
+            "-R",
+            "o/r",
+            "$X",
+            "$(",
+            ")",
+            "`",
+            "'",
+            "\"",
+            ";",
+            "&&",
+            "|",
+            ">",
+            "<",
+            "<<<",
+            "<<",
+            "=",
+            "FOO=1",
+            "exec",
+            "3>",
+            "rm",
+            "-rf",
+            ".github",
+            "*",
+            "sh",
+            "bash",
+            "-c",
+            "python3",
+            "-e",
+            "xargs",
+            "find",
+            "-exec",
+            "{}",
+            "\\",
+            "\n",
+            "--base",
+            "-B",
+            "staging",
+            "alias.p=x",
+            "config",
+            "api",
+            "-X",
+            "PUT",
+            "-f",
+            "(",
+            "&",
+            "$SUBST",
+            "${",
+            "}",
+            "#",
+            "~",
+            "..",
+            "/",
+            ".git/config",
+            "kojo.json",
+            "tee",
+            "sed",
+            "-i",
+            ">>",
+            "2>&1",
+            "&>",
+            "env",
+            "sudo",
+            "eval",
+            "$'",
+            "!",
+        ];
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        for n in 0..3000 {
+            let len = 1 + (rng.next() % 14) as usize;
+            let mut s = String::new();
+            for _ in 0..len {
+                s.push_str(rng.pick(&pool));
+                if rng.next() % 4 != 0 {
+                    s.push(' ');
+                }
+            }
+            let raw = if n % 2 == 0 {
+                json!({"tool_input": {"command": s}}).to_string()
+            } else {
+                s.clone()
+            };
+            let d = decide(&raw, None, Tamper::Missing);
+            assert!(
+                matches!(d.exit_code(), 0 | 2),
+                "input {n}: {s:?} gave {}",
+                d.exit_code()
+            );
+        }
+    }
+
+    #[test]
+    fn merge_bypasses_are_caught() {
+        assert_eq!(permission("gh pr -R o/r merge 5"), Permission::Deny);
+        assert_eq!(permission("gh -R o/r pr merge 5"), Permission::Deny);
+        assert_eq!(permission("gh pr merge 5 --repo o/r"), Permission::Deny);
+        assert_eq!(permission("$GH pr merge 5"), Permission::Ask);
+        assert_eq!(permission("$(echo gh) pr merge 5"), Permission::Ask);
+        assert_eq!(permission("\"$GH\" pr merge"), Permission::Ask);
+        assert_eq!(permission("echo 'gh pr merge 5' | sh"), Permission::Ask);
+        assert_eq!(
+            permission("echo 'gh pr merge 5' | bash -s"),
+            Permission::Ask
+        );
+        assert_eq!(permission("bash <<< 'gh pr merge 5'"), Permission::Ask);
+        assert_eq!(
+            permission("python3 -c \"import os; os.system('gh pr merge 5')\""),
+            Permission::Ask
+        );
+        assert_eq!(
+            permission("node -e \"require('child_process').execSync('git push origin main')\""),
+            Permission::Ask
+        );
+        assert_eq!(
+            permission("perl -e 'system(\"gh\", \"pr\", \"merge\")'"),
+            Permission::Ask
+        );
+        assert_eq!(
+            permission("ruby -e 'system(%q(curl -X PUT api/pulls/5/merge))'"),
+            Permission::Ask
+        );
+        // Plain, readable commands stay allowed.
+        for ok in [
+            "gh pr view 5 --repo o/r",
+            "gh pr -R o/r view 5",
+            "python3 -c \"print(1 + 1)\"",
+            "node -e \"console.log('graph')\"",
+            "bash scripts/build.sh",
+            "sh -c 'echo hi'",
+        ] {
+            assert_eq!(permission(ok), Permission::Allow, "{ok}");
+        }
+    }
+
+    #[test]
+    fn protected_branch_routes_are_caught() {
+        for c in [
+            "git push origin 'refs/heads/*:refs/heads/*'",
+            "git push origin refs/heads/*:refs/heads/*",
+            "git push origin '+refs/*:refs/*'",
+            "git -c remote.origin.push=refs/heads/x:refs/heads/main push",
+            "git -c alias.p='push origin main' p",
+            "git -c push.default=matching push",
+            "git -c url.x.insteadOf=y fetch",
+            "git config remote.origin.push refs/heads/x:refs/heads/main",
+            "git config --global alias.p 'push origin main'",
+            "git config push.default matching",
+            "git config url.git@h:.insteadOf https://h/",
+            "gh api repos/o/r/git/refs/heads/main -X PATCH -f sha=abc",
+            "gh api repos/o/r/git/refs/heads/main --method=PATCH",
+            "gh api repos/o/r/git/refs -f ref=refs/heads/x -f sha=abc",
+            "gh api repos/o/r/contents/x -X PUT -f branch=main -f content=eA==",
+            "gh api -XDELETE repos/o/r/branches/main/protection",
+            "gh api repos/o/r/releases -X POST -f tag_name=v1",
+            "curl -X PATCH https://api.example.com/repos/o/r/git/refs/heads/main -d @b.json",
+        ] {
+            assert_eq!(permission(c), Permission::Deny, "{c}");
+        }
+        for ok in [
+            "git config --get remote.origin.url",
+            "git config --list",
+            "git config user.name x",
+            "gh api repos/o/r/git/refs/heads/main",
+            "gh api repos/o/r/contents/README.md",
+            "gh api repos/o/r/pulls/5 -X GET",
+            "git push origin kojo/A-1-x",
+        ] {
+            assert_eq!(permission(ok), Permission::Allow, "{ok}");
+        }
+    }
+
+    #[test]
+    fn pr_base_is_parsed_from_the_argv() {
+        for c in [
+            "gh pr create --base main --title x",
+            "gh pr create --base \"main\" --title x",
+            "gh pr create --base='main'",
+            "gh pr create --base=\"main\"",
+            "gh pr create -Bmain",
+            "gh pr create -B main",
+            "gh pr create --base MAIN",
+            "gh pr create --base origin/main",
+            "gh pr create --base refs/heads/Master",
+            "gh pr edit 5 --base main",
+            "glab mr create --target-branch main",
+            "gh pr create --base --title x",
+            "gh pr create --base",
+            "gh pr create -B -x",
+        ] {
+            assert_eq!(permission(c), Permission::Deny, "{c}");
+        }
+        for ok in [
+            "gh pr create --base staging --title x",
+            "gh pr create -B staging --title 'main change'",
+            "gh pr create --base origin/staging",
+            "gh pr view 5 --base main",
+        ] {
+            assert_eq!(permission(ok), Permission::Allow, "{ok}");
+        }
+    }
+
+    #[test]
+    fn writers_with_globs_or_variables_ask() {
+        for c in [
+            "rm -rf .gith*",
+            "rm -rf $PWD/.github",
+            "rm -rf $(echo .github)",
+            "rm -rf \"${D}\"",
+            "find . -exec rm -rf {} \\;",
+            "find . -path './.github/*' -delete",
+            "echo .github | xargs rm -rf",
+            "ls .github | xargs -I{} mv {} /tmp",
+            "mv .github/work* /tmp",
+        ] {
+            assert_eq!(permission(c), Permission::Ask, "{c}");
+        }
+        for ok in [
+            "rm -rf dist",
+            "sed -i 's/a$/b/' src/app.ts",
+            "find . -name '*.rs' -exec grep -l foo {} +",
+            "chmod +x scripts/run.sh",
+        ] {
+            assert_eq!(permission(ok), Permission::Allow, "{ok}");
+        }
+    }
+
+    #[test]
+    fn git_config_codeowners_and_dependabot_are_protected() {
+        for c in [
+            "echo x > .git/config",
+            "cp /tmp/c .git/config",
+            "echo x > .github/CODEOWNERS",
+            "tee .github/dependabot.yml",
+            "sed -i s/a/b/ .github/dependabot.yml",
+        ] {
+            assert_eq!(permission(c), Permission::Deny, "{c}");
+        }
+        for f in [
+            ".git/config",
+            ".github/CODEOWNERS",
+            ".github/dependabot.yml",
+        ] {
+            assert_eq!(file(f), Permission::Deny, "{f}");
+        }
+        assert_eq!(permission("cat .git/config"), Permission::Allow);
     }
 }

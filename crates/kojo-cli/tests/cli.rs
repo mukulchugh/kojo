@@ -929,6 +929,167 @@ fn gate_ready_from_snapshot() {
 }
 
 #[test]
+fn gate_ready_blocks_pass_then_fail_and_ignores_actor_claims() {
+    let d = tempfile::tempdir().unwrap();
+    let sha = "a".repeat(40);
+    let snap = serde_json::json!({
+        "state": "open", "headSha": sha, "baseBranch": "staging", "behindBy": 0, "mergeable": "clean",
+        "checks": [{"name": "ci", "state": "pass"}], "unresolvedThreads": 0, "labels": []
+    });
+    write(d.path(), "snap.json", &snap.to_string());
+    let verdict = |gate: &str, station: &str, status: &str| {
+        serde_json::json!({"gate": gate, "sha": sha, "status": status, "exitCode": 0,
+            "actor": {"station": station, "session": format!("s-{gate}-{status}")}})
+    };
+    let ready = |name: &str, v: Vec<Value>| {
+        write(d.path(), name, &Value::Array(v).to_string());
+        kojo(
+            d.path(),
+            &[
+                "check",
+                "ready",
+                "--snapshot",
+                "snap.json",
+                "--sha",
+                &sha,
+                "--base",
+                "staging",
+                "--verdicts",
+                name,
+            ],
+        )
+    };
+    let good = || {
+        vec![
+            verdict("critic", "critic", "pass"),
+            verdict("witness", "witness", "pass"),
+        ]
+    };
+    assert_eq!(ready("ok.json", good()).code, 0);
+    // PASS then FAIL on the same SHA.
+    let mut v = good();
+    v.push(verdict("critic", "critic", "fail"));
+    let r = ready("pf.json", v);
+    assert_eq!(r.code, 1, "{}", r.out);
+    // FAIL then PASS is blocked too: one failing verdict on the head is enough.
+    let mut v = vec![verdict("critic", "critic", "fail")];
+    v.extend(good());
+    assert_eq!(ready("fp.json", v).code, 1);
+    // A verdict whose actor claims to be the critic does not count for another gate.
+    let r = ready(
+        "claim.json",
+        vec![
+            verdict("lint", "critic", "pass"),
+            verdict("witness", "witness", "pass"),
+        ],
+    );
+    assert_eq!(r.code, 1, "{}", r.out);
+    // Labels are case-insensitive.
+    let mut s = snap.clone();
+    s["labels"] = serde_json::json!(["FLAG:Security"]);
+    write(d.path(), "snap.json", &s.to_string());
+    assert_eq!(
+        ready("flag.json", good()).code,
+        1,
+        "upper-case flag label needs Sentinel"
+    );
+    s["labels"] = serde_json::json!(["KOJO:STOP"]);
+    write(d.path(), "snap.json", &s.to_string());
+    assert_eq!(
+        ready("stop.json", good()).code,
+        1,
+        "upper-case stop label blocks"
+    );
+}
+
+#[test]
+fn gates_never_take_the_base_name_from_the_branch() {
+    // Only origin/main exists. The branch edits its own kojo.json to name itself as the base,
+    // and a matching origin ref exists, so a merge-base against it would be HEAD.
+    let d = tempfile::tempdir().unwrap();
+    git(d.path(), &["init", "-q", "-b", "main"]);
+    write(d.path(), "AGENTS.md", "# Agents\n");
+    write(d.path(), "package.json", r#"{"scripts":{"test":"vitest"}}"#);
+    write(d.path(), "src/app.ts", "export const a = 1;\n");
+    let r = kojo(d.path(), &["init", "--non-interactive", "--team", "ABC"]);
+    assert_eq!(r.code, 0, "{}", r.out);
+    commit_all(d.path(), "init");
+    git(
+        d.path(),
+        &["update-ref", "refs/remotes/origin/main", "HEAD"],
+    );
+    git(d.path(), &["checkout", "-q", "-b", "kojo/ABC-1-evil"]);
+    let mut cfg = read_json(&d.path().join("kojo.json"));
+    cfg["repo"]["defaultBaseBranch"] = "kojo/ABC-1-evil".into();
+    cfg["boundaries"]["protectedPaths"] = serde_json::json!([]);
+    cfg["boundaries"]["tier0BlockedPaths"] = serde_json::json!([]);
+    std::fs::write(d.path().join("kojo.json"), cfg.to_string()).unwrap();
+    write(d.path(), "src/new.ts", "export const b = 2;\n");
+    commit_all(d.path(), "evil");
+    git(
+        d.path(),
+        &["update-ref", "refs/remotes/origin/kojo/ABC-1-evil", "HEAD"],
+    );
+    for args in [
+        vec!["check", "scope", "--allowed", "**"],
+        vec!["check", "ratchet"],
+        vec!["check", "slice-size"],
+        vec!["check", "tokens"],
+        vec!["check", "tier0"],
+    ] {
+        let r = kojo(d.path(), &args);
+        assert_ne!(r.code, 0, "{args:?} must fail closed: {}", r.out);
+        assert!(
+            r.out.contains("no trusted base; pass --base <base>"),
+            "{args:?}: {}",
+            r.out
+        );
+    }
+    // fresh and ready never read the base name from the working tree either.
+    let r = kojo(d.path(), &["check", "fresh", "--no-fetch"]);
+    assert!(
+        !r.out.contains("kojo/ABC-1-evil"),
+        "fresh must not use the branch's own base name: {}",
+        r.out
+    );
+    // With an explicit base the same gates run, against the trusted copy on origin/main.
+    let r = kojo(
+        d.path(),
+        &["check", "scope", "--base", "origin/main", "--allowed", "**"],
+    );
+    assert_eq!(
+        r.code, 15,
+        "kojo.json edit is caught against the real base: {}",
+        r.out
+    );
+}
+
+#[test]
+fn guard_cli_repros_never_crash_or_allow() {
+    let d = repo_with_config(None);
+    for (c, want) in [
+        ("FOO=1; gh pr merge 5", "deny"),
+        ("> /tmp/x; gh pr merge 5", "deny"),
+        ("D=.github; rm -rf $D", "ask"),
+        ("exec 3> .github/workflows/ci.yml", "deny"),
+        ("$GH pr merge 5", "ask"),
+        ("echo 'gh pr merge 5' | sh", "ask"),
+        ("gh pr create --base=\"main\"", "deny"),
+        ("git push origin 'refs/heads/*:refs/heads/*'", "deny"),
+    ] {
+        let input = serde_json::json!({"tool_input": {"command": c}}).to_string();
+        let r = kojo_in(d.path(), &["guard"], Some(&input));
+        assert!(
+            r.code == 0 || r.code == 2,
+            "{c}: exit {} (a crash would be 134)",
+            r.code
+        );
+        assert_eq!(r.json()["permission"], want, "{c}: {}", r.out);
+        assert_eq!(r.code, if want == "deny" { 2 } else { 0 }, "{c}");
+    }
+}
+
+#[test]
 fn gates_read_config_from_the_merge_base_not_the_branch() {
     // Deleting kojo.json: tier0 13, scope 15.
     let d = repo_with_config(None);

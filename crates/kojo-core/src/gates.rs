@@ -57,35 +57,34 @@ fn rx(cell: &'static OnceLock<Regex>, p: &str) -> &'static Regex {
 /// branch and HEAD, read with `git show`. A branch cannot loosen its own gates by editing
 /// `kojo.json`, because the working-tree copy is never read for gate rules. When it cannot be
 /// read, `cfg` is None and every gate that needs it fails closed.
-/// `local` is the working-tree copy, used only for names (branch prefix, team key, default
-/// base for the fresh and ready gates), never for a pass/fail rule.
+/// `local` is the working-tree copy, used only for names (branch prefix, team key), never for a
+/// pass/fail rule and never for the base branch name.
 pub struct Ctx {
     pub root: PathBuf,
     pub cfg: Option<KojoConfig>,
     pub local: Option<KojoConfig>,
     /// The base ref `cfg` was read against.
     pub base_ref: String,
+    /// True when no --base was given and origin/staging does not exist.
+    no_base: bool,
     cfg_err: Option<String>,
 }
 
-/// The base ref used when no --base is given: origin/staging first; when the trusted config
-/// there names another base branch, that branch. Without origin/staging, the working-tree
-/// default is used only if the config at its merge-base agrees.
-fn default_base(root: &Path, local: Option<&KojoConfig>) -> String {
+/// The base ref used when no --base is given: origin/staging; when the config committed there
+/// names another base branch, that branch. Without origin/staging there is no trusted base:
+/// the base name is never taken from the working tree, because a branch could name itself.
+fn default_base(root: &Path) -> Option<String> {
     let boot = "origin/staging".to_string();
-    if git_ok(root, &["rev-parse", "--verify", "--quiet", &boot]) {
-        return match trusted_config(root, &boot) {
-            Ok(c) if c.base_branch() != "staging" => format!("origin/{}", c.base_branch()),
-            _ => boot,
-        };
+    if !git_ok(root, &["rev-parse", "--verify", "--quiet", &boot]) {
+        return None;
     }
-    format!(
-        "origin/{}",
-        local
-            .map(|c| c.base_branch())
-            .unwrap_or_else(|| "staging".into())
-    )
+    Some(match trusted_config(root, &boot) {
+        Ok(c) if c.base_branch() != "staging" => format!("origin/{}", c.base_branch()),
+        _ => boot,
+    })
 }
+
+const NO_TRUSTED_BASE: &str = "no trusted base; pass --base <base>";
 
 /// `kojo.json` at the merge-base of `base` and HEAD. Never the working tree.
 pub fn trusted_config(root: &Path, base: &str) -> Result<KojoConfig, String> {
@@ -114,12 +113,20 @@ impl Ctx {
     pub fn for_base(root: impl Into<PathBuf>, base: Option<&str>) -> Self {
         let root = root.into();
         let local = crate::config::load(&root).ok();
-        let base_ref = base
-            .map(String::from)
-            .unwrap_or_else(|| default_base(&root, local.as_ref()));
-        let (mut cfg, mut cfg_err) = match trusted_config(&root, &base_ref) {
-            Ok(c) => (Some(c), None),
-            Err(e) => (None, Some(e)),
+        let (base_ref, no_base) = match base {
+            Some(b) => (b.to_string(), false),
+            None => match default_base(&root) {
+                Some(b) => (b, false),
+                None => ("origin/staging".to_string(), true),
+            },
+        };
+        let (mut cfg, mut cfg_err) = if no_base {
+            (None, Some(NO_TRUSTED_BASE.to_string()))
+        } else {
+            match trusted_config(&root, &base_ref) {
+                Ok(c) => (Some(c), None),
+                Err(e) => (None, Some(e)),
+            }
         };
         if base.is_none() {
             if let Some(c) = &cfg {
@@ -137,8 +144,25 @@ impl Ctx {
             cfg,
             local,
             base_ref,
+            no_base,
             cfg_err,
         }
+    }
+    /// The base for a gate: --base, else the trusted default. Err when there is none.
+    fn require_base(&self, given: Option<&str>) -> Result<String, String> {
+        match given {
+            Some(b) => Ok(b.to_string()),
+            None if self.no_base => Err(NO_TRUSTED_BASE.to_string()),
+            None => Ok(self.base_ref.clone()),
+        }
+    }
+    /// Base branch name for the fresh and ready gates: --base, else the trusted config, else
+    /// staging. Never the working-tree copy.
+    pub fn base_name(&self) -> String {
+        self.cfg
+            .as_ref()
+            .map(|c| c.base_branch())
+            .unwrap_or_else(|| "staging".into())
     }
     /// --base wins, else the base the trusted config was read against.
     pub fn base(&self, given: Option<&str>) -> String {
@@ -352,11 +376,7 @@ pub fn branch_name(ctx: &Ctx, name: &str, key: Option<&str>) -> Report {
 /// HEAD must contain the latest base tip.
 pub fn fresh(ctx: &Ctx, base: Option<&str>, remote: &str, no_fetch: bool) -> Report {
     let mut r = Report::new();
-    let base = base.map(String::from).unwrap_or_else(|| {
-        ctx.names_cfg()
-            .map(|c| c.base_branch())
-            .unwrap_or_else(|| "staging".into())
-    });
+    let base = base.map(String::from).unwrap_or_else(|| ctx.base_name());
     let res = (|| -> Result<(String, String), String> {
         if !no_fetch {
             git(&ctx.root, &["fetch", "--quiet", remote, &base])?;
@@ -401,7 +421,14 @@ pub fn fresh(ctx: &Ctx, base: Option<&str>, remote: &str, no_fetch: bool) -> Rep
 /// Changed lines (lockfiles and generated files excluded) must stay under the cap.
 pub fn slice_size(ctx: &Ctx, base: Option<&str>, cap: Option<u64>) -> Report {
     let mut r = Report::new();
-    let base = ctx.base(base);
+    let base = match ctx.require_base(base) {
+        Ok(b) => b,
+        Err(e) => {
+            r.out(format!("OVER  unknown size: {e}"));
+            r.fix("run: kojo check slice-size --base <base>   (a trusted base is required)");
+            return r.done(EXIT_OVER);
+        }
+    };
     let cap = cap.unwrap_or_else(|| {
         ctx.cfg
             .as_ref()
@@ -446,7 +473,14 @@ fn infra_regex() -> Regex {
 /// Tier 0 is decided by code only: every rule must pass.
 pub fn tier0(ctx: &Ctx, base: Option<&str>) -> Report {
     let mut r = Report::new();
-    let base = ctx.base(base);
+    let base = match ctx.require_base(base) {
+        Ok(b) => b,
+        Err(e) => {
+            r.out(format!("tier:1  unknown ({e}). Unknown is never tier:0."));
+            r.fix("run: kojo check tier0 --base <base>   (a trusted base is required)");
+            return r.done(EXIT_TIER);
+        }
+    };
     let rows = match changed(&ctx.root, &base) {
         Ok(x) => x,
         Err(e) => {
@@ -743,13 +777,15 @@ pub struct ReadyArgs<'a> {
     pub verdicts: &'a [GateVerdict],
 }
 
-/// A PASS verdict from `station` on `sha`, matched by gate name or actor station.
+/// The verdicts named `station` on `sha` are all PASS, and there is at least one. Matched on the
+/// gate name only (an actor can claim any station). One FAIL on the same SHA blocks, even when
+/// a PASS was recorded as well.
 fn has_pass(verdicts: &[GateVerdict], station: &str, sha: &str) -> bool {
-    verdicts.iter().any(|v| {
-        v.passes_on(sha)
-            && (v.gate.eq_ignore_ascii_case(station)
-                || v.actor.station.eq_ignore_ascii_case(station))
-    })
+    let mine: Vec<&GateVerdict> = verdicts
+        .iter()
+        .filter(|v| v.sha == sha && v.gate.eq_ignore_ascii_case(station))
+        .collect();
+    !mine.is_empty() && mine.iter().all(|v| v.passes_on(sha))
 }
 
 /// Ready for the owner: head, base, fresh, green, no threads, no conflict, no stop flag,
@@ -841,13 +877,16 @@ pub fn ready(snapshot: Result<PrSnapshot, String>, a: &ReadyArgs) -> Report {
             "resolve or answer each review thread, then rerun ready".into(),
         ));
     }
-    if labels.iter().any(|l| l == a.stop_label) {
+    if labels.iter().any(|l| l.eq_ignore_ascii_case(a.stop_label)) {
         why.push((
             format!("stop flag {} is set", a.stop_label),
             "wait: only the owner clears the stop flag".into(),
         ));
     }
-    let flagged = a.flagged || labels.iter().any(|l| l.starts_with("flag:"));
+    let flagged = a.flagged
+        || labels
+            .iter()
+            .any(|l| l.to_ascii_lowercase().starts_with("flag:"));
     for (gate, station, val, required, fix) in [
         (
             "Critic proceed",

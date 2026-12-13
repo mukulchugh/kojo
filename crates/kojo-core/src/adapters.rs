@@ -497,37 +497,128 @@ impl LocalQueue {
                 }
             })
             .collect();
-        self.dir.join("leases").join(format!("{safe}.json"))
+        // The readable part is lossy ("a/b" and "a_b" match), so a hash of the real name keeps
+        // distinct branches on distinct leases. The TypeScript queue uses the same name.
+        let digest = crate::gates::sha256_hex(branch.as_bytes());
+        self.dir
+            .join("leases")
+            .join(format!("{safe}-{}.json", &digest[..12]))
     }
 }
 
 /// A per-branch lock file held for one read-modify-write of a lease. Created with
-/// create_new (atomic on every local filesystem), removed on drop. A lock older than
-/// LOCK_STALE_SECS is from a crashed holder and is broken.
-struct LeaseLock(PathBuf);
+/// create_new (atomic on every local filesystem) and holding a random token. Unlock removes the
+/// file only while the token is still ours, so a lock that was broken as stale and retaken is
+/// never deleted by its old holder. A lock older than LOCK_STALE_SECS is from a crashed holder;
+/// it is broken only while holding a short-lived `<lock>.breaker` mutex (also create_new), and
+/// only if its inode and mtime still match what was seen as stale. The TypeScript queue uses the
+/// same paths and the same protocol.
+struct LeaseLock {
+    path: PathBuf,
+    token: String,
+}
 
 const LOCK_STALE_SECS: u64 = 30;
 const LOCK_WAIT_MS: u64 = 5_000;
+
+fn random_token() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u32(std::process::id());
+    let a = h.finish();
+    let b = std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish();
+    format!("{a:016x}{b:016x}")
+}
+
+/// Identity of a lock file at one moment: inode (unix) and mtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    ino: u64,
+    mtime: std::time::SystemTime,
+}
+
+fn stamp(p: &Path) -> Option<Stamp> {
+    let m = fs::metadata(p).ok()?;
+    #[cfg(unix)]
+    let ino = std::os::unix::fs::MetadataExt::ino(&m);
+    #[cfg(not(unix))]
+    let ino = 0;
+    Some(Stamp {
+        ino,
+        mtime: m.modified().ok()?,
+    })
+}
+
+fn older_than(s: &Stamp, secs: u64) -> bool {
+    s.mtime
+        .elapsed()
+        .ok()
+        .is_some_and(|age| age.as_secs() > secs)
+}
+
+/// Create `p` exclusively with a fresh token inside. Err(AlreadyExists) when it is taken.
+fn create_token_file(p: &Path) -> std::io::Result<String> {
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(p)?;
+    let token = random_token();
+    let _ = writeln!(f, "{token}");
+    Ok(token)
+}
+
+/// Remove `p` only when it still holds `token`.
+fn remove_if_token(p: &Path, token: &str) {
+    if fs::read_to_string(p).is_ok_and(|s| s.trim() == token) {
+        let _ = fs::remove_file(p);
+    }
+}
+
+fn breaker_path(lock: &Path) -> PathBuf {
+    let mut s = lock.as_os_str().to_os_string();
+    s.push(".breaker");
+    PathBuf::from(s)
+}
+
+/// Break the stale lock `seen` while holding the breaker mutex. Never removes a lock that is not
+/// the exact file seen as stale. A stale breaker (crashed breaker) is cleared the same way.
+fn break_stale(lock: &Path, seen: Stamp) {
+    let breaker = breaker_path(lock);
+    match create_token_file(&breaker) {
+        Ok(btoken) => {
+            if stamp(lock) == Some(seen) {
+                let _ = fs::remove_file(lock);
+            }
+            remove_if_token(&breaker, &btoken);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            if let Some(b) = stamp(&breaker) {
+                if older_than(&b, LOCK_STALE_SECS) && stamp(&breaker) == Some(b) {
+                    let _ = fs::remove_file(&breaker);
+                }
+            }
+        }
+        Err(_) => {}
+    }
+}
 
 impl LeaseLock {
     fn take(lease: &Path) -> AdapterResult<Self> {
         let p = lease.with_extension("json.lock");
         let start = std::time::Instant::now();
         loop {
-            match fs::OpenOptions::new().write(true).create_new(true).open(&p) {
-                Ok(mut f) => {
-                    let _ = writeln!(f, "{}", std::process::id());
-                    return Ok(Self(p));
-                }
+            match create_token_file(&p) {
+                Ok(token) => return Ok(Self { path: p, token }),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let stale = fs::metadata(&p)
-                        .and_then(|m| m.modified())
-                        .ok()
-                        .and_then(|t| t.elapsed().ok())
-                        .is_some_and(|age| age.as_secs() > LOCK_STALE_SECS);
-                    if stale {
-                        let _ = fs::remove_file(&p);
-                        continue;
+                    match stamp(&p) {
+                        None => continue, // released between create and stat
+                        Some(s) if older_than(&s, LOCK_STALE_SECS) => {
+                            break_stale(&p, s);
+                            continue;
+                        }
+                        Some(_) => {}
                     }
                     if start.elapsed().as_millis() as u64 > LOCK_WAIT_MS {
                         return Err(AdapterError(format!("lease lock {} is busy", p.display())));
@@ -542,7 +633,7 @@ impl LeaseLock {
 
 impl Drop for LeaseLock {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        remove_if_token(&self.path, &self.token);
     }
 }
 
@@ -759,6 +850,115 @@ mod tests {
             }
         });
         assert_eq!(wins.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    fn old_file(p: &Path, body: &str, age_secs: u64) {
+        fs::write(p, body).unwrap();
+        let f = fs::OpenOptions::new().write(true).open(p).unwrap();
+        f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(age_secs))
+            .unwrap();
+    }
+
+    fn lease_for(holder: &str) -> BranchLease {
+        BranchLease {
+            branch: "kojo/A-1-x".into(),
+            work_item_id: "A-1".into(),
+            holder: holder.into(),
+            base_sha: "s".into(),
+            acquired_at: 100,
+            expires_at: 10_000,
+        }
+    }
+
+    #[test]
+    fn stale_lock_with_contenders_has_exactly_one_winner() {
+        for round in 0..25 {
+            let d = tempfile::tempdir().unwrap();
+            let q = LocalQueue::new(d.path());
+            let lp = q.lease_path("kojo/A-1-x");
+            fs::create_dir_all(lp.parent().unwrap()).unwrap();
+            old_file(&lp.with_extension("json.lock"), "dead-holder\n", 120);
+            let wins = std::sync::atomic::AtomicUsize::new(0);
+            let gate = std::sync::Barrier::new(8);
+            std::thread::scope(|s| {
+                for i in 0..8 {
+                    let (q, wins, gate) = (&q, &wins, &gate);
+                    s.spawn(move || {
+                        gate.wait();
+                        if q.acquire_lease(&lease_for(&format!("w{i}")), 100).unwrap() {
+                            wins.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
+                    });
+                }
+            });
+            assert_eq!(
+                wins.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "round {round}"
+            );
+            assert!(!lp.with_extension("json.lock").exists(), "lock released");
+            assert!(!breaker_path(&lp.with_extension("json.lock")).exists());
+        }
+    }
+
+    #[test]
+    fn unlock_never_removes_a_lock_it_does_not_own() {
+        let d = tempfile::tempdir().unwrap();
+        let lease = d.path().join("b.json");
+        let lock_file = lease.with_extension("json.lock");
+        let a = LeaseLock::take(&lease).unwrap();
+        fs::remove_file(&lock_file).unwrap(); // broken as stale by someone else
+        let b = LeaseLock::take(&lease).unwrap();
+        drop(a);
+        assert!(
+            lock_file.exists(),
+            "the old holder must not delete the new lock"
+        );
+        assert_eq!(fs::read_to_string(&lock_file).unwrap().trim(), b.token);
+        drop(b);
+        assert!(!lock_file.exists());
+    }
+
+    #[test]
+    fn a_lock_is_broken_only_if_it_is_the_one_seen_stale() {
+        let d = tempfile::tempdir().unwrap();
+        let lock_file = d.path().join("b.json.lock");
+        old_file(&lock_file, "dead\n", 120);
+        let seen = stamp(&lock_file).unwrap();
+        // The stale lock is replaced by a fresh one before the breaker runs.
+        fs::remove_file(&lock_file).unwrap();
+        fs::write(&lock_file, "live\n").unwrap();
+        break_stale(&lock_file, seen);
+        assert!(lock_file.exists(), "a fresh lock is never broken");
+        assert!(!breaker_path(&lock_file).exists(), "breaker released");
+    }
+
+    #[test]
+    fn a_stale_breaker_does_not_wedge_the_lock() {
+        let d = tempfile::tempdir().unwrap();
+        let lease = d.path().join("b.json");
+        let lock_file = lease.with_extension("json.lock");
+        old_file(&lock_file, "dead\n", 120);
+        old_file(&breaker_path(&lock_file), "dead-breaker\n", 120);
+        let l = LeaseLock::take(&lease).unwrap();
+        drop(l);
+        assert!(!lock_file.exists());
+    }
+
+    #[test]
+    fn branches_that_sanitize_alike_get_different_lease_files() {
+        let d = tempfile::tempdir().unwrap();
+        let q = LocalQueue::new(d.path());
+        assert_ne!(q.lease_path("a/b"), q.lease_path("a_b"));
+        let mut one = lease_for("m1");
+        one.branch = "a/b".into();
+        let mut two = lease_for("m2");
+        two.branch = "a_b".into();
+        assert!(q.acquire_lease(&one, 100).unwrap());
+        assert!(
+            q.acquire_lease(&two, 100).unwrap(),
+            "a_b is a different branch"
+        );
     }
 
     #[test]

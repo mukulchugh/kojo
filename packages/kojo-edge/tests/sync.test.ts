@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { canTransition, createTracker, EndpointTracker, formatHandoff, LocalTracker, NoneTracker, normalizePrSnapshot, transition, type Handoff } from "../src/sync.ts";
+import { canTransition, checkReady, createTracker, EndpointTracker, formatHandoff, LocalTracker, NoneTracker, normalizePrSnapshot, transition, type Handoff } from "../src/sync.ts";
 import { tmp } from "./helpers.ts";
 
 const h: Handoff = {
@@ -97,8 +97,21 @@ test("PrSnapshot normalization: camel or snake case in, strict snapshot out", ()
     unresolvedThreads: 2,
     labels: ["tier:1", "kojo:stop"],
   });
-  assert.equal(normalizePrSnapshot({ state: "open", headSha: "x", baseBranch: "b", behindBy: -1 }).behindBy, null);
-  assert.equal(normalizePrSnapshot({ state: "open", headSha: "x", baseBranch: "b" }).mergeable, "unknown");
-  assert.throws(() => normalizePrSnapshot({ state: "draft", headSha: "x", baseBranch: "b" }), /unknown/);
+  const min = { state: "open", headSha: "x", baseBranch: "b", unresolvedThreads: 0, labels: [] };
+  assert.equal(normalizePrSnapshot({ ...min, behindBy: -1 }).behindBy, null);
+  assert.equal(normalizePrSnapshot(min).mergeable, "unknown");
+  assert.throws(() => normalizePrSnapshot({ ...min, state: "draft" }), /unknown/);
   assert.throws(() => normalizePrSnapshot({ state: "open" }), /headSha/);
+});
+
+test("PrSnapshot normalization fails closed on missing or malformed threads and labels", async () => {
+  const min = { state: "open", headSha: "x", baseBranch: "b", unresolvedThreads: 0, labels: [] as unknown[] };
+  const { unresolvedThreads: _t, ...noThreads } = min;
+  const { labels: _l, ...noLabels } = min;
+  for (const bad of [noThreads, noLabels, { ...min, unresolvedThreads: -1 }, { ...min, unresolvedThreads: 1.5 }, { ...min, unresolvedThreads: "0" }, { ...min, labels: "kojo:stop" }, { ...min, labels: [{}] }]) {
+    assert.throws(() => normalizePrSnapshot(bad), /unresolvedThreads|labels|label/, JSON.stringify(bad));
+  }
+  const kojo = { ready: async () => assert.fail("kojo must not be asked about an unknown snapshot") } as unknown as Parameters<typeof checkReady>[0];
+  const r = await checkReady(kojo, noLabels, { sha: "x" });
+  assert.equal(r.code, 3);
 });

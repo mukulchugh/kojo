@@ -13,7 +13,7 @@ import { promisify } from "node:util";
 import { loadEdgeConfig } from "../src/config.ts";
 import { KojoBin } from "../src/kojo-bin.ts";
 import { createQueue, LocalQueue } from "../src/queue.ts";
-import { FileDedup, sign } from "../src/relay.ts";
+import { FileDedup, signEvent } from "../src/relay.ts";
 import { createEdgeServer } from "../src/server.ts";
 import { checkReady } from "../src/sync.ts";
 import { EndpointRuntime, runOnce } from "../src/worker.ts";
@@ -89,22 +89,42 @@ test("kojo-bin: kojo try --json passes and cleans up", async () => {
   assert.equal(dry.sandboxDir, null);
 });
 
+const verdict = (gate: string, sha = SHA, status: "pass" | "fail" = "pass") => ({
+  gate,
+  sha,
+  status,
+  exitCode: status === "pass" ? 0 : 1,
+  actor: { station: gate, session: "s-" + gate },
+  fixes: [],
+});
+const reviewed = [verdict("critic"), verdict("witness")];
+
 test("check-ready: kojo decides ready, not ready and unknown from a normalized snapshot", async () => {
   const k = new KojoBin({ bin });
-  const snap = { state: "open", head_sha: SHA, base_branch: "staging", behind_by: 0, mergeable: true, checks: [{ name: "ci", conclusion: "success" }], labels: [] };
-  const ready = await checkReady(k, snap, { sha: SHA, base: "staging", criticSha: SHA, witnessSha: SHA }, repo);
+  const snap = { state: "open", head_sha: SHA, base_branch: "staging", behind_by: 0, mergeable: true, checks: [{ name: "ci", conclusion: "success" }], unresolved_threads: 0, labels: [] };
+  const ready = await checkReady(k, snap, { sha: SHA, base: "staging", verdicts: reviewed }, repo);
   assert.equal(ready.code, 0, ready.lines.join("\n"));
+  const bareShas = await checkReady(k, snap, { sha: SHA, base: "staging", criticSha: SHA, witnessSha: SHA }, repo);
+  assert.equal(bareShas.code, 1, "SHAs without verdicts are not ready");
   const noReview = await checkReady(k, snap, { sha: SHA, base: "staging" }, repo);
   assert.equal(noReview.code, 1);
   assert.ok(noReview.fixes.length >= 2);
-  const conflict = await checkReady(k, { ...snap, mergeable: false }, { sha: SHA, base: "staging", criticSha: SHA, witnessSha: SHA }, repo);
+  const stale = await checkReady(k, snap, { sha: SHA, base: "staging", verdicts: [verdict("critic", "b".repeat(40)), verdict("witness")] }, repo);
+  assert.equal(stale.code, 1, "a verdict on another SHA is not a PASS");
+  const conflict = await checkReady(k, { ...snap, mergeable: false }, { sha: SHA, base: "staging", verdicts: reviewed }, repo);
   assert.equal(conflict.code, 1);
-  const stopLabel = await checkReady(k, { ...snap, labels: ["kojo:stop"] }, { sha: SHA, base: "staging", criticSha: SHA, witnessSha: SHA }, repo);
+  const stopLabel = await checkReady(k, { ...snap, labels: ["kojo:stop"] }, { sha: SHA, base: "staging", verdicts: reviewed }, repo);
   assert.equal(stopLabel.code, 1);
   const unknown = await checkReady(k, { state: "draft" }, { sha: SHA }, repo);
   assert.equal(unknown.code, 3);
-  const flagged = await checkReady(k, snap, { sha: SHA, base: "staging", criticSha: SHA, witnessSha: SHA, flagged: true }, repo);
+  const { labels: _l, ...noLabels } = snap;
+  assert.equal((await checkReady(k, noLabels, { sha: SHA, base: "staging", verdicts: reviewed }, repo)).code, 3, "missing labels is unknown");
+  const flagged = await checkReady(k, snap, { sha: SHA, base: "staging", verdicts: reviewed, flagged: true }, repo);
   assert.equal(flagged.code, 1, "flagged work needs Sentinel");
+  const flagLabel = await checkReady(k, { ...snap, labels: ["flag:security"] }, { sha: SHA, base: "staging", verdicts: reviewed }, repo);
+  assert.equal(flagLabel.code, 1, "a flag:* label needs Sentinel");
+  const cleared = await checkReady(k, { ...snap, labels: ["flag:security"] }, { sha: SHA, base: "staging", verdicts: [...reviewed, verdict("sentinel")] }, repo);
+  assert.equal(cleared.code, 0, cleared.lines.join("\n"));
 });
 
 test("full edge flow: signed webhook -> local queue -> worker -> real kojo gates -> runtime command", async () => {
@@ -129,10 +149,19 @@ test("full edge flow: signed webhook -> local queue -> worker -> real kojo gates
   assert.equal(st["allowAutoMerge"], false);
   assert.match(String(st["kojo"]), /^kojo /);
 
-  const post = (body: string, sig?: string) =>
+  const ts = () => String(Math.floor(Date.now() / 1000));
+  const sign = (key: string, body: string) => {
+    const timestamp = ts();
+    return { timestamp, sig: signEvent(key, { slot: "runtime", timestamp, type: "job", body }) };
+  };
+  const post = (body: string, s?: { timestamp: string; sig: string }) =>
     fetch(base + "/webhook/runtime", {
       method: "POST",
-      headers: { "content-type": "application/json", "x-kojo-event": "job", ...(sig ? { "x-kojo-signature": sig } : {}) },
+      headers: {
+        "content-type": "application/json",
+        "x-kojo-event": "job",
+        ...(s ? { "x-kojo-signature": s.sig, "x-kojo-timestamp": s.timestamp } : {}),
+      },
       body,
     });
   const job = (id: string, branch: string) =>
@@ -189,9 +218,15 @@ test("CLI: worker --once with the default manual runtime, and check-ready", asyn
   assert.match(await readFile(join(r, ".kojo", "queue", "topics", "kojo.manual.jsonl"), "utf8"), /ABC-9/);
 
   const snapFile = join(await tmp(), "snap.json");
-  await writeFile(snapFile, JSON.stringify({ state: "open", headSha: SHA, baseBranch: "staging", behindBy: 0, mergeable: "clean", checks: [{ name: "ci", state: "pass" }] }));
-  const ok = await run(process.execPath, [idx, "check-ready", "--repo-root", r, "--snapshot", snapFile, "--sha", SHA, "--critic-sha", SHA, "--witness-sha", SHA], { env });
+  await writeFile(snapFile, JSON.stringify({ state: "open", headSha: SHA, baseBranch: "staging", behindBy: 0, mergeable: "clean", checks: [{ name: "ci", state: "pass" }], unresolvedThreads: 0, labels: [] }));
+  const vFile = join(await tmp(), "verdicts.json");
+  await writeFile(vFile, JSON.stringify({ verdicts: reviewed }));
+  const ok = await run(process.execPath, [idx, "check-ready", "--repo-root", r, "--snapshot", snapFile, "--sha", SHA, "--verdicts", vFile], { env });
   assert.equal((JSON.parse(ok.stdout) as { code: number }).code, 0);
+  await assert.rejects(
+    run(process.execPath, [idx, "check-ready", "--repo-root", r, "--snapshot", snapFile, "--sha", SHA, "--critic-sha", SHA, "--witness-sha", SHA], { env }),
+    (e: { code?: number }) => e.code === 1,
+  );
   await assert.rejects(
     run(process.execPath, [idx, "check-ready", "--repo-root", r, "--snapshot", snapFile, "--sha", SHA], { env }),
     (e: { code?: number }) => e.code === 1,

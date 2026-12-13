@@ -157,16 +157,23 @@ export async function runOnce(cfg: WorkerConfig): Promise<RunOnceResult> {
     acquiredAt: now,
     expiresAt: now + (cfg.leaseTtlSec ?? 1800),
   };
+  const maxAttempts = cfg.maxAttempts ?? 5;
   let got: boolean;
   try {
     got = await q.acquireLease(lease, now);
   } catch (e) {
-    await q.publish(topic, wj).catch(() => undefined);
-    return { kind: "error", error: "lease failed: " + (e as Error).message, verdicts: [] };
+    const error = "lease failed: " + (e as Error).message;
+    const attempts = (wj.attempts ?? 0) + 1;
+    if (attempts >= maxAttempts) {
+      await q.publish(dead, { reason: error, attempts, message: wj }).catch(() => undefined);
+    } else {
+      await q.publish(topic, { ...wj, attempts }).catch(() => undefined);
+    }
+    return { kind: "error", error, verdicts: [] };
   }
   if (!got) {
     const attempts = (wj.attempts ?? 0) + 1;
-    const requeued = attempts < (cfg.maxAttempts ?? 5);
+    const requeued = attempts < maxAttempts;
     await q.publish(requeued ? topic : dead, requeued ? { ...wj, attempts } : { reason: "lease busy", message: wj }).catch(() => undefined);
     return { kind: "lease-busy", branch: wj.branch, requeued };
   }
@@ -186,6 +193,14 @@ export async function runOnce(cfg: WorkerConfig): Promise<RunOnceResult> {
     if (verdicts.some((v) => v.status !== "pass")) return { kind: "gates-failed", verdicts };
     const late = await isStopped(q);
     if (late) return { kind: "stopped", reason: late };
+    // Gates can take minutes: confirm the lease is still ours right before dispatch.
+    const t = (cfg.now ?? nowSec)();
+    const still = q.holdsLease ? await q.holdsLease(wj.branch, cfg.holder, t) : await q.acquireLease({ ...lease, acquiredAt: t }, t);
+    if (!still) {
+      const error = "lease on " + wj.branch + " was lost before dispatch";
+      await q.publish(dead, { reason: error, message: wj }).catch(() => undefined);
+      return { kind: "error", error, verdicts };
+    }
     const runId = await cfg.runtime.dispatch(wj.job);
     await q.publish(cfg.dispatchTopic ?? "kojo.dispatched", { runId, job: wj.job, branch: wj.branch, sha, runtime: cfg.runtime.kind });
     return { kind: "dispatched", runId, verdicts };

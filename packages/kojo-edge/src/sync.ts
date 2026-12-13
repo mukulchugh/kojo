@@ -218,10 +218,18 @@ export function normalizePrSnapshot(raw: unknown): PrSnapshot {
     const r = (c ?? {}) as Record<string, unknown>;
     return { name: str(r, "name") ?? "check", state: normalizeCheckState(r["state"] ?? r["conclusion"] ?? r["status"]) };
   });
+  // Fail closed: a missing or malformed thread count or label list is unknown, never "0" or
+  // "no labels" (a stop or flag label could be hiding). checkReady turns the throw into exit 3.
   const threads = o["unresolvedThreads"] ?? o["unresolved_threads"];
-  const labels = Array.isArray(o["labels"])
-    ? (o["labels"] as unknown[]).map((l) => (typeof l === "string" ? l : str((l ?? {}) as Record<string, unknown>, "name") ?? "")).filter(Boolean)
-    : [];
+  if (typeof threads !== "number" || !Number.isInteger(threads) || threads < 0) {
+    throw new Error("snapshot unresolvedThreads must be a non-negative integer");
+  }
+  if (!Array.isArray(o["labels"])) throw new Error("snapshot labels must be an array");
+  const labels = (o["labels"] as unknown[]).map((l) => {
+    const name = typeof l === "string" ? l : str((l ?? {}) as Record<string, unknown>, "name");
+    if (!name) throw new Error("snapshot label without a name");
+    return name;
+  });
   return {
     state,
     headSha,
@@ -229,7 +237,7 @@ export function normalizePrSnapshot(raw: unknown): PrSnapshot {
     behindBy,
     mergeable,
     checks,
-    unresolvedThreads: typeof threads === "number" && threads >= 0 ? threads : 0,
+    unresolvedThreads: threads,
     labels,
   };
 }

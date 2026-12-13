@@ -873,6 +873,27 @@ fn gate_ready_from_snapshot() {
         "stale or failing verdicts are not PASS: {}",
         r.out
     );
+    for k in ["unresolvedThreads", "labels"] {
+        let mut partial = snap.clone();
+        partial.as_object_mut().unwrap().remove(k);
+        write(d.path(), "partial.json", &partial.to_string());
+        let r = kojo(
+            d.path(),
+            &[
+                "check",
+                "ready",
+                "--snapshot",
+                "partial.json",
+                "--sha",
+                &sha,
+                "--base",
+                "staging",
+                "--verdicts",
+                "v.json",
+            ],
+        );
+        assert_eq!(r.code, 3, "missing {k} is unknown: {}", r.out);
+    }
     write(d.path(), "bad-v.json", "[{\"gate\": 1}]");
     assert_eq!(ready(&["--verdicts", "bad-v.json"]).code, 3);
     let mut s2 = snap.clone();

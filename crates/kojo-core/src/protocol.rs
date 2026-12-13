@@ -333,10 +333,10 @@ pub struct PrSnapshot {
     pub mergeable: String,
     #[serde(default)]
     pub checks: Vec<CheckRun>,
-    #[serde(default)]
-    pub unresolved_threads: u32,
-    #[serde(default)]
-    pub labels: Vec<String>,
+    /// Unresolved review threads. None (missing) means unknown, and unknown is never ready.
+    pub unresolved_threads: Option<u32>,
+    /// PR labels. None (missing) means unknown: a stop or flag label could be hiding.
+    pub labels: Option<Vec<String>>,
 }
 
 /// One CI check, already reduced to pass, fail or pending by the adapter.
@@ -350,6 +350,24 @@ pub struct CheckRun {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_missing_threads_or_labels_is_unknown() {
+        let full = serde_json::json!({"state": "open", "headSha": "a", "baseBranch": "staging", "mergeable": "clean", "unresolvedThreads": 0, "labels": []});
+        let s: PrSnapshot = serde_json::from_value(full.clone()).unwrap();
+        assert_eq!(s.unresolved_threads, Some(0));
+        assert_eq!(s.labels, Some(vec![]));
+        for k in ["unresolvedThreads", "labels"] {
+            let mut v = full.clone();
+            v.as_object_mut().unwrap().remove(k);
+            let s: PrSnapshot = serde_json::from_value(v).unwrap();
+            if k == "labels" {
+                assert!(s.labels.is_none());
+            } else {
+                assert!(s.unresolved_threads.is_none());
+            }
+        }
+    }
 
     fn actor(st: &str, s: &str) -> Actor {
         Actor {

@@ -11,7 +11,7 @@ npm install
 export KOJO_RELAY_SECRET=...            # shared webhook secret (unset = every webhook refused)
 node src/index.ts serve --repo-root .   # GET /health, GET /status, POST /webhook/:slot
 node src/index.ts worker --once         # one job: STOP check, lease, gates, dispatch
-node src/index.ts check-ready --snapshot pr.json --sha <sha> --critic-sha <sha> --witness-sha <sha>
+node src/index.ts check-ready --snapshot pr.json --sha <sha> --verdicts verdicts.json
 ```
 
 ## How it plugs in
@@ -24,6 +24,9 @@ node src/index.ts check-ready --snapshot pr.json --sha <sha> --critic-sha <sha> 
 ## Safety
 
 - Fails closed on a missing secret, bad signature, failed STOP check, missing `kojo` or malformed reply.
+- Webhook signatures are HMAC-SHA256 over `slot\ntimestamp\neventId\ntype\nbody`. The `x-kojo-timestamp` header (unix seconds) must sit inside `replayWindowSec` (default 300). Dedup keys on slot, type and body, so a re-sent body with a new id is a duplicate.
+- `check-ready` needs `--verdicts` (a JSON array of gate verdicts, or `{"verdicts": [...]}`). Bare SHAs never make a PR ready. Snapshots must carry `unresolvedThreads` and `labels`, or the answer is UNKNOWN.
+- Adapters and the `kojo` binary run with PATH, HOME and LANG only. Name extra variables in `adapters.<slot>.options.envPassthrough`.
 - No merge path. Never moves a work item to `merged`. `allowAutoMerge` is the constant `false`.
 
 ## Test

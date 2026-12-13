@@ -524,6 +524,44 @@ impl Drop for Sandbox {
 }
 
 /// Clone, overlay the working kojo.json into the base when it differs, branch, commit the note.
+/// `rel` inside the sandbox `repo`, or an error. Refuses absolute paths, `..`, and any
+/// existing component that is a symlink (a base branch can commit one pointing anywhere), and
+/// checks the canonical parent is inside the canonical sandbox repo.
+fn sandbox_path(repo: &Path, rel: &str) -> Result<PathBuf, String> {
+    let rp = Path::new(rel);
+    if rel.is_empty()
+        || rp.is_absolute()
+        || rp
+            .components()
+            .any(|c| !matches!(c, std::path::Component::Normal(_)))
+    {
+        return Err(format!("unsafe sandbox path {rel}"));
+    }
+    let mut cur = repo.to_path_buf();
+    for c in rp.components() {
+        cur.push(c);
+        if std::fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(format!(
+                "refusing to follow the symlink {} in the sandbox (it could write outside it)",
+                cur.strip_prefix(repo).unwrap_or(&cur).display()
+            ));
+        }
+    }
+    let canon_repo = std::fs::canonicalize(repo).map_err(|e| e.to_string())?;
+    let mut parent = cur.parent().map(Path::to_path_buf).unwrap_or_default();
+    while !parent.exists() {
+        match parent.parent() {
+            Some(p) => parent = p.to_path_buf(),
+            None => break,
+        }
+    }
+    let canon_parent = std::fs::canonicalize(&parent).map_err(|e| e.to_string())?;
+    if !canon_parent.starts_with(&canon_repo) {
+        return Err(format!("sandbox path {rel} resolves outside the sandbox"));
+    }
+    Ok(cur)
+}
+
 fn build(sb: &Sandbox, root: &Path, plan: &Plan) -> Result<String, String> {
     let repo = sb.repo();
     let repo_s = repo.to_string_lossy().to_string();
@@ -556,9 +594,10 @@ fn build(sb: &Sandbox, root: &Path, plan: &Plan) -> Result<String, String> {
     let mut overlay = false;
     let want = std::fs::read(root.join(crate::CONFIG_NAME))
         .map_err(|e| format!("cannot read kojo.json: {e}"))?;
-    let have = std::fs::read(repo.join(crate::CONFIG_NAME)).ok();
+    let cfg_path = sandbox_path(&repo, crate::CONFIG_NAME)?;
+    let have = std::fs::read(&cfg_path).ok();
     if have.as_deref() != Some(want.as_slice()) {
-        std::fs::write(repo.join(crate::CONFIG_NAME), &want).map_err(|e| e.to_string())?;
+        std::fs::write(&cfg_path, &want).map_err(|e| e.to_string())?;
         sgit(&repo, &["add", "--", crate::CONFIG_NAME])?;
         sgit(
             &repo,
@@ -568,10 +607,11 @@ fn build(sb: &Sandbox, root: &Path, plan: &Plan) -> Result<String, String> {
         overlay = true;
     }
     sgit(&repo, &["checkout", "--quiet", "-b", &plan.branch])?;
-    let note = repo.join(&plan.note_path);
+    let note = sandbox_path(&repo, &plan.note_path)?;
     if let Some(dir) = note.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
+    let note = sandbox_path(&repo, &plan.note_path)?;
     let mut body = std::fs::read_to_string(&note).unwrap_or_default();
     if !body.is_empty() && !body.ends_with('\n') {
         body.push('\n');
@@ -956,6 +996,36 @@ mod tests {
         let dir = PathBuf::from(o.sandbox_dir.clone().unwrap());
         assert!(dir.join("repo").join("kojo-try.md").exists());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn committed_symlink_note_never_writes_outside() {
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("victim.txt");
+        std::fs::write(&target, "original\n").unwrap();
+        let d = repo_with(Some(&starter_on("staging")));
+        std::os::unix::fs::symlink(&target, d.path().join("kojo-try.md")).unwrap();
+        sh(d.path(), &["add", "-A"]);
+        sh(d.path(), &["commit", "-q", "-m", "symlink note"]);
+        let o = run(&opts(d.path(), false, false), &ok_doctor);
+        assert_ne!(o.code, 0, "{}", o.text());
+        assert!(o.text().contains("symlink"), "{}", o.text());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "original\n");
+        assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 1);
+        assert!(o.cleaned_up);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sandbox_path_refuses_escapes() {
+        let d = tempfile::tempdir().unwrap();
+        let out = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(out.path(), d.path().join("docs")).unwrap();
+        assert!(sandbox_path(d.path(), "docs/kojo-try.md").is_err());
+        assert!(sandbox_path(d.path(), "../x.md").is_err());
+        assert!(sandbox_path(d.path(), "/etc/passwd").is_err());
+        assert!(sandbox_path(d.path(), "a/b/kojo-try.md").is_ok());
     }
 
     #[test]

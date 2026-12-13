@@ -51,6 +51,34 @@ test("concurrent acquires: exactly one winner", async () => {
   assert.equal(results.filter(Boolean).length, 1);
 });
 
+test("20 workers race one expired lease: exactly one wins, and it holds the lease", async () => {
+  const q = new LocalQueue(await tmp());
+  assert.equal(await q.acquireLease(lease("dead", 10), 1), true);
+  const qs = Array.from({ length: 20 }, () => new LocalQueue(q.dir));
+  const results = await Promise.all(qs.map((qq, i) => qq.acquireLease(lease("w" + String(i), 9999), 100)));
+  assert.equal(results.filter(Boolean).length, 1);
+  const winner = "w" + String(results.indexOf(true));
+  assert.equal(await q.holdsLease("kojo/ABC-1-x", winner, 100), true);
+  const onDisk = JSON.parse(await readFile(q.leasePath("kojo/ABC-1-x"), "utf8"));
+  assert.equal(onDisk.holder, winner);
+  const { readdir } = await import("node:fs/promises");
+  assert.deepEqual((await readdir(join(q.dir, "leases"))).sort(), ["kojo_ABC-1-x.json"], "no lock or temp files left");
+});
+
+test("lock tokens: a stale lock is broken, and an old holder never deletes a new lock", async () => {
+  const q = new LocalQueue(await tmp(), { lockStaleMs: 20 });
+  await mkdir(join(q.dir, "leases"), { recursive: true });
+  const lockPath = q.leasePath("kojo/ABC-1-x") + ".lock";
+  assert.ok(lockPath.endsWith("leases/kojo_ABC-1-x.json.lock"), "same lock path as kojo-core");
+  await writeFile(lockPath, "someone-else");
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(await q.acquireLease(lease("m1"), 1), true, "stale lock broken");
+  await writeFile(lockPath, "other-token");
+  const patient = new LocalQueue(q.dir, { lockStaleMs: 60000, lockWaitMs: 50 });
+  await assert.rejects(patient.releaseLease("kojo/ABC-1-x", "m1"), /busy/);
+  assert.equal(await readFile(lockPath, "utf8"), "other-token", "a foreign lock is never removed");
+});
+
 test("unreadable lease file fails closed", async () => {
   const q = new LocalQueue(await tmp());
   await mkdir(join(q.dir, "leases"), { recursive: true });

@@ -11,9 +11,35 @@ export class AdapterError extends Error {
   override name = "AdapterError";
 }
 
+/** The only variables a child process gets by default. */
+export const BASE_ENV = ["PATH", "HOME", "LANG"] as const;
+
+/**
+ * A minimal child environment: PATH, HOME, LANG plus the variables named in `passthrough`,
+ * copied from `source`. Secrets in the parent environment never reach an adapter or kojo
+ * unless a config names them.
+ */
+export function minimalEnv(source: NodeJS.ProcessEnv = process.env, passthrough: readonly string[] = []): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = {};
+  for (const k of [...BASE_ENV, ...passthrough]) {
+    const v = source[k];
+    if (typeof v === "string") out[k] = v;
+  }
+  return out;
+}
+
+/** Names from adapters.<slot>.options.envPassthrough (strings only). */
+export function passthroughOf(ref: AdapterSlot | undefined): string[] {
+  const v = ref?.options?.["envPassthrough"];
+  return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string" && /^[A-Za-z_][A-Za-z0-9_]*$/.test(x)) : [];
+}
+
 export interface CallOptions {
   timeoutMs?: number;
+  /** Where variables are read from (default process.env). Children get only minimalEnv of it. */
   env?: NodeJS.ProcessEnv;
+  /** Extra variable names a command adapter may see. */
+  envPassthrough?: readonly string[];
   /** Tests only: allow plain http to 127.0.0.1 or localhost. Default false. */
   allowHttpLoopback?: boolean;
 }
@@ -41,7 +67,7 @@ export function runCommand(command: string, req: AdapterRequest, opts: CallOptio
   return new Promise((resolve, reject) => {
     const child = spawn("sh", ["-c", command], {
       stdio: ["pipe", "pipe", "pipe"],
-      env: opts.env ?? process.env,
+      env: minimalEnv(opts.env ?? process.env, opts.envPassthrough ?? []),
     });
     let out = "";
     let err = "";
@@ -134,7 +160,9 @@ export function callAdapter(
   opts: CallOptions = {},
 ): Promise<unknown> {
   const req: AdapterRequest = { slot, op, payload };
-  if (ref.command) return runCommand(ref.command, req, opts);
+  if (ref.command) {
+    return runCommand(ref.command, req, { ...opts, envPassthrough: [...(opts.envPassthrough ?? []), ...passthroughOf(ref)] });
+  }
   if (ref.webhook) return callWebhook(ref.webhook, req, ref, opts);
   return Promise.reject(
     new AdapterError(

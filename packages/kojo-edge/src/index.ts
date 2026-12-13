@@ -12,6 +12,7 @@ import { createQueue, localQueueDir } from "./queue.ts";
 import { FileDedup, MemoryDedup } from "./relay.ts";
 import { createEdgeServer } from "./server.ts";
 import { checkReady } from "./sync.ts";
+import type { GateVerdict } from "./types.ts";
 import { createRuntime, runLoop, runOnce } from "./worker.ts";
 
 export * from "./types.ts";
@@ -26,7 +27,7 @@ export * from "./config.ts";
 const USAGE = [
   "kojo-edge serve       [--repo-root DIR] [--port 8787] [--host 127.0.0.1] [--secret-env KOJO_RELAY_SECRET] [--signature-header x-kojo-signature]",
   "kojo-edge worker      [--repo-root DIR] [--once] [--interval 2000] [--topic kojo.jobs] [--allow-unpinned]",
-  "kojo-edge check-ready --snapshot FILE|- --sha SHA [--base B] [--flagged] [--critic-sha S] [--witness-sha S] [--sentinel-sha S]",
+  "kojo-edge check-ready --snapshot FILE|- --sha SHA [--base B] [--flagged] [--verdicts FILE] [--critic-sha S] [--witness-sha S] [--sentinel-sha S]",
 ].join("\n");
 
 async function readStdin(): Promise<string> {
@@ -56,6 +57,7 @@ export async function main(argv: string[]): Promise<number> {
       "critic-sha": { type: "string" },
       "witness-sha": { type: "string" },
       "sentinel-sha": { type: "string" },
+      verdicts: { type: "string" },
     },
     strict: true,
   });
@@ -74,8 +76,21 @@ export async function main(argv: string[]): Promise<number> {
     } catch {
       raw = null;
     }
+    let verdicts: GateVerdict[] = [];
+    if (values.verdicts) {
+      try {
+        const v = JSON.parse(await readFile(values.verdicts, "utf8")) as unknown;
+        const list = Array.isArray(v) ? v : (v as { verdicts?: unknown }).verdicts;
+        if (!Array.isArray(list)) throw new Error("expected an array or {\"verdicts\": [...]}");
+        verdicts = list as GateVerdict[];
+      } catch (e) {
+        console.log(JSON.stringify({ ok: false, code: 3, lines: ["UNKNOWN verdicts: " + (e as Error).message], fixes: ["pass --verdicts with GateVerdict JSON"] }, null, 2));
+        return 3;
+      }
+    }
     const r = await checkReady(kojo, raw, {
       sha: values.sha,
+      verdicts,
       flagged: values.flagged,
       ...(values.base ? { base: values.base } : {}),
       ...(values["critic-sha"] ? { criticSha: values["critic-sha"] } : {}),

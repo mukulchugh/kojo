@@ -764,6 +764,13 @@ pub fn ready(snapshot: Result<PrSnapshot, String>, a: &ReadyArgs) -> Report {
             return r.done(3);
         }
     };
+    let (Some(threads), Some(labels)) = (pr.unresolved_threads, pr.labels.clone()) else {
+        r.out(
+            "UNKNOWN snapshot is missing unresolvedThreads or labels. Unknown counts as not ready.",
+        );
+        r.fix("make the vcs adapter report unresolvedThreads (a number) and labels (a list), then rerun ready");
+        return r.done(3);
+    };
     let short = |s: &str| s.chars().take(12).collect::<String>();
     let mut why: Vec<(String, String)> = Vec::new();
     if pr.state != "open" {
@@ -828,19 +835,19 @@ pub fn ready(snapshot: Result<PrSnapshot, String>, a: &ReadyArgs) -> Report {
             ));
         }
     }
-    if pr.unresolved_threads > 0 {
+    if threads > 0 {
         why.push((
-            format!("{} unresolved review threads", pr.unresolved_threads),
+            format!("{threads} unresolved review threads"),
             "resolve or answer each review thread, then rerun ready".into(),
         ));
     }
-    if pr.labels.iter().any(|l| l == a.stop_label) {
+    if labels.iter().any(|l| l == a.stop_label) {
         why.push((
             format!("stop flag {} is set", a.stop_label),
             "wait: only the owner clears the stop flag".into(),
         ));
     }
-    let flagged = a.flagged || pr.labels.iter().any(|l| l.starts_with("flag:"));
+    let flagged = a.flagged || labels.iter().any(|l| l.starts_with("flag:"));
     for (gate, station, val, required, fix) in [
         (
             "Critic proceed",

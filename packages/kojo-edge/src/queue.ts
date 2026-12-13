@@ -1,13 +1,14 @@
 /**
  * Queue adapter clients. `local` uses the same on-disk layout as kojo_core's LocalQueue:
  *   <dir>/topics/<topic>.jsonl   one compact JSON payload per line (append only)
- *   <dir>/leases/<branch>.json   one BranchLease, created exclusively (O_EXCL)
+ *   <dir>/leases/<branch>.json   one BranchLease, written by temp file + rename under
+ *   <dir>/leases/<branch>.json.lock  a per-branch lock (same path kojo-core uses), created O_EXCL
  *   <dir>/STOP                   kill switch: when present, nothing is consumed or dispatched
  * The edge adds <dir>/cursors/<topic>.<consumer> (byte offset) and <dir>/locks/ for consuming;
  * kojo-core ignores both. Any other kind goes through its command or webhook (no vendor code).
  */
 import { randomUUID } from "node:crypto";
-import { appendFile, link, mkdir, open, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, open, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { AdapterError, callAdapter, hasEndpoint, type CallOptions } from "./adapter.ts";
 import { leaseExpired, parseBranchLease, type AdapterSlot, type BranchLease } from "./types.ts";
@@ -19,6 +20,8 @@ export interface QueueClient {
   next(topic: string, consumer?: string): Promise<unknown>;
   acquireLease(lease: BranchLease, nowSec: number): Promise<boolean>;
   releaseLease(branch: string, holder: string): Promise<void>;
+  /** True while `holder` still holds an unexpired lease. Optional; the worker re-acquires when absent. */
+  holdsLease?(branch: string, holder: string, nowSec: number): Promise<boolean>;
   stopped(): Promise<boolean>;
 }
 
@@ -43,10 +46,12 @@ export class LocalQueue implements QueueClient {
   readonly kind = "local";
   readonly dir: string;
   readonly lockStaleMs: number;
+  readonly lockWaitMs: number;
 
-  constructor(dir: string, opts: { lockStaleMs?: number } = {}) {
+  constructor(dir: string, opts: { lockStaleMs?: number; lockWaitMs?: number } = {}) {
     this.dir = resolve(dir);
     this.lockStaleMs = opts.lockStaleMs ?? 30000;
+    this.lockWaitMs = opts.lockWaitMs ?? 10000;
   }
 
   leasePath(branch: string): string {
@@ -60,46 +65,108 @@ export class LocalQueue implements QueueClient {
     await appendFile(join(d, topic + ".jsonl"), JSON.stringify(payload) + "\n");
   }
 
-  async acquireLease(lease: BranchLease, nowSec: number): Promise<boolean> {
-    const p = this.leasePath(lease.branch);
-    await mkdir(join(this.dir, "leases"), { recursive: true });
-    const body = JSON.stringify(lease);
-    // Write a private temp file, then hard-link it into place: creation is exclusive and a
-    // reader never sees a half-written lease.
-    const tmpFile = p + "." + String(process.pid) + "." + randomUUID() + ".tmp";
-    await writeFile(tmpFile, body, { flag: "wx" });
-    try {
-      await link(tmpFile, p);
-      return true;
-    } catch (e) {
-      if (!isErrno(e, "EEXIST")) throw e;
-    } finally {
-      await rm(tmpFile, { force: true });
+  /**
+   * Per-branch lock at <lease>.lock, the same path kojo-core's LocalQueue uses, so the Rust and
+   * TypeScript queues exclude each other. The lock file holds a random token; unlock removes it
+   * only when the token is still ours, so a lock broken as stale and retaken is never deleted by
+   * its old holder.
+   */
+  private async leaseLock(leaseFile: string): Promise<() => Promise<void>> {
+    const lp = leaseFile + ".lock";
+    const token = randomUUID();
+    const deadline = Date.now() + this.lockWaitMs;
+    for (;;) {
+      try {
+        await writeFile(lp, token, { flag: "wx" });
+        return async () => {
+          try {
+            if ((await readFile(lp, "utf8")).trim() === token) await rm(lp, { force: true });
+          } catch {
+            /* already gone */
+          }
+        };
+      } catch (e) {
+        if (!isErrno(e, "EEXIST")) throw e;
+      }
+      try {
+        const s = await stat(lp);
+        if (Date.now() - s.mtimeMs > this.lockStaleMs) {
+          const aside = lp + "." + randomUUID() + ".stale";
+          await rename(lp, aside).then(() => rm(aside, { force: true }), () => undefined);
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      if (Date.now() > deadline) throw new AdapterError("lease lock " + lp + " is busy");
+      await new Promise((r) => setTimeout(r, 2 + Math.floor(Math.random() * 5)));
     }
-    let cur: BranchLease;
+  }
+
+  private async readLease(p: string): Promise<BranchLease | undefined> {
+    let text: string;
     try {
-      cur = parseBranchLease(JSON.parse(await readFile(p, "utf8")));
+      text = await readFile(p, "utf8");
+    } catch (e) {
+      if (isErrno(e, "ENOENT")) return undefined;
+      throw e;
+    }
+    try {
+      return parseBranchLease(JSON.parse(text));
     } catch {
       throw new AdapterError("unreadable lease file " + p);
     }
-    if (cur.holder === lease.holder || leaseExpired(cur, nowSec)) {
-      await writeFile(p, body);
-      return true;
-    }
-    return false;
   }
 
+  /** Atomic compare-and-set: under the lock, take a free, own or expired lease, then confirm. */
+  async acquireLease(lease: BranchLease, nowSec: number): Promise<boolean> {
+    const p = this.leasePath(lease.branch);
+    await mkdir(join(this.dir, "leases"), { recursive: true });
+    const unlock = await this.leaseLock(p);
+    try {
+      const cur = await this.readLease(p);
+      if (cur && cur.holder !== lease.holder && !leaseExpired(cur, nowSec)) return false;
+      const tmpFile = p + "." + String(process.pid) + "." + randomUUID() + ".tmp";
+      await writeFile(tmpFile, JSON.stringify(lease), { flag: "wx" });
+      await rename(tmpFile, p);
+      const after = await this.readLease(p);
+      return after?.holder === lease.holder;
+    } finally {
+      await unlock();
+    }
+  }
+
+  /** Delete only our own lease, under the same lock. */
   async releaseLease(branch: string, holder: string): Promise<void> {
     const p = this.leasePath(branch);
-    let cur: BranchLease | undefined;
     try {
-      cur = parseBranchLease(JSON.parse(await readFile(p, "utf8")));
+      await stat(p);
     } catch {
-      cur = undefined;
+      return;
     }
-    if (!cur) return;
-    if (cur.holder !== holder) throw new AdapterError("lease on " + branch + " is held by " + cur.holder);
-    await rm(p, { force: true });
+    const unlock = await this.leaseLock(p);
+    try {
+      let cur: BranchLease | undefined;
+      try {
+        cur = await this.readLease(p);
+      } catch {
+        cur = undefined;
+      }
+      if (!cur) return;
+      if (cur.holder !== holder) throw new AdapterError("lease on " + branch + " is held by " + cur.holder);
+      await rm(p, { force: true });
+    } finally {
+      await unlock();
+    }
+  }
+
+  async holdsLease(branch: string, holder: string, nowSec: number): Promise<boolean> {
+    try {
+      const cur = await this.readLease(this.leasePath(branch));
+      return cur !== undefined && cur.holder === holder && !leaseExpired(cur, nowSec);
+    } catch {
+      return false;
+    }
   }
 
   async stopped(): Promise<boolean> {

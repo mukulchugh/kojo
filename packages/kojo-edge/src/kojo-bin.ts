@@ -4,7 +4,10 @@
  * Binary: KOJO_BIN, else `kojo` on PATH.
  */
 import { spawn } from "node:child_process";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { minimalEnv } from "./adapter.ts";
 import type { Actor, GateVerdict, PrSnapshot } from "./types.ts";
 
 export interface KojoRun {
@@ -71,6 +74,9 @@ export interface ReadyArgs {
   witnessSha?: string;
   sentinelSha?: string;
   flagged?: boolean;
+  /** Structured gate verdicts. kojo needs a PASS on the head SHA from Critic and Witness
+   * (and Sentinel when flagged); bare SHAs are only cross-checks. */
+  verdicts?: GateVerdict[];
 }
 
 /** What the worker and server need from kojo. Lets tests inject a stub. */
@@ -90,7 +96,10 @@ export interface KojoBinOptions {
   bin?: string;
   cwd?: string;
   timeoutMs?: number;
+  /** Where KOJO_BIN and passthrough values are read from (default process.env). */
   env?: NodeJS.ProcessEnv;
+  /** Extra variable names kojo may see, beyond PATH, HOME and LANG. */
+  envPassthrough?: readonly string[];
 }
 
 export class KojoBin implements KojoLike {
@@ -98,9 +107,11 @@ export class KojoBin implements KojoLike {
   readonly cwd: string | undefined;
   readonly timeoutMs: number;
   readonly env: NodeJS.ProcessEnv;
+  readonly envPassthrough: readonly string[];
 
   constructor(opts: KojoBinOptions = {}) {
     this.env = opts.env ?? process.env;
+    this.envPassthrough = opts.envPassthrough ?? ["KOJO_PLUGIN_DIR"];
     this.bin = opts.bin ?? resolveKojoBin(this.env);
     this.cwd = opts.cwd;
     this.timeoutMs = opts.timeoutMs ?? 120000;
@@ -121,7 +132,7 @@ export class KojoBin implements KojoLike {
       try {
         child = spawn(this.bin, args, {
           cwd: this.cwd,
-          env: this.env,
+          env: minimalEnv(this.env, this.envPassthrough),
           stdio: ["pipe", "pipe", "pipe"],
         });
       } catch (e) {
@@ -188,7 +199,18 @@ export class KojoBin implements KojoLike {
     if (r.witnessSha) a.push("--witness-sha", r.witnessSha);
     if (r.sentinelSha) a.push("--sentinel-sha", r.sentinelSha);
     if (r.flagged) a.push("--flagged");
-    return toReport(await this.run(a, JSON.stringify(snapshot)));
+    let dir: string | undefined;
+    try {
+      if (r.verdicts && r.verdicts.length > 0) {
+        dir = await mkdtemp(join(tmpdir(), "kojo-verdicts-"));
+        const f = join(dir, "verdicts.json");
+        await writeFile(f, JSON.stringify(r.verdicts), { mode: 0o600 });
+        a.push("--verdicts", f);
+      }
+      return toReport(await this.run(a, JSON.stringify(snapshot)));
+    } finally {
+      if (dir) await rm(dir, { recursive: true, force: true });
+    }
   }
 
   /** kojo guard with hook JSON on stdin. */

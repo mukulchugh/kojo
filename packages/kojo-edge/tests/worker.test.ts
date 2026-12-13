@@ -188,3 +188,35 @@ test("runLoop drains then stops on abort", async () => {
   assert.deepEqual(kinds, ["dispatched", "dispatched", "dispatched", "idle"]);
   assert.equal(rt.jobs.length, 3);
 });
+
+test("lease errors count attempts and dead-letter at maxAttempts", async () => {
+  const { q, rt, cfg } = await setup({ maxAttempts: 3 });
+  await mkdir(join(q.dir, "leases"), { recursive: true });
+  await writeFile(q.leasePath("kojo/ABC-1-thing"), "corrupt");
+  await q.publish("kojo.jobs", msg());
+  for (let i = 0; i < 3; i++) {
+    const r = await runOnce(cfg);
+    assert.equal(r.kind, "error");
+    assert.match(r.kind === "error" ? r.error : "", /unreadable lease/);
+  }
+  assert.equal((await runOnce(cfg)).kind, "idle", "no endless requeue");
+  const dead = (await lines(q, "kojo.dead")) as { reason: string; attempts: number }[];
+  assert.equal(dead.length, 1);
+  assert.equal(dead[0]!.attempts, 3);
+  assert.equal(rt.jobs.length, 0);
+});
+
+test("lease lost while gates run: no dispatch", async () => {
+  const { q, rt, cfg } = await setup();
+  const kojo = new StubKojo();
+  kojo.check = async () => {
+    await writeFile(q.leasePath("kojo/ABC-1-thing"), JSON.stringify({ branch: "kojo/ABC-1-thing", workItemId: "x", holder: "thief", baseSha: "s", acquiredAt: 0, expiresAt: 9e9 }));
+    return { ok: true, code: 0, lines: [], fixes: [] };
+  };
+  await q.publish("kojo.jobs", msg());
+  const r = await runOnce({ ...cfg, kojo });
+  assert.equal(r.kind, "error");
+  assert.match(r.kind === "error" ? r.error : "", /lost before dispatch/);
+  assert.equal(rt.jobs.length, 0);
+  assert.equal(await q.holdsLease("kojo/ABC-1-thing", "thief", 1000), true, "the other holder's lease is untouched");
+});

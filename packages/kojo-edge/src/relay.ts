@@ -1,11 +1,13 @@
 /**
- * Webhook relay: verify an HMAC-SHA256 signature (configurable header and secret env var),
- * drop duplicate event ids, normalize the event into a canonical Envelope, publish it to the
- * configured queue. Fails closed: no secret, bad signature, bad JSON or a queue error is
- * never accepted.
+ * Webhook relay: verify an HMAC-SHA256 signature over the canonical string
+ *   slot + "\n" + timestamp + "\n" + eventId + "\n" + type + "\n" + body
+ * (configurable headers and secret env var), refuse timestamps outside the replay window,
+ * drop duplicates by a key derived only from signed content, normalize the event into a
+ * canonical Envelope and publish it. Fails closed: no secret, bad signature, stale or missing
+ * timestamp, bad JSON or a queue error is never accepted.
  */
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
-import { mkdir, open, rm } from "node:fs/promises";
+import { mkdir, open, readdir, rm, stat, utimes } from "node:fs/promises";
 import { join } from "node:path";
 import type { QueueClient } from "./queue.ts";
 import { isSlot, type Envelope, type SlotName } from "./types.ts";
@@ -21,6 +23,10 @@ export interface RelayConfig {
   idHeader?: string;
   /** Header carrying the event type. Default x-kojo-event. */
   typeHeader?: string;
+  /** Header carrying the signed unix-seconds timestamp. Default x-kojo-timestamp. */
+  timestampHeader?: string;
+  /** Accepted clock skew either way, seconds. Default 300. */
+  replayWindowSec?: number;
   /** Topic prefix. Default "kojo". Topics look like kojo.<slot>.<type>. */
   topicPrefix?: string;
   dedup: DedupStore;
@@ -37,6 +43,20 @@ export interface RelayResult {
 
 export function sign(secret: string, body: string | Buffer, prefix = "sha256="): string {
   return prefix + createHmac("sha256", secret).update(body).digest("hex");
+}
+
+/** The exact bytes a relay signature covers. Every field the relay trusts is in here. */
+export function canonicalEvent(slot: string, timestamp: string, eventId: string, type: string, body: string): string {
+  return slot + "\n" + timestamp + "\n" + eventId + "\n" + type + "\n" + body;
+}
+
+/** Sign one event for the relay (senders and tests). */
+export function signEvent(
+  secret: string,
+  e: { slot: string; timestamp: string; eventId?: string | undefined; type?: string | undefined; body: string },
+  prefix = "sha256=",
+): string {
+  return sign(secret, canonicalEvent(e.slot, e.timestamp, e.eventId ?? "", e.type ?? "", e.body), prefix);
 }
 
 /** Constant-time check. Missing secret or header is false. */
@@ -86,12 +106,21 @@ export class MemoryDedup implements DedupStore {
   }
 }
 
-/** Dedup across processes: one file per id hash, created exclusively. */
+/**
+ * Dedup across processes: one file per id hash, created exclusively. A file older than the
+ * TTL is a fresh id again (its mtime is reset). When the folder holds more than `max` ids, the
+ * oldest are pruned, so the store never grows without bound.
+ */
 export class FileDedup implements DedupStore {
   readonly dir: string;
+  readonly ttlMs: number;
+  readonly max: number;
+  private writes = 0;
 
-  constructor(dir: string) {
+  constructor(dir: string, opts: { ttlMs?: number; max?: number } = {}) {
     this.dir = dir;
+    this.ttlMs = opts.ttlMs ?? 24 * 3600 * 1000;
+    this.max = opts.max ?? 10000;
   }
 
   private path(id: string): string {
@@ -100,14 +129,49 @@ export class FileDedup implements DedupStore {
 
   async seen(id: string): Promise<boolean> {
     await mkdir(this.dir, { recursive: true });
+    const p = this.path(id);
     try {
-      const fh = await open(this.path(id), "wx");
+      const fh = await open(p, "wx");
       await fh.close();
-      return false;
     } catch (e) {
-      if ((e as { code?: string }).code === "EEXIST") return true;
-      throw e;
+      if ((e as { code?: string }).code !== "EEXIST") throw e;
+      let age = 0;
+      try {
+        age = Date.now() - (await stat(p)).mtimeMs;
+      } catch {
+        age = 0;
+      }
+      if (age <= this.ttlMs) return true;
+      const t = new Date();
+      await utimes(p, t, t);
     }
+    if (++this.writes % 64 === 1) await this.prune();
+    return false;
+  }
+
+  /** Drop expired ids, then the oldest until at most `max` remain. */
+  async prune(): Promise<void> {
+    let names: string[];
+    try {
+      names = await readdir(this.dir);
+    } catch {
+      return;
+    }
+    const now = Date.now();
+    const files: { p: string; t: number }[] = [];
+    for (const n of names) {
+      const p = join(this.dir, n);
+      try {
+        const t = (await stat(p)).mtimeMs;
+        if (now - t > this.ttlMs) await rm(p, { force: true });
+        else files.push({ p, t });
+      } catch {
+        /* removed by another process */
+      }
+    }
+    if (files.length <= this.max) return;
+    files.sort((a, b) => a.t - b.t);
+    for (const f of files.slice(0, files.length - this.max)) await rm(f.p, { force: true });
   }
 
   async forget(id: string): Promise<void> {
@@ -136,7 +200,11 @@ function pick(o: unknown, keys: string[]): string | undefined {
   return undefined;
 }
 
-/** Canonical envelope: id from header, body id, or the body hash; type from header or body. */
+/**
+ * Canonical envelope. Only signed inputs are read: the slot, the signed event id and type
+ * headers, and the signed body. The id is the body id, else the signed header id, else the body
+ * hash; the type is the signed header type, else the body type.
+ */
 export function normalize(
   slot: SlotName,
   headers: Headers,
@@ -145,8 +213,8 @@ export function normalize(
   cfg: Pick<RelayConfig, "idHeader" | "typeHeader" | "topicPrefix" | "now"> = {},
 ): Envelope {
   const id =
-    header(headers, cfg.idHeader ?? "x-kojo-event-id") ??
     pick(payload, ["id", "eventId", "event_id", "deliveryId"]) ??
+    header(headers, cfg.idHeader ?? "x-kojo-event-id") ??
     "sha256:" + createHash("sha256").update(rawBody).digest("hex");
   const type = topicSegment(
     header(headers, cfg.typeHeader ?? "x-kojo-event") ?? pick(payload, ["type", "event", "action", "kind"]) ?? "unknown",
@@ -161,6 +229,11 @@ export function normalize(
   };
 }
 
+/** Dedup key from signed content only (slot, type, body). An unsigned or re-sent id never changes it. */
+export function dedupKey(slot: string, type: string, rawBody: string): string {
+  return "sha256:" + createHash("sha256").update(slot + "\n" + type + "\n" + rawBody).digest("hex");
+}
+
 /** Handle one inbound webhook for a slot. */
 export async function handleWebhook(cfg: RelayConfig, slot: string, headers: Headers, rawBody: string): Promise<RelayResult> {
   if (!isSlot(slot)) return { status: 404, body: { ok: false, error: "unknown slot " + slot } };
@@ -168,8 +241,18 @@ export async function handleWebhook(cfg: RelayConfig, slot: string, headers: Hea
     return { status: 503, body: { ok: false, error: "relay secret not configured; refusing all events (fail closed)" } };
   }
   const sigHeader = cfg.signatureHeader ?? "x-kojo-signature";
-  if (!verifySignature(cfg.secret, rawBody, header(headers, sigHeader), cfg.signaturePrefix ?? "sha256=")) {
+  const tsHeader = cfg.timestampHeader ?? "x-kojo-timestamp";
+  const ts = header(headers, tsHeader) ?? "";
+  const eventId = header(headers, cfg.idHeader ?? "x-kojo-event-id") ?? "";
+  const rawType = header(headers, cfg.typeHeader ?? "x-kojo-event") ?? "";
+  const signed = canonicalEvent(slot, ts, eventId, rawType, rawBody);
+  if (!verifySignature(cfg.secret, signed, header(headers, sigHeader), cfg.signaturePrefix ?? "sha256=")) {
     return { status: 401, body: { ok: false, error: "bad or missing signature in " + sigHeader } };
+  }
+  const nowSec = Math.floor((cfg.now ? cfg.now() : new Date()).getTime() / 1000);
+  const tsNum = /^[0-9]{1,12}$/.test(ts) ? Number(ts) : NaN;
+  if (!Number.isFinite(tsNum) || Math.abs(nowSec - tsNum) > (cfg.replayWindowSec ?? 300)) {
+    return { status: 401, body: { ok: false, error: "missing or stale " + tsHeader + " (replay window " + String(cfg.replayWindowSec ?? 300) + "s)" } };
   }
   let payload: unknown;
   try {
@@ -178,13 +261,14 @@ export async function handleWebhook(cfg: RelayConfig, slot: string, headers: Hea
     return { status: 400, body: { ok: false, error: "body is not JSON" } };
   }
   const env = normalize(slot, headers, rawBody, payload, cfg);
-  if (await cfg.dedup.seen(env.id)) {
+  const key = dedupKey(slot, env.type, rawBody);
+  if (await cfg.dedup.seen(key)) {
     return { status: 200, body: { ok: true, duplicate: true, id: env.id } };
   }
   try {
     await cfg.queue.publish(env.topic, env);
   } catch (e) {
-    await cfg.dedup.forget(env.id);
+    await cfg.dedup.forget(key);
     return { status: 502, body: { ok: false, error: "queue publish failed: " + (e as Error).message } };
   }
   return { status: 202, body: { ok: true, id: env.id, topic: env.topic } };

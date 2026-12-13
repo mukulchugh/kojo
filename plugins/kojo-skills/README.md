@@ -14,7 +14,7 @@ Everything an agent needs to work the Kojo way, in one install. Kojo turns an as
 | Gates | 1 | `scripts/kojo-check.py`: deterministic exit codes for branch name, freshness (G1), slice size (G9), tier:0 (G7), spec and contract hashes (G8), failure dedup (G3), readiness (G1), PR shepherd (G2), PR body parts (G8, G11, D-036), and v2 gates: ratchet, scope, flaky, cap, dryrun, unused, tokens, config. Repo settings come from `kojo.json`. Every failure prints a `FIX:` line |
 | Schema | 1 | `schemas/kojo.schema.json`: the one repo file, `kojo.json` at the repo root (config plus ratchet baseline), with `starter.kojo.json` and `ONBOARDING-STANDARD.md` |
 | Harness | 3 | `harness/claude.yaml`, `codex.yaml`, `grok.yaml`: per-skill tools, invocation and fresh context, kept out of SKILL.md |
-| Installer | 1 | `scripts/kojo-install.py`: installs by pinned hash (`skills.lock.json`) into `~/.agents/skills` |
+| Installer | 1 | `kojo install` (Rust CLI): installs by pinned hash (`skills.lock.json`) into `~/.agents/skills`; `--verify` checks the lock, `--write-lock` re-pins (owner only) |
 
 ## Skills by station
 
@@ -42,7 +42,7 @@ Belt: Desk, Spec, Maker, Critic (plus Sentinel on flags), Witness, merge packet,
 | `kojo-lessons` | Foreman, Recorder | The same mistake twice: fix it with types, lints and tests, not prose |
 | `kojo-docs-pr` | Scribe | A PR merged and the docs PR must log its decisions (ADR, guide, Decisions logged table) |
 
-Every skill (v2.1.0) is at most 80 lines with pure agentskills.io frontmatter (name, description, metadata): a Contract, an Impossible card stop, an Untrusted input rule, a decision table, runnable Checks, a Report that ends with "What did not run", Failure modes, Never, a Feedback line to `kojo-lessons`, and `references/` one level deep with a worked example. The engineering table and writing standard moved to `docs/principles.md` and `docs/writing.md`. Station menus and the Rule of Two live in `rules/KOJO-RULES.md`. `scripts/lint_skills.py` at the repo root enforces all of it; `evals/` holds the trigger, injection and behavioral suites.
+Every skill (v2.1.0) is at most 80 lines with pure agentskills.io frontmatter (name, description, metadata): a Contract, an Impossible card stop, an Untrusted input rule, a decision table, runnable Checks, a Report that ends with "What did not run", Failure modes, Never, a Feedback line to `kojo-lessons`, and `references/` one level deep with a worked example. The engineering table and writing standard moved to `docs/principles.md` and `docs/writing.md`. Station menus and the Rule of Two live in `rules/KOJO-RULES.md`. `kojo lint skills` (Rust CLI) enforces all of it; `evals/` holds the trigger, injection and behavioral suites.
 
 ## Deterministic gates
 
@@ -69,7 +69,7 @@ Skills call `python3 "$KOJO_PLUGIN_ROOT/scripts/kojo-check.py" <gate>`. Set `KOJ
 | `tokens` | 0 clean, 19 raw colors, `boundaries.forbiddenPatterns` hits or undocumented arbitrary values |
 | `detect` / `counts` | read-only helpers behind `kojo-setup.sh --init` and `--baseline` |
 
-Tests: `python3 -m unittest discover -s scripts/tests -p 'test_*.py'` and `bash scripts/tests/test-kojo-guard.sh`. Evals: `python3 scripts/test_triggers.py`. Guard pin: `bash scripts/kojo-guard.sh --verify`. Lock: `python3 scripts/kojo-install.py --verify`.
+Tests: `python3 -m unittest discover -s scripts/tests -p 'test_*.py'` and `bash scripts/tests/test-kojo-guard.sh`. Evals: `python3 scripts/test_triggers.py`. Guard pin: `bash scripts/kojo-guard.sh --verify`. Lock: `kojo install --verify`. Lint: `kojo validate` and `kojo lint skills` (shellcheck required).
 
 ## Install
 
@@ -78,7 +78,7 @@ See the root [README](../../README.md). In short:
 - **Claude Code:** `/plugin marketplace add <github-owner>/kojo` (the repo that hosts this plugin), then `/plugin install kojo-skills@kojo`.
 - **Cursor (Teams and Enterprise):** Dashboard, Plugins and MCPs, New marketplace, Import from a repository, paste the Kojo repo URL, then install `kojo-skills` from Customize.
 
-Then, in a fresh repo, run `/kojo-init` once. Other harnesses (Codex, Grok): `python3 scripts/kojo-install.py --harness codex` installs by pinned hash into `~/.agents/skills`.
+Then, in a fresh repo, run `/kojo-init` once. Other harnesses (Codex, Grok): `kojo install --harness codex` installs by pinned hash into `~/.agents/skills`.
 
 ## Layout
 
@@ -96,12 +96,11 @@ kojo-skills/
   cursor-hooks/hooks.json       kojo guard before, kojo guard --post after (Cursor format)
   hooks/hooks.json              kojo guard before, kojo guard --post after (Claude Code format)
   scripts/kojo-guard.sh         the older shell guard (+ kojo-guard.sh.sha256 pin); the hooks now call the kojo binary
-  scripts/kojo-install.py       hash-pinned installer for any harness
   scripts/kojo-check.py         deterministic gates with exit codes
   scripts/kojo_config.py        kojo.json validator behind kojo-check.py config (stdlib only)
   schemas/                      kojo.schema.json, starter.kojo.json, ONBOARDING-STANDARD.md
   scripts/test_triggers.py      validates and scores the eval suites
-  scripts/tests/                guard, gate, config, installer and setup tests
+  scripts/tests/                guard, gate, config and setup tests (installer tests live in the Rust crates)
   evals/                        380 trigger queries, 54 injection cases, behavioral recipes (pass^k)
   licenses/, NOTICE.md          third-party credits
 ```

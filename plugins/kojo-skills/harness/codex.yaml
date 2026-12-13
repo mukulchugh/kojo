@@ -1,6 +1,6 @@
 # Kojo harness controls for Codex (v2.0.0, D-037 item #23).
 # SKILL.md stays pure agentskills.io; these controls are added only to the installed copy by
-# scripts/kojo-install.py. lint_skills.py fails when menus drift from KOJO-RULES.md.
+# kojo install. kojo lint skills fails when menus drift from KOJO-RULES.md.
 
 harness: codex
 version: "2.0.0"

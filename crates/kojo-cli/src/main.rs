@@ -103,7 +103,7 @@ enum Cmd {
     },
     /// Install hash-pinned skills for a runtime.
     Install {
-        #[arg(long, required_unless_present = "verify")]
+        #[arg(long, required_unless_present_any = ["verify", "write_lock"])]
         harness: Option<String>,
         #[arg(long)]
         target: Option<PathBuf>,
@@ -115,6 +115,9 @@ enum Cmd {
         /// Only verify skills.lock.json against the skills folder.
         #[arg(long)]
         verify: bool,
+        /// Owner only, after a reviewed skill change: re-pin skills.lock.json.
+        #[arg(long, conflicts_with_all = ["verify", "harness"])]
+        write_lock: bool,
     },
 }
 
@@ -619,6 +622,7 @@ fn run_install(
     source: Option<PathBuf>,
     dry_run: bool,
     verify: bool,
+    write_lock: bool,
 ) -> i32 {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let plugin = match source {
@@ -631,6 +635,9 @@ fn run_install(
         r.fix("pass --source <plugin dir> or set KOJO_PLUGIN_DIR");
         return emit(&r.done(2), false);
     };
+    if write_lock {
+        return emit(&install::write_lock(&plugin), false);
+    }
     if verify {
         return emit(&install::verify(&plugin), false);
     }
@@ -848,7 +855,8 @@ fn main() {
             source,
             dry_run,
             verify,
-        } => run_install(harness, target, source, dry_run, verify),
+            write_lock,
+        } => run_install(harness, target, source, dry_run, verify, write_lock),
     };
     std::process::exit(code);
 }

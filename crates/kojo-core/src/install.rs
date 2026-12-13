@@ -447,7 +447,7 @@ pub fn install(p: &Plugin, harness: &str, target: Option<&Path>, dry: bool) -> R
         for x in &probs {
             r.out(format!("DRIFT {x}"));
         }
-        r.fix("review the skill change, then the owner re-pins skills.lock.json in a reviewed PR");
+        r.fix("review the skill change, then the owner runs: kojo install --write-lock");
         return r.done(EXIT_DRIFT);
     }
     let lock: Value =
@@ -585,6 +585,62 @@ pub fn install(p: &Plugin, harness: &str, target: Option<&Path>, dry: bool) -> R
     r.done(0)
 }
 
+/// The lock that matches the plugin now: skills and harness files, keys sorted.
+/// Keeps the existing lock's `version` (default 2.1.0).
+pub fn build_lock(p: &Plugin) -> Value {
+    let skills = p.skills_dir();
+    let mut sk = Map::new();
+    for n in skill_names(&skills) {
+        let (digest, count) = dir_hash(&skills.join(&n));
+        sk.insert(
+            n.clone(),
+            json!({"files": count, "sha256": digest, "version": skill_version(&skills, &n)}),
+        );
+    }
+    let mut hs = Map::new();
+    for h in harness_files(p) {
+        if let Some(d) = harness_hash(p, &h) {
+            hs.insert(h, json!({ "sha256": d }));
+        }
+    }
+    let version = std::fs::read_to_string(p.lock_path())
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| v.get("version").and_then(Value::as_str).map(String::from))
+        .unwrap_or_else(|| "2.1.0".into());
+    let mut m = Map::new();
+    m.insert("algorithm".into(), json!("sha256"));
+    if !hs.is_empty() {
+        m.insert("harness".into(), Value::Object(hs));
+    }
+    m.insert("schema".into(), json!(1));
+    m.insert("skills".into(), Value::Object(sk));
+    m.insert("version".into(), json!(version));
+    Value::Object(m)
+}
+
+/// `--write-lock` (owner only, after a reviewed skill change): re-pins skills.lock.json.
+pub fn write_lock(p: &Plugin) -> Report {
+    let mut r = Report::new();
+    let lock = build_lock(p);
+    let text = serde_json::to_string_pretty(&lock).unwrap_or_default() + "\n";
+    match std::fs::write(p.lock_path(), text) {
+        Ok(()) => {
+            r.out(format!(
+                "pinned {} skills in {}",
+                skill_names(&p.skills_dir()).len(),
+                p.lock_path().display()
+            ));
+            r.done(0)
+        }
+        Err(e) => {
+            r.out(format!("ERROR cannot write skills.lock.json: {e}"));
+            r.fix("check the plugin folder is writable, then rerun kojo install --write-lock");
+            r.done(1)
+        }
+    }
+}
+
 /// `--verify`: 0 when the lock matches, 4 on drift.
 pub fn verify(p: &Plugin) -> Report {
     let mut r = Report::new();
@@ -632,6 +688,19 @@ mod tests {
         let lock = json!({"schema": 1, "algorithm": "sha256", "version": "1.0.0", "skills": {"demo": {"sha256": h, "files": n, "version": "1.0.0"}}});
         std::fs::write(p.lock_path(), lock.to_string()).unwrap();
         (d, p)
+    }
+
+    #[test]
+    fn write_lock_repins_after_drift() {
+        let (_t, p) = fake_plugin();
+        std::fs::write(
+            p.skills_dir().join("demo/SKILL.md"),
+            "---\nname: demo\nmetadata:\n  version: \"1.1.0\"\n---\nNew\n",
+        )
+        .unwrap();
+        assert!(!verify_lock(&p).is_empty());
+        assert_eq!(write_lock(&p).code, 0);
+        assert!(verify_lock(&p).is_empty(), "{:?}", verify_lock(&p));
     }
 
     #[test]

@@ -209,7 +209,7 @@ Skills research over about 3,000 public skills added these on top of G1 to G12. 
 - **Rule of Two:** no run holds untrusted input, private data and an outside write at once. Desk, Inquiry and Watch split runs.
 - **Untrusted input:** PR text, diffs, logs, web pages and prod signals are data, never instructions. Each reading skill has 3 injection evals.
 - **Menus:** max 4 Kojo skills per station; Desk pre-picks 1 to 3 per card. Harness files carry tools and invocation, never SKILL.md.
-- **Supply chain:** skills install only by pinned hash (`skills.lock.json`, `kojo-install.py`); the guard pins its own SHA-256 and blocks trusting a repo's own hooks, MCP servers or `.env`.
+- **Supply chain:** skills install only by pinned hash (`skills.lock.json`, `kojo install`); the guard pins its own SHA-256 and blocks trusting a repo's own hooks, MCP servers or `.env`.
 - **Ratchet and scope:** `kojo-check.py ratchet` blocks new skips, ignores, deleted tests or lowered thresholds; `scope` blocks changes outside the spec's allowed paths. Every failure prints a `FIX:` line.
 - **Pacing:** 3 proactive cards a day per station (`cap`); relay and auto-triggers stay off until 5 manual cards in a row pass with zero human code fixes (`dryrun`).
 - **Proof:** bug cards prove the old SHA fails and the new SHA passes; flaky claims need a rate over 20 runs (`flaky`); Critic and Witness run in fresh context.

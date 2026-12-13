@@ -63,4 +63,4 @@ Desk pre-picks 1 to 3 of these per card (#21). A station never loads a skill off
 
 ## Checks
 
-Every station's harness file (`plugins/kojo-skills/harness/*.yaml`) must match the skill allowlist above; `lint_skills.py` fails on drift between `KOJO-RULES.md` menus and the harness files.
+Every station's harness file (`plugins/kojo-skills/harness/*.yaml`) must match the skill allowlist above; `kojo lint skills` fails on drift between `KOJO-RULES.md` menus and the harness files.

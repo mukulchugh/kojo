@@ -57,7 +57,7 @@ Skills call `python3 "$KOJO_PLUGIN_ROOT/scripts/kojo-check.py" <gate>`. Set `KOJ
 | `tier0` | 0 all six confirmed, 13 not tier:0 (including unknown) |
 | `hash spec\|contract FILE` | prints `sha256:...` |
 | `failsig ... [--state F] [--record]` | 0 new, 20 already sent |
-| `ready --pr N --sha S --critic-sha S --witness-sha S [--flagged --sentinel-sha S]` | 0 ready, 1 not ready, 3 unknown |
+| `ready --pr N --sha S --critic-sha S --witness-sha S [--flagged --sentinel-sha S]` (Rust `kojo check ready` also needs `--verdicts <file>`: PASS verdicts on the head SHA) | 0 ready, 1 not ready, 3 unknown |
 | `watch --pr N` | 0 green, 2 review, 3 checks failed or none, 4 head moved, 5 conflict, 6 timeout, 7 closed |
 | `pr-body FILE [--docs]` | 0 ok, 14 missing parts |
 | `ratchet` | 0 clean, 21 new skip, ignore, lint disable, deleted test, lowered threshold, or a count above `ratchet.baseline` |
@@ -93,9 +93,9 @@ kojo-skills/
   skills.lock.json              SHA-256 pin per skill folder
   agents/*.md                   subagents
   commands/*.md                 slash commands
-  cursor-hooks/hooks.json       guard hook (Cursor format)
-  hooks/hooks.json              guard hook (Claude Code format)
-  scripts/kojo-guard.sh         the guard both hooks call (+ kojo-guard.sh.sha256 pin)
+  cursor-hooks/hooks.json       kojo guard before, kojo guard --post after (Cursor format)
+  hooks/hooks.json              kojo guard before, kojo guard --post after (Claude Code format)
+  scripts/kojo-guard.sh         the older shell guard (+ kojo-guard.sh.sha256 pin); the hooks now call the kojo binary
   scripts/kojo-install.py       hash-pinned installer for any harness
   scripts/kojo-check.py         deterministic gates with exit codes
   scripts/kojo_config.py        kojo.json validator behind kojo-check.py config (stdlib only)

@@ -1,0 +1,20 @@
+[package]
+name = "kojo-cli"
+description = "kojo: one binary for the Kojo software factory (init, doctor, config, check, guard, install)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "kojo"
+path = "src/main.rs"
+
+[dependencies]
+kojo-core = { path = "../kojo-core" }
+clap.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+serde_json.workspace = true

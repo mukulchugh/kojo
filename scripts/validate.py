@@ -267,6 +267,8 @@ def check_plugin(name, root):
             err(full, "needs a top-level hooks object")
             continue
         for cmd in re.findall(r'"command":\s*"([^"]+)"', open(full, encoding="utf-8").read()):
+            if cmd.startswith("kojo guard"):
+                continue  # the kojo binary on PATH; "|| exit 2" fails closed when it is missing
             script = cmd.replace("${CLAUDE_PLUGIN_ROOT}/", "").replace("${CURSOR_PLUGIN_ROOT}/", "")
             if script.startswith("./"):
                 script = script[2:]

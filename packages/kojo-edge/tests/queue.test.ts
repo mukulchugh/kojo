@@ -415,7 +415,11 @@ test("round 5: a lock with 64 stale breaker links fails closed with a clear erro
     await utimes(link, old, old);
   }
   const t0 = Date.now();
-  await assert.rejects(q.fileLock(p, "lease lock"), /failing closed/);
+  await assert.rejects(q.fileLock(p, "lease lock"), (e: Error) => {
+    assert.match(e.message, /failing closed/);
+    assert.ok(e.message.includes(p + ".breaker.*"), "names the files to delete: " + e.message);
+    return true;
+  });
   assert.ok(Date.now() - t0 < 1000, "no waiting out the deadline");
   assert.equal(existsSync(p), true, "the stale lock is left alone");
 });

@@ -182,7 +182,7 @@ export class LocalQueue implements QueueClient {
         if (b === undefined) return true;
         if (ageMs(b) > this.lockStaleMs) {
           if (chain.length >= BREAKER_CHAIN) {
-            throw new AdapterError("lock " + lp + " has " + String(BREAKER_CHAIN) + " stale breaker links and is failing closed. Ask the owner to clear them.");
+            throw new AdapterError("lock " + lp + " has " + String(BREAKER_CHAIN) + " stale breaker links and is failing closed. The owner clears it by deleting the files named " + lp + ".breaker.* next to the lock (and the lock itself if it is a dead holder's).");
           }
           chain.push(first + ".next." + String(chain.length));
           continue;

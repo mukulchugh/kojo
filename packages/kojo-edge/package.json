@@ -1,0 +1,24 @@
+{
+  "name": "@kojo/edge",
+  "version": "2.2.0",
+  "private": true,
+  "description": "Kojo edge control plane: webhook relay, queue worker and tracker sync. Every decision is made by the kojo binary.",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "kojo-edge": "./dist/index.js"
+  },
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc -p tsconfig.build.json",
+    "test": "node --test --test-concurrency=4 \"tests/**/*.test.ts\"",
+    "start": "node src/index.ts serve"
+  },
+  "devDependencies": {
+    "@types/node": "^24.10.0",
+    "typescript": "~5.9.3"
+  }
+}

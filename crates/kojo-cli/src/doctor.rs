@@ -311,3 +311,40 @@ pub fn run(root: &Path, json_out: bool) -> i32 {
     );
     code
 }
+
+/// Doctor as one `kojo try` step: fail on any failed check, warn on warnings.
+pub fn try_step(root: &Path) -> kojo_core::try_run::Step {
+    use kojo_core::try_run::{Step, StepStatus};
+    let cs = checks(root);
+    let failed: Vec<&Check> = cs.iter().filter(|c| c.status == "fail").collect();
+    let warned: Vec<&Check> = cs.iter().filter(|c| c.status == "warn").collect();
+    let (status, code) = if !failed.is_empty() {
+        (StepStatus::Fail, 1)
+    } else if !warned.is_empty() {
+        (StepStatus::Warn, 0)
+    } else {
+        (StepStatus::Pass, 0)
+    };
+    let first = failed
+        .first()
+        .or(warned.first())
+        .map(|c| format!(": {} {}", c.id, c.detail))
+        .unwrap_or_default();
+    let mut s = Step::new(
+        "doctor",
+        status,
+        code,
+        format!(
+            "{} checks, {} failed, {} warning(s){first}",
+            cs.len(),
+            failed.len(),
+            warned.len()
+        ),
+    );
+    s.fixes = failed
+        .iter()
+        .chain(warned.iter())
+        .filter_map(|c| c.fix.clone())
+        .collect();
+    s
+}

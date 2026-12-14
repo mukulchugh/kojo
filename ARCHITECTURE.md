@@ -215,3 +215,5 @@ kojo init  ->  kojo init --baseline  ->  kojo doctor  ->  kojo try  ->  kojo ins
 - **Tests:** `npm test` runs unit suites plus an E2E suite against the real `target/release/kojo`.
 
 Round 34: an owner reset is compared with the previous signed record and the next step asks with what it took in; a plain reset never moves the reviewed staging base past protected commits (only `--accept-staging` does), and a reset is refused while any step is open or any step's agent is alive.
+
+Round 35: resets list what they take in against a signed confirmed record that only checked steps write; a reset with no confirmed record in a started repo makes the next step deny once; commits an agent step pushed to staging are shared by every checkout through a signed file in the common git folder.

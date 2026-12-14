@@ -15060,7 +15060,7 @@ mod tests {
         std::os::unix::fs::symlink("/bin/sleep", bin.path().join("kojo")).unwrap();
         let t = setup();
         assert!(t.step("wk0", "true", "").1.clean());
-        let job = format!("env -i PATH=/usr/bin:/bin setsid -f sh -c '{}/kojo 30.0174 & wait' >/dev/null 2>&1 </dev/null", bin.path().display());
+        let job = format!("env -i PATH=/usr/bin:/bin setsid -f sh -c 'cd / && {}/kojo 30.0174 & cd / && wait' >/dev/null 2>&1 </dev/null", bin.path().display());
         let job = format!(
             "{job}; env -i PATH=/usr/bin:/bin setsid -f {}/kojo 30.0174 >/dev/null 2>&1 </dev/null",
             bin.path().display()

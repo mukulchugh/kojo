@@ -1420,12 +1420,17 @@ fn tree_targets(c: &shell::SimpleCmd) -> Vec<String> {
 }
 
 /// Index of git's subcommand in argv[1..]: the first word after the global options.
-fn git_sub_index(rest: &[&str]) -> usize {
+pub(crate) fn git_sub_index(rest: &[&str]) -> usize {
     let mut i = 0;
     while i < rest.len() && rest[i].starts_with('-') {
         if matches!(
             rest[i],
-            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--super-prefix"
+            "-C" | "-c"
+                | "--git-dir"
+                | "--work-tree"
+                | "--namespace"
+                | "--super-prefix"
+                | "--config-env"
         ) {
             i += 1;
         }
@@ -3685,6 +3690,22 @@ fn structured(cmd: &str, paths: &Paths, v: &mut Verdicts) {
         let mut cmd_cwd = cwd.clone();
         if name == "git" {
             let g = shell::git_call(&c.argv);
+            // Round 29: the main-branch merge rule on the parsed command, so it holds inside
+            // sh -c, bash -c, ( ), { } and eval, and with a quoted ref.
+            if matches!(g.sub.as_deref(), Some("merge" | "rebase"))
+                && g.args.iter().any(|a| {
+                    let r = a.strip_prefix("--onto=").unwrap_or(a);
+                    matches!(
+                        r.strip_prefix("refs/remotes/").unwrap_or(r),
+                        "origin/main" | "origin/master"
+                    )
+                })
+            {
+                v.add(Some((
+                    Permission::Deny,
+                    "branches come from origin/staging, never main.".to_string(),
+                )));
+            }
             if let Some(d) = &g.dir {
                 cmd_cwd = paths.resolve(&cwd, d);
             }
@@ -4220,6 +4241,29 @@ mod tests {
         ] {
             assert_eq!(cmd(c), Permission::Deny, "{c}");
         }
+    }
+
+    /// Round 29: the "branches come from origin/staging" rule holds inside sh -c, bash -c,
+    /// ( ), { } and eval too.
+    #[test]
+    fn main_merge_rule_applies_inside_wrappers() {
+        for c in [
+            "git merge origin/main",
+            "sh -c 'git merge origin/main'",
+            "bash -c \"git rebase origin/master\"",
+            "bash -lc 'cd x && git merge origin/main'",
+            "(git merge origin/main)",
+            "( git merge origin/main )",
+            "{ git merge origin/main; }",
+            "eval git merge origin/main",
+            "eval 'git rebase --onto origin/main x'",
+            "sh -c \"eval 'git merge origin/main'\"",
+            "git merge 'origin/main'",
+            "git merge \"origin/main\"",
+        ] {
+            assert_eq!(cmd(c), Permission::Deny, "{c}");
+        }
+        assert_ne!(cmd("sh -c 'git merge origin/staging'"), Permission::Deny);
     }
 
     #[test]

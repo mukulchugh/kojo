@@ -498,9 +498,24 @@ fn expand(mut c: SimpleCmd, depth: usize, out: &mut Vec<SimpleCmd>) {
                     .collect();
                 c.assigns.extend(moved);
             }
+            let mut stub = vec![first.clone()];
+            if name == "env" {
+                // Round 29 (N109): env -C <dir> is kept on the stub, so a check can follow it.
+                let words = &c.argv[1..=n.min(c.argv.len() - 1)];
+                let dir = words.iter().enumerate().find_map(|(i, w)| {
+                    if w == "-C" || w == "--chdir" {
+                        words.get(i + 1).cloned()
+                    } else {
+                        w.strip_prefix("--chdir=").map(str::to_string)
+                    }
+                });
+                if let Some(d) = dir {
+                    stub.extend(["-C".to_string(), d]);
+                }
+            }
             out.push(SimpleCmd {
                 assigns: c.assigns.clone(),
-                argv: vec![first.clone()],
+                argv: stub,
                 redirects: Vec::new(),
             });
             c.argv.drain(..=n.min(c.argv.len() - 1));

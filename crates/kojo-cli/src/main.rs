@@ -617,6 +617,13 @@ fn run_guard(verify: bool, post: bool, wired: bool, root_flag: Option<PathBuf>) 
     } else {
         root
     };
+    // Round 29 (S3): when the runtime's project (or --root) is a different managed repo, the
+    // step is snapshotted and after-checked in both.
+    let second = if wired {
+        kojo_core::post_guard::second_root(root.as_deref(), project.as_deref())
+    } else {
+        None
+    };
     if post {
         let blocked = |msg: &str| {
             let a = kojo_core::post_guard::After::problem(msg);
@@ -652,6 +659,13 @@ fn run_guard(verify: bool, post: bool, wired: bool, root_flag: Option<PathBuf>) 
             return 0;
         };
         let mut a = kojo_core::post_guard::check(&raw, &root);
+        if let Some(s) = second.as_deref() {
+            let b = kojo_core::post_guard::check(&raw, s);
+            a.changed.extend(b.changed);
+            a.restored.extend(b.restored);
+            a.problems.extend(b.problems);
+            a.warnings.extend(b.warnings);
+        }
         if wired {
             if let Some(msg) = kojo_core::post_guard::wired_gap(&cwd, git_root.as_deref()) {
                 a.problems.push(msg);
@@ -681,24 +695,23 @@ fn run_guard(verify: bool, post: bool, wired: bool, root_flag: Option<PathBuf>) 
         println!("{}", d.to_json());
         return d.exit_code();
     }
-    let mut d = guard::decide(&raw, root.as_deref(), tamper);
-    // Round 28 (N97): a step whose cwd is in a repo of its own outside the project also gets the
-    // text checks against that repo (its own protected list, relative paths there), and the
-    // stronger verdict stands; the after-check stays the project's.
-    if let Some(g) = git_root
+    // Round 29 (N108): when git's own toplevel is outside the project, the text checks run
+    // against that repo (its tracked scripts, its relative paths); the project's text verdict is
+    // kept only when it is a deny. The after-check stays the project's.
+    let outside = git_root
         .as_deref()
-        .filter(|g| root.as_deref().is_some_and(|r| !g.starts_with(r)))
-    {
-        let here = guard::decide(&raw, Some(g), tamper);
-        if here.permission != guard::Permission::Allow {
-            let why = here.reason.clone().unwrap_or_default();
-            d = d.stronger(here.permission == guard::Permission::Deny, &why);
+        .filter(|g| root.as_deref().is_some_and(|r| !g.starts_with(r)));
+    let mut d = guard::decide(&raw, outside.or(root.as_deref()), tamper);
+    if outside.is_some() {
+        let p = guard::decide(&raw, root.as_deref(), tamper);
+        if p.permission == guard::Permission::Deny {
+            d = d.stronger(true, p.reason.as_deref().unwrap_or_default());
         }
     }
-    if let Some(root) = root.as_deref() {
+    for r in root.as_deref().into_iter().chain(second.as_deref()) {
         if d.permission != guard::Permission::Deny {
             if let Some((deny, why)) =
-                kojo_core::post_guard::before(&raw, root, d.permission == guard::Permission::Ask)
+                kojo_core::post_guard::before(&raw, r, d.permission == guard::Permission::Ask)
             {
                 d = d.stronger(deny, &why);
             }

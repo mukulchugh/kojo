@@ -77,14 +77,23 @@ Or in Claude Code, from the marketplace: `/plugin marketplace add <owner>/kojo`,
 
 **Round 28 changes.**
 - **Fake worktree entries:** a hand-written `.git/worktrees/<name>` entry no longer takes folders out of the protected list. Only a real worktree (its `.git` file points back at the entry, it has a HEAD, git sees it as its own top level) under `.claude/worktrees/` or outside every protected root is left out. `.claude`, `.github` and other protected roots never are. A fake entry is a change: written in a step it is removed and reported, and between steps the lock message says it could change the protected list.
-- **Outside repos with a managed project:** a step from an unmanaged git repo outside, while the runtime names a managed project (or the hook has `--root`), is checked as the project's step. Its command text is checked against both repos, and the stricter answer stands.
-- **git aimed at another guarded repo:** `git -C`, `--git-dir`, `--work-tree`, `GIT_DIR` or `GIT_WORK_TREE` pointing at a repo kojo guards, from a different repo or folder, is refused. Run it from inside that repo.
-- **Parallel steps:** a step marker counts as a running step only while the agent process that wrote it is alive, and only until the next finished step. A leftover process check skipped for a parallel step is saved (signed) and run later, by the next after-check with no step in flight or the next before step, so a job it left still makes the next step ask.
+- **Outside repos with a managed project:** a step from an unmanaged git repo outside, while the runtime names a managed project (or the hook has `--root`), is checked as the project's step. Its command text is checked against the repo it runs in (round 29).
+- **git aimed at another guarded repo:** `git -C`, `--git-dir`, `--work-tree`, `GIT_DIR` or `GIT_WORK_TREE` pointing at a repo kojo guards, from a different repo or folder, is refused (best effort). Since round 29 a `cd`, `pushd`, `env -C` or exported `GIT_DIR` earlier in the same command is followed. Read-only git from a worktree into its main checkout runs. Run anything else from inside that repo.
+- **Parallel steps:** a step marker counts as a running step only while the agent process that wrote it is alive, and only until the next finished step. A leftover process check skipped for a parallel step is kept in the signed record and run later, by the next after-check with no step in flight or the next before step, so a job it left still makes the next step ask.
 - **Overlapping steps:** one step's record line in the git-folder marker is not reported as a marker change by an overlapping step. A marker that lost a used line, or is no longer signed, is still put back.
 - **Owner folder links outside the repo:** a committed link (for example `.claude` to a shared folder outside the repo) is read through. An edit through it is put back inside that folder only. Re-pointed, it is a change and nothing is written at the new end.
 - **Worktree refusal text:** when the main checkout itself has changes, the message no longer suggests running a step there.
-- **Refused worktree start:** the worktree's protected files go back to origin staging (as the guard reads it) while it waits for the owner.
+- **Refused worktree start:** the refusal alone blocks it. Since round 29 the guard never touches an existing worktree's files, branch or index.
 - **Restore messages:** a failed index restore says so in plain words, without git's error text.
+
+**Round 29 changes.**
+- **Outside owner links need the owner's reset:** a committed link that ends outside the repo is read through only after `kojo guard reset --repo .` records it with that end. A link a step committed, or one whose end moved (a shared link further out re-pointed), is a change: the link is replaced by a real folder with the saved files, in a step or between steps. The folder it led to is never touched.
+- **Owner links on empty protected roots:** an owner link on `.cursor`, `.claude` or another protected root is recorded even with nothing protected inside, so a hook or MCP file written through it is removed.
+- **Two managed repos:** when the step runs in one managed repo and the runtime's project (or `--root`) is another, both are snapshotted and after-checked.
+- **Sibling repos:** a step in an unmanaged repo outside the project gets the text checks of that repo (its tracked scripts run without an ask). The project's text check still counts when it denies. The after-check stays the project's.
+- **Worktrees added in a step:** a worktree created during a step whose protected files differ from origin staging is a change. Copies go to quarantine, its files (never its index) go back to the base, and the step is refused.
+- **Parallel and put-off checks:** a step marker counts only with an agent process that is an ancestor of the checking hook. Put-off leftover checks live in the signed record, not in a file. A process under the agent of a step still in flight is that step's, not a leftover.
+- **Main-branch merges:** the "branches come from origin/staging" rule also holds inside `sh -c`, `bash -c`, `( )`, `{ }` and `eval`.
 
 ## Quickstart
 

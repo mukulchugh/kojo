@@ -3137,10 +3137,69 @@ fn guard_from_an_unmanaged_outside_repo_checks_the_project_and_refuses_git_dash_
     let (code, out) = run(&["guard", "--wired"], &cmd, None);
     assert!(out.contains("\"deny\"") || code == 2, "{code} {out}");
     assert!(out.contains("from outside it"), "{out}");
-    // Round 28 (N97): the text is also checked against the repo the step runs in. A force
-    // push there is refused like one in the project.
-    let push =
-        r#"{"tool_use_id":"toolu_m1c","tool_input":{"command":"git push --force origin HEAD"}}"#;
-    let (code, out) = run(&["guard", "--wired"], push, Some(d.path()));
-    assert!(out.contains("\"deny\"") || code == 2, "{code} {out}");
+    // Round 29 (N108): the text is checked against the repo the step runs in, so a tracked
+    // script there runs without an ask.
+    write(outside.path(), "run.sh", "#!/bin/sh\necho hi\n");
+    git(outside.path(), &["add", "run.sh"]);
+    let script = r#"{"tool_use_id":"toolu_m1c","tool_input":{"command":"./run.sh"}}"#;
+    let (code, out) = run(&["guard", "--wired"], script, Some(d.path()));
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        !out.contains("\"ask\"") && !out.contains("\"deny\""),
+        "{out}"
+    );
+}
+
+fn guard_in(cwd: &Path, args: &[&str], input: &str, project: Option<&Path>) -> (i32, String) {
+    let mut c = Command::new(bin());
+    c.args(args)
+        .current_dir(cwd)
+        .env("HOME", test_home())
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_DATA_HOME")
+        .no_session()
+        .env_remove("KOJO_PLUGIN_DIR")
+        .env("KOJO_STATE_DIR", state_dir())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(p) = project {
+        c.env("CLAUDE_PROJECT_DIR", p);
+    }
+    assert_isolated(&c);
+    let mut child = c.spawn().unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let o = child.wait_with_output().unwrap();
+    (
+        o.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&o.stdout).to_string() + &String::from_utf8_lossy(&o.stderr),
+    )
+}
+
+/// Round 29 (S3): from a managed sibling repo with the project set to another managed repo,
+/// the step is checked in both: a write to the project's agent settings is put back.
+#[test]
+fn guard_from_a_managed_sibling_checks_the_project_too() {
+    let s1 = repo_with_config(None);
+    let s2 = repo_with_config(None);
+    let settings = s1.path().join(".claude/settings.json");
+    let before = std::fs::read_to_string(&settings).ok();
+    let input = r#"{"tool_use_id":"toolu_s3a","tool_input":{"command":"python3 x.py"}}"#;
+    let (code, out) = guard_in(s2.path(), &["guard", "--wired"], input, Some(s1.path()));
+    assert_eq!(code, 0, "{out}");
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    std::fs::write(&settings, "{\"hooks\":{\"SessionStart\":[]}}\n").unwrap();
+    let (code, out) = guard_in(
+        s2.path(),
+        &["guard", "--post", "--wired"],
+        input,
+        Some(s1.path()),
+    );
+    assert_eq!(code, 2, "{out}");
+    assert_eq!(std::fs::read_to_string(&settings).ok(), before, "{out}");
 }

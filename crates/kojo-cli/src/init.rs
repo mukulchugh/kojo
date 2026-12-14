@@ -353,6 +353,8 @@ fn ask(q: &Question) -> String {
 
 pub fn run(a: InitArgs) -> i32 {
     let root = crate::resolve_root(a.repo_root.as_deref());
+    // Before init writes anything: is the checked state still untouched? (a re-sign needs it)
+    let ticket = kojo_core::post_guard::init_ticket(&root);
     let out = Out {
         json: a.json,
         lines: Vec::new(),
@@ -531,8 +533,7 @@ pub fn run(a: InitArgs) -> i32 {
             wire_hooks(&root, &mut out);
             wire_mcp(&root, &mut out);
             install_skills(&root, &mut out);
-            resign(&root, &mut out);
-            resign(&root, &mut out);
+            resign(&root, &ticket, &mut out);
             if a.routines.is_some() {
                 install_routines(&root, a.routines.as_deref(), &mut out);
             }
@@ -611,7 +612,7 @@ pub fn run(a: InitArgs) -> i32 {
     wire_hooks(&root, &mut out);
     wire_mcp(&root, &mut out);
     install_skills(&root, &mut out);
-    resign(&root, &mut out);
+    resign(&root, &ticket, &mut out);
     let routines_choice = choose_routines(
         &a,
         interactive,
@@ -729,9 +730,13 @@ fn install_skills(root: &Path, out: &mut Out) {
 
 /// Outside a hook, the files init just wrote become the guard's checked state, so a re-run of
 /// init (a new binary, a refreshed pin) does not lock the next agent step. Other changes stay locked.
-fn resign(root: &Path, out: &mut Out) {
-    if let Ok(true) = kojo_core::post_guard::resign_after_init(root) {
-        out.line("GUARD  re-signed the checked state for the files init wrote");
+fn resign(root: &Path, ticket: &kojo_core::post_guard::InitTicket, out: &mut Out) {
+    match kojo_core::post_guard::resign_after_init(root, ticket) {
+        Ok(true) => out.line("GUARD  re-signed the checked state for the files init wrote"),
+        Ok(false) => {}
+        Err(why) => out.line(format!(
+            "GUARD  not re-signed ({why}); if the guard locks the next agent step, review the change and run rm -rf $KOJO_STATE_DIR (default ~/.local/state/kojo/guard) from your own terminal"
+        )),
     }
 }
 

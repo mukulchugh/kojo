@@ -76,6 +76,11 @@ pub fn exe_pin() -> Result<(PathBuf, String), String> {
     Ok((exe, sha))
 }
 
+/// The sha256 of a binary, as pinned in the hook commands.
+pub fn exe_pin_of(p: &Path) -> Result<String, String> {
+    file_sha(p)
+}
+
 fn file_sha(p: &Path) -> Result<String, String> {
     std::fs::read(p)
         .map(|b| hex::encode(Sha256::digest(&b)))
@@ -683,6 +688,93 @@ pub fn mcp_check(root: &Path) -> Result<String, String> {
     } else {
         Ok(format!("kojo mcp wired in {}", good.join(", ")))
     }
+}
+
+/// Round 14: before init's own write is trusted as the checked state, the files it wrote must
+/// still wire the guard exactly as init writes it for this binary: every hook command is
+/// byte-equal to the pinned command (same binary path, sha256 and git pin), no hooks are
+/// disabled, no permission wildcard for Bash, and the only MCP server is kojo's, byte-equal.
+pub fn verify_wiring(
+    root: &Path,
+    exe: &str,
+    sha: &str,
+    git: Option<&(PathBuf, String)>,
+) -> Result<(), String> {
+    check(root)?;
+    for file in [CLAUDE, CURSOR] {
+        let Some(v) = read_json(&root.join(file))? else {
+            continue;
+        };
+        if let Some(o) = v.as_object() {
+            if o.keys().any(|k| k.eq_ignore_ascii_case("disableAllHooks")) {
+                return Err(format!("{file} sets disableAllHooks"));
+            }
+        }
+        let allow = v.pointer("/permissions/allow").and_then(Value::as_array);
+        if allow
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .any(|a| {
+                matches!(
+                    a.trim(),
+                    "Bash"
+                        | "Bash(*)"
+                        | "Bash(**)"
+                        | "*"
+                        | "Write"
+                        | "Write(*)"
+                        | "Edit"
+                        | "Edit(*)"
+                )
+            })
+        {
+            return Err(format!(
+                "{file} allows every Bash, Write or Edit call without asking"
+            ));
+        }
+        if v.pointer("/permissions/defaultMode")
+            .and_then(Value::as_str)
+            == Some("bypassPermissions")
+            || v.get("enableAllProjectMcpServers") == Some(&Value::Bool(true))
+        {
+            return Err(format!(
+                "{file} turns off permission prompts or approves every project MCP server"
+            ));
+        }
+        let (pre, post) = events(file);
+        let hooks = v.get("hooks").and_then(Value::as_object);
+        for (ev, _) in hooks.into_iter().flatten() {
+            let is_post = post.contains(&ev.as_str());
+            if !is_post && !pre.contains(&ev.as_str()) {
+                return Err(format!(
+                    "{file} has a {ev} hook, which kojo init does not write"
+                ));
+            }
+            for (c, _) in commands(&v, ev) {
+                if c != with_git(&command(exe, sha, is_post), git) {
+                    return Err(format!(
+                        "{file}: a {ev} hook command is not byte-equal to the pinned guard command"
+                    ));
+                }
+            }
+        }
+    }
+    let want = json!({"command": "/bin/sh", "args": ["-c", with_git(&mcp_command(exe, sha), git)]});
+    for file in [MCP_CLAUDE, MCP_CURSOR] {
+        let Some(v) = read_json(&root.join(file))? else {
+            continue;
+        };
+        let servers = v.get("mcpServers").and_then(Value::as_object);
+        for (name, entry) in servers.into_iter().flatten() {
+            if name != "kojo" || *entry != want {
+                return Err(format!(
+                    "{file} has an MCP server ({name}) that is not kojo's pinned entry"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Ok(summary) when at least one runtime file runs both pinned steps for every tool and no file

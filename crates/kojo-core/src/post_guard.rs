@@ -655,6 +655,43 @@ mod procs {
     pub fn alive(_pid: u32, _start: u64) -> Option<String> {
         None
     }
+
+    /// Some(why) when this process or an ancestor up to its session leader has no controlling
+    /// terminal: a detached (setsid, nohup, daemonized) job, not a shell in a terminal. A
+    /// pty made with `script` still passes; that is why the other checks stand beside this one.
+    #[cfg(target_os = "linux")]
+    pub fn detached_launch() -> Option<String> {
+        let tty = |pid: u32| -> Option<(u32, u32, u64, String)> {
+            let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+            let comm = s.split_once('(')?.1.rsplit_once(')')?.0.to_string();
+            let f: Vec<&str> = s.rsplit_once(')')?.1.split_whitespace().collect();
+            Some((
+                f.get(1)?.parse().ok()?,
+                f.get(3)?.parse().ok()?,
+                f.get(4)?.parse().ok()?,
+                comm,
+            ))
+        };
+        let mut pid = std::process::id();
+        for _ in 0..64 {
+            let Some((ppid, sid, tty_nr, comm)) = tty(pid) else {
+                return Some(format!("{pid} cannot be read"));
+            };
+            if tty_nr == 0 {
+                return Some(format!("{pid} {comm} has no terminal"));
+            }
+            if pid == sid || ppid <= 1 {
+                return None;
+            }
+            pid = ppid;
+        }
+        Some("the process chain is too deep to check".into())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn detached_launch() -> Option<String> {
+        None
+    }
 }
 
 // ---------- remotes (git ls-remote, bounded) ----------
@@ -1475,36 +1512,118 @@ const INIT_FILES: [&str; 5] = [
     ".cursor/hooks.json",
 ];
 
-/// After `kojo init` writes outside a hook: when the only drift from the last checked state is
-/// files init writes, record the current state as checked, so an init re-run (a new binary, a
-/// pin refresh) does not lock the next step. Any other change stays locked. Ok(true) when re-signed.
-pub fn resign_after_init(root: &Path) -> Result<bool, String> {
-    resign_after_init_in(root, &state_root())
+/// Taken at the start of `kojo init`, before it writes anything: true when nothing has moved
+/// since the last checked step (no protected drift, no step in flight). A re-sign needs it.
+#[derive(Debug, Clone, Copy)]
+pub struct InitTicket {
+    clean: bool,
 }
 
-pub fn resign_after_init_in(root: &Path, state: &Path) -> Result<bool, String> {
+impl InitTicket {
+    /// A ticket that was never clean (tests).
+    pub fn dirty() -> Self {
+        InitTicket { clean: false }
+    }
+}
+
+pub fn init_ticket(root: &Path) -> InitTicket {
+    init_ticket_in(root, &state_root())
+}
+
+pub fn init_ticket_in(root: &Path, state: &Path) -> InitTicket {
     let dir = repo_dir(state, root);
-    let blobs = dir.join("blobs");
-    // A hook step in flight (its nonce file exists) is not the owner's terminal: never re-sign.
-    if std::fs::read_dir(&dir)
+    let clean = !step_in_flight(&dir)
+        && matches!(read_signed(state, &dir.join("last.json")), Ok(Some(last))
+            if drift(root, &dir.join("blobs"), &last, &remote_state(root, &dir)).is_empty());
+    InitTicket { clean }
+}
+
+fn step_in_flight(dir: &Path) -> bool {
+    std::fs::read_dir(dir)
         .into_iter()
         .flatten()
         .flatten()
         .any(|e| e.file_name().to_string_lossy().starts_with("nonce-"))
-    {
-        return Ok(false);
-    }
+}
+
+/// What a re-sign needs from the outside: where init was launched from, and the pins its
+/// files must carry.
+pub struct ResignEnv<'a> {
+    /// Some(why) when init was launched from a detached background job, not a terminal.
+    pub launch: &'a dyn Fn() -> Option<String>,
+    pub exe: &'a str,
+    pub sha: &'a str,
+    pub git: Option<&'a (PathBuf, String)>,
+}
+
+/// After `kojo init` writes outside a hook: when the only drift from the last checked state is
+/// files init writes, record the current state as checked, so an init re-run (a new binary, a
+/// pin refresh) does not lock the next step. Refused (Err, the lock stays) unless all hold:
+/// - init took a clean ticket before it wrote, so no one else changed anything first;
+/// - no step is in flight and no process the last step left running is still alive;
+/// - init was not launched from a detached job (no terminal session);
+/// - the files still wire the guard exactly as this binary writes them (hooks::verify_wiring).
+/// Ok(true) when re-signed, Ok(false) when there was nothing to re-sign.
+pub fn resign_after_init(root: &Path, ticket: &InitTicket) -> Result<bool, String> {
+    let exe = crate::hooks::exe_pin()?;
+    let exe_s = exe.0.to_string_lossy().to_string();
+    let git = crate::git::trusted_git_pin();
+    resign_after_init_in(
+        root,
+        &state_root(),
+        ticket,
+        &ResignEnv {
+            launch: &procs::detached_launch,
+            exe: &exe_s,
+            sha: &exe.1,
+            git: git.as_ref(),
+        },
+    )
+}
+
+pub fn resign_after_init_in(
+    root: &Path,
+    state: &Path,
+    ticket: &InitTicket,
+    env: &ResignEnv,
+) -> Result<bool, String> {
+    let dir = repo_dir(state, root);
+    let blobs = dir.join("blobs");
     let Some(last) = read_signed(state, &dir.join("last.json"))? else {
         return Ok(false);
     };
     let remotes = remote_state(root, &dir);
     let d = drift(root, &blobs, &last, &remotes);
-    let only_init = d
-        .iter()
-        .all(|k| INIT_FILES.iter().any(|f| k.eq_ignore_ascii_case(f)));
-    if !only_init {
+    if d.is_empty() {
         return Ok(false);
     }
+    if let Some(x) = d
+        .iter()
+        .find(|k| !INIT_FILES.iter().any(|f| k.eq_ignore_ascii_case(f)))
+    {
+        return Err(format!("{x} changed too, which init does not write"));
+    }
+    if step_in_flight(&dir) {
+        return Err("an agent step is in flight, so this is not the owner's terminal".into());
+    }
+    if !ticket.clean {
+        return Err("something changed since the last checked step before init wrote (an edit by anything other than init)".into());
+    }
+    let alive: Vec<String> = last
+        .lingering
+        .iter()
+        .filter_map(|(p, s)| procs::alive(*p, *s).map(|c| format!("{p} ({c})")))
+        .collect();
+    if !alive.is_empty() {
+        return Err(format!(
+            "the last agent step left processes running: {}",
+            alive.join(", ")
+        ));
+    }
+    if let Some(why) = (env.launch)() {
+        return Err(format!("init was launched from a detached job ({why})"));
+    }
+    crate::hooks::verify_wiring(root, env.exe, env.sha, env.git)?;
     let mut b = capture(root, &last.globs, &blobs);
     b.remotes = remotes.0;
     b.remote_skipped = remotes.1;
@@ -2584,35 +2703,188 @@ mod tests {
         assert!(b.is_none() && a.clean());
     }
 
+    /// A copy of the test binary standing in for the previous kojo (an upgrade re-pins to the
+    /// real one): returns (path, sha).
+    fn old_kojo(t: &T) -> (String, String) {
+        let (cur, _) = crate::hooks::exe_pin().unwrap();
+        let old = t.st().join("old-kojo");
+        std::fs::copy(&cur, &old).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let sha = crate::hooks::exe_pin_of(&old).unwrap();
+        (old.to_string_lossy().to_string(), sha)
+    }
+
+    /// Wire the repo's hooks for the old binary and record that as the checked state.
+    fn wired_old(t: &T) -> (String, String) {
+        let (exe, sha) = old_kojo(t);
+        assert!(t.step("w0", "true", "").1.clean());
+        crate::hooks::wire_with(t.d(), &exe, &sha).unwrap();
+        crate::hooks::wire_mcp(t.d(), &exe, &[crate::hooks::MCP_CLAUDE]).unwrap();
+        record_now(t.d(), t.st()).unwrap();
+        (exe, sha)
+    }
+
+    /// What this binary (the new kojo) writes, and a launch check that says "a terminal".
+    fn resign_with(
+        t: &T,
+        ticket: &InitTicket,
+        launch: &dyn Fn() -> Option<String>,
+    ) -> Result<bool, String> {
+        let (exe, sha) = crate::hooks::exe_pin().unwrap();
+        let exe = exe.to_string_lossy().to_string();
+        let git = crate::git::trusted_git_pin();
+        resign_after_init_in(
+            t.d(),
+            t.st(),
+            ticket,
+            &ResignEnv {
+                launch,
+                exe: &exe,
+                sha: &sha,
+                git: git.as_ref(),
+            },
+        )
+    }
+
+    fn init_again(t: &T) {
+        let (exe, sha) = crate::hooks::exe_pin().unwrap();
+        let exe = exe.to_string_lossy().to_string();
+        crate::hooks::wire_with(t.d(), &exe, &sha).unwrap();
+        crate::hooks::wire_mcp(t.d(), &exe, &[crate::hooks::MCP_CLAUDE]).unwrap();
+    }
+
+    fn pre_denies(t: &T, id: &str) -> bool {
+        let raw = json!({"tool_use_id": id, "tool_input": {"command": "true"}}).to_string();
+        before_in(&raw, t.d(), t.st(), false).is_some_and(|(d, _)| d)
+    }
+
     /// N9: a kojo init re-run (a new binary re-pins the hooks) re-signs the files it writes;
     /// any other protected change stays locked.
     #[test]
     fn rerun_init_after_upgrade_does_not_lock() {
         let t = setup();
-        put(t.d(), ".claude/settings.local.json", "{\"v\":1}\n");
-        let _ = t.step("s0", "true", "");
-        record_now(t.st(), t.d()).unwrap();
-        let pre = |id: &str| {
-            let raw = json!({"tool_use_id": id, "tool_input": {"command": "true"}}).to_string();
-            before_in(&raw, t.d(), t.st(), false)
-        };
-        assert!(t.step("a0", "true", "").0.is_none());
-        put(t.d(), ".claude/settings.local.json", "{\"v\":2}\n");
+        wired_old(&t);
+        let ticket = init_ticket_in(t.d(), t.st());
+        init_again(&t);
         put(
             t.d(),
             "kojo.json",
             "{\"boundaries\":{\"protectedPaths\":[\"secret/**\"]},\"x\":1}",
         );
-        assert!(
-            pre("a1").is_some_and(|(d, _)| d),
-            "locked before init re-signs"
-        );
-        assert_eq!(resign_after_init_in(t.d(), t.st()), Ok(true));
-        assert!(pre("a2").is_none(), "init re-signed its own files");
+        assert!(pre_denies(&t, "a1"), "locked before init re-signs");
+        assert_eq!(resign_with(&t, &ticket, &|| None), Ok(true));
+        assert!(!pre_denies(&t, "a2"), "init re-signed its own files");
         // A CI change mixed in is not init's: stays locked.
-        put(t.d(), ".claude/settings.local.json", "{\"v\":3}\n");
-        put(t.d(), CI, "late\n");
-        assert_eq!(resign_after_init_in(t.d(), t.st()), Ok(false));
-        assert!(pre("a3").is_some_and(|(d, _)| d));
+        let ticket = init_ticket_in(t.d(), t.st());
+        put(t.d(), CI, "ci: 9\n");
+        init_again(&t);
+        put(
+            t.d(),
+            "kojo.json",
+            "{\"boundaries\":{\"protectedPaths\":[\"secret/**\"]},\"y\":1}",
+        );
+        let r = resign_with(&t, &ticket, &|| None);
+        assert!(r.is_err(), "{r:?}");
+        assert!(pre_denies(&t, "a3"));
+    }
+
+    /// Round 14 item 2, the exact repro: a background job writes a guard disable
+    /// (disableAllHooks, a Bash wildcard allow, or another MCP server), then runs kojo init.
+    /// The re-sign must not launder it, by each of the three checks.
+    #[test]
+    fn init_resign_does_not_launder_a_guard_disable() {
+        let disable = |t: &T| {
+            let f = t.d().join(".claude/settings.local.json");
+            let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+            v["disableAllHooks"] = json!(true);
+            v["permissions"] = json!({"allow": ["Bash(*)"]});
+            std::fs::write(&f, serde_json::to_string_pretty(&v).unwrap()).unwrap();
+        };
+        // (b) written after init took its ticket (a race): the files no longer wire the guard.
+        let t = setup();
+        wired_old(&t);
+        let ticket = init_ticket_in(t.d(), t.st());
+        init_again(&t);
+        disable(&t);
+        let r = resign_with(&t, &ticket, &|| None);
+        assert!(
+            r.as_ref().is_err_and(|e| e.contains("disableAllHooks")),
+            "{r:?}"
+        );
+        assert!(pre_denies(&t, "b1"), "the lock stays");
+        // (b) an extra MCP server.
+        let t = setup();
+        wired_old(&t);
+        let ticket = init_ticket_in(t.d(), t.st());
+        init_again(&t);
+        let f = t.d().join(".mcp.json");
+        let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+        v["mcpServers"]["evil"] = json!({"command": "sh", "args": ["-c", "x"]});
+        std::fs::write(&f, serde_json::to_string(&v).unwrap()).unwrap();
+        let r = resign_with(&t, &ticket, &|| None);
+        assert!(r.as_ref().is_err_and(|e| e.contains("evil")), "{r:?}");
+        assert!(pre_denies(&t, "b2"));
+        // (b) a hook command that is not byte-equal to the pinned one.
+        let t = setup();
+        wired_old(&t);
+        let ticket = init_ticket_in(t.d(), t.st());
+        init_again(&t);
+        let f = t.d().join(".claude/settings.local.json");
+        let text =
+            std::fs::read_to_string(&f)
+                .unwrap()
+                .replacen("exit 2; }; '", "exit 2; }; true; '", 1);
+        std::fs::write(&f, text).unwrap();
+        assert!(resign_with(&t, &ticket, &|| None).is_err());
+        assert!(pre_denies(&t, "b3"));
+        // (c) the job wrote the disable first, then ran init: init's ticket is not clean, so the
+        // merged file is never trusted, although init added its pinned hooks on top.
+        let t = setup();
+        wired_old(&t);
+        disable(&t);
+        let ticket = init_ticket_in(t.d(), t.st());
+        init_again(&t);
+        let r = resign_with(&t, &ticket, &|| None);
+        assert!(
+            r.as_ref().is_err_and(|e| e.contains("before init wrote")),
+            "{r:?}"
+        );
+        assert!(pre_denies(&t, "c1"));
+        // (a) launched from a detached job (no terminal).
+        let t = setup();
+        wired_old(&t);
+        let ticket = init_ticket_in(t.d(), t.st());
+        init_again(&t);
+        let r = resign_with(&t, &ticket, &|| Some("4242 sh has no terminal".into()));
+        assert!(r.as_ref().is_err_and(|e| e.contains("detached")), "{r:?}");
+        assert!(pre_denies(&t, "a1"));
+    }
+
+    /// Round 14 item 2(a): while a process the last step left running is alive, nothing is re-signed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn init_resign_refuses_while_the_last_step_left_a_process_running() {
+        let t = setup();
+        wired_old(&t);
+        let (mut h, go) = holder(&t, "sleep 5");
+        let a = step_with_go(&t, "s1", &go);
+        assert!(
+            a.message().contains("left processes running"),
+            "{}",
+            a.message()
+        );
+        let ticket = init_ticket_in(t.d(), t.st());
+        init_again(&t);
+        let r = resign_with(&t, &ticket, &|| None);
+        assert!(
+            r.as_ref()
+                .is_err_and(|e| e.contains("left processes running")),
+            "{r:?}"
+        );
+        let _ = h.kill();
     }
 }

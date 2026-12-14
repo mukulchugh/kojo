@@ -2444,3 +2444,92 @@ fn round13_init_pins_git_and_doctor_checks_it() {
     assert_eq!(c["status"], "fail", "{c}");
     assert!(c["fix"].as_str().unwrap().contains("kojo init"));
 }
+
+fn doctor_check(d: &Path, home: &Path, id: &str) -> Value {
+    let o = Command::new(bin())
+        .args(["doctor", "--json"])
+        .current_dir(d)
+        .env("HOME", home)
+        .env_remove("KOJO_PLUGIN_DIR")
+        .env("KOJO_STATE_DIR", state_dir())
+        .output()
+        .unwrap();
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    v["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == id)
+        .cloned()
+        .unwrap_or_else(|| panic!("no {id} check in {v}"))
+}
+
+#[test]
+fn round13_s1_doctor_names_the_source_flag_and_counts_user_skills() {
+    let d = repo_with_config(None);
+    let home = tempfile::tempdir().unwrap();
+    let c = doctor_check(d.path(), home.path(), "skills");
+    assert_eq!(c["status"], "warn", "{c}");
+    let fix = c["fix"].as_str().unwrap();
+    assert!(
+        fix.contains("--source") && fix.contains("/plugin marketplace add"),
+        "{fix}"
+    );
+    std::fs::create_dir_all(home.path().join(".claude/skills/kojo-build")).unwrap();
+    let c = doctor_check(d.path(), home.path(), "skills");
+    assert_eq!(
+        c["status"], "ok",
+        "skills in ~/.claude/skills count as installed: {c}"
+    );
+}
+
+#[test]
+fn round13_s3_doctor_wants_the_hooks_file_of_the_repo_runtime() {
+    let d = repo_with_config(None);
+    let home = tempfile::tempdir().unwrap();
+    assert_eq!(doctor_check(d.path(), home.path(), "hooks")["status"], "ok");
+    // A cursor repo's hooks file, planted in this claude-code repo, must not satisfy doctor.
+    let cur = repo();
+    let r = kojo(
+        cur.path(),
+        &[
+            "init",
+            "--non-interactive",
+            "--team",
+            "ABC",
+            "--runtime",
+            "cursor",
+        ],
+    );
+    assert_eq!(r.code, 0, "{}", r.out);
+    write(
+        d.path(),
+        ".cursor/hooks.json",
+        &std::fs::read_to_string(cur.path().join(".cursor/hooks.json")).unwrap(),
+    );
+    std::fs::remove_file(d.path().join(".claude/settings.local.json")).unwrap();
+    let c = doctor_check(d.path(), home.path(), "hooks");
+    assert_eq!(
+        c["status"], "fail",
+        "only .cursor/hooks.json on a claude-code repo: {c}"
+    );
+    assert!(
+        c["detail"]
+            .as_str()
+            .unwrap()
+            .contains(".claude/settings.local.json"),
+        "{c}"
+    );
+}
+
+#[test]
+fn round13_init_next_step_names_the_source_for_install() {
+    let d = repo();
+    let r = kojo(d.path(), &["init", "--non-interactive", "--team", "ABC"]);
+    assert!(
+        r.out.contains("--source <kojo clone>/plugins/kojo-skills")
+            && r.out.contains("/plugin install kojo-skills@kojo"),
+        "{}",
+        r.out
+    );
+}

@@ -706,6 +706,20 @@ pub fn check(root: &Path) -> Result<String, String> {
     if good.is_empty() {
         return Err(format!("neither {CLAUDE} nor {CURSOR} runs kojo guard before and kojo guard --post after each tool call"));
     }
+    // The file the repo's own runtime reads must be wired: a Cursor file does not guard Claude Code.
+    let rt = Runtimes::for_repo(root);
+    if rt.claude != rt.cursor {
+        let (want, kind) = if rt.claude {
+            (CLAUDE, "claude-code")
+        } else {
+            (CURSOR, "cursor")
+        };
+        if !good.contains(&want) {
+            return Err(format!(
+                "kojo.json says the runtime is {kind}, but {want} does not run kojo guard before and kojo guard --post after each tool call"
+            ));
+        }
+    }
     Ok(format!(
         "pinned before and after guard steps wired in {}",
         good.join(", ")

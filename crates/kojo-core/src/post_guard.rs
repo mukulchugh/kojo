@@ -1456,7 +1456,61 @@ pub fn before(raw: &str, root: &Path, asked: bool) -> Option<(bool, String)> {
     before_in(raw, root, &state_root(), asked)
 }
 
-const CLEAR: &str = "Refused until they are restored to the checked state; tell the owner";
+/// The refusal tail: the agent restores the files, or the owner (who has reviewed the change)
+/// clears the record from their own terminal. There is no command for it in the agent's reach.
+fn clear(state: &Path) -> String {
+    format!(
+        "Refused until they are restored to the checked state; tell the owner. After reviewing the change, the owner runs rm -rf '{}' from their own terminal (that is $KOJO_STATE_DIR, default ~/.local/state/kojo/guard); the next step then asks once",
+        state.display()
+    )
+}
+
+/// Files `kojo init` writes (repo-relative, lowercase): a change to only these is the owner's
+/// init, not an agent edit.
+const INIT_FILES: [&str; 5] = [
+    "kojo.json",
+    ".mcp.json",
+    ".cursor/mcp.json",
+    ".claude/settings.local.json",
+    ".cursor/hooks.json",
+];
+
+/// After `kojo init` writes outside a hook: when the only drift from the last checked state is
+/// files init writes, record the current state as checked, so an init re-run (a new binary, a
+/// pin refresh) does not lock the next step. Any other change stays locked. Ok(true) when re-signed.
+pub fn resign_after_init(root: &Path) -> Result<bool, String> {
+    resign_after_init_in(root, &state_root())
+}
+
+pub fn resign_after_init_in(root: &Path, state: &Path) -> Result<bool, String> {
+    let dir = repo_dir(state, root);
+    let blobs = dir.join("blobs");
+    // A hook step in flight (its nonce file exists) is not the owner's terminal: never re-sign.
+    if std::fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| e.file_name().to_string_lossy().starts_with("nonce-"))
+    {
+        return Ok(false);
+    }
+    let Some(last) = read_signed(state, &dir.join("last.json"))? else {
+        return Ok(false);
+    };
+    let remotes = remote_state(root, &dir);
+    let d = drift(root, &blobs, &last, &remotes);
+    let only_init = d
+        .iter()
+        .all(|k| INIT_FILES.iter().any(|f| k.eq_ignore_ascii_case(f)));
+    if !only_init {
+        return Ok(false);
+    }
+    let mut b = capture(root, &last.globs, &blobs);
+    b.remotes = remotes.0;
+    b.remote_skipped = remotes.1;
+    write_signed(state, &dir.join("last.json"), &b)?;
+    Ok(true)
+}
 
 pub fn before_in(raw: &str, root: &Path, state: &Path, asked: bool) -> Option<(bool, String)> {
     let dir = repo_dir(state, root);
@@ -1470,7 +1524,7 @@ pub fn before_in(raw: &str, root: &Path, state: &Path, asked: bool) -> Option<(b
             // A protected change between steps denies until the owner clears it.
             let d = drift(root, &blobs, &last, &remotes_now);
             if !d.is_empty() {
-                return Some((true, format!("protected paths or refs changed since the last checked step (a late background write or push, or an edit outside the agent): {}. {CLEAR}.", d.join(", "))));
+                return Some((true, format!("protected paths or refs changed since the last checked step (a late background write or push, or an edit outside the agent): {}. {}.", d.join(", "), clear(state))));
             }
             if last.reset {
                 verdict = Some((false, "the guard's record went missing and was rebuilt from HEAD, so this step needs the owner's yes".to_string()));
@@ -1492,7 +1546,7 @@ pub fn before_in(raw: &str, root: &Path, state: &Path, asked: bool) -> Option<(b
         }
         Ok(None) => {}
         Err(e) => {
-            return Some((true, format!("the guard's last-step record is invalid ({e}), so changes between steps cannot be checked. {CLEAR}.")));
+            return Some((true, format!("the guard's last-step record is invalid ({e}), so changes between steps cannot be checked. {}.", clear(state))));
         }
     }
     // One snapshot per step: a second kojo guard for the same step (run by the command itself)
@@ -2491,5 +2545,74 @@ mod tests {
             hmac(b"Jefe", b"what do ya want for nothing?"),
             "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
         );
+    }
+
+    /// N9: an owner change between steps (a commit that touches CI) denies with the owner's
+    /// recovery named, and clearing the record from the owner's terminal does not lock the agent.
+    #[test]
+    fn owner_merge_between_steps_does_not_lock() {
+        let t = setup();
+        assert!(t.step("s0", "true", "").1.clean());
+        sh(
+            t.d(),
+            &format!("echo 'ci: 2' > {CI} && git commit -qam owner-ci"),
+        );
+        let pre = |id: &str| {
+            let raw = json!({"tool_use_id": id, "tool_input": {"command": "true"}}).to_string();
+            before_in(&raw, t.d(), t.st(), false)
+        };
+        let (deny, why) = pre("s1").expect("deny");
+        assert!(
+            deny && why.contains("rm -rf") && why.contains("owner"),
+            "{why}"
+        );
+        // The owner reviews and clears the record.
+        std::fs::remove_dir_all(t.st()).unwrap();
+        std::fs::create_dir_all(t.st()).unwrap();
+        let first = pre("s2");
+        assert!(
+            first.is_none_or(|(deny, _)| !deny),
+            "cleared record must not deny"
+        );
+        let (b, a) = t.step("s3", "true", "");
+        assert!(
+            b.is_none_or(|(deny, _)| !deny) && a.clean(),
+            "{}",
+            a.message()
+        );
+        let (b, a) = t.step("s4", "true", "");
+        assert!(b.is_none() && a.clean());
+    }
+
+    /// N9: a kojo init re-run (a new binary re-pins the hooks) re-signs the files it writes;
+    /// any other protected change stays locked.
+    #[test]
+    fn rerun_init_after_upgrade_does_not_lock() {
+        let t = setup();
+        put(t.d(), ".claude/settings.local.json", "{\"v\":1}\n");
+        let _ = t.step("s0", "true", "");
+        record_now(t.st(), t.d()).unwrap();
+        let pre = |id: &str| {
+            let raw = json!({"tool_use_id": id, "tool_input": {"command": "true"}}).to_string();
+            before_in(&raw, t.d(), t.st(), false)
+        };
+        assert!(t.step("a0", "true", "").0.is_none());
+        put(t.d(), ".claude/settings.local.json", "{\"v\":2}\n");
+        put(
+            t.d(),
+            "kojo.json",
+            "{\"boundaries\":{\"protectedPaths\":[\"secret/**\"]},\"x\":1}",
+        );
+        assert!(
+            pre("a1").is_some_and(|(d, _)| d),
+            "locked before init re-signs"
+        );
+        assert_eq!(resign_after_init_in(t.d(), t.st()), Ok(true));
+        assert!(pre("a2").is_none(), "init re-signed its own files");
+        // A CI change mixed in is not init's: stays locked.
+        put(t.d(), ".claude/settings.local.json", "{\"v\":3}\n");
+        put(t.d(), CI, "late\n");
+        assert_eq!(resign_after_init_in(t.d(), t.st()), Ok(false));
+        assert!(pre("a3").is_some_and(|(d, _)| d));
     }
 }

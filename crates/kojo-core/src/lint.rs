@@ -1448,6 +1448,23 @@ mod tests {
         assert!(DenyNames::parse("# nothing\n").is_none());
     }
 
+    /// N10: the REAL list catches a card id with the placeholder prefix and the owner's surname.
+    /// The samples are built from parts so this file holds neither name.
+    #[test]
+    fn the_real_deny_list_catches_the_samples() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let d = deny_names(&root).expect("lint/deny-names.txt");
+        let card = format!("{}{}", "DE", "SK-12");
+        let surname = ["Chu", "gh"].concat();
+        assert!(
+            d.is_match(&format!("see {card} for the card")),
+            "card prefix"
+        );
+        assert!(d.is_match(&format!("the Owner {surname}")), "surname");
+        assert!(d.is_match(&format!("the owner {}", surname.to_ascii_uppercase())));
+        assert!(!d.is_match("see KEY-12 and ABC-3 for the card, the Owner"));
+    }
+
     #[test]
     fn root_docs_examples_and_code_are_scanned_for_names_dashes_and_secrets() {
         let d = tempfile::tempdir().unwrap();

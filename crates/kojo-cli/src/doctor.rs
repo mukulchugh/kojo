@@ -4,6 +4,7 @@ use kojo_core::adapters::{self, AdaptersConfig, Slot};
 use kojo_core::{config, detect, git, guard, install, CONFIG_NAME};
 use serde_json::{json, Value};
 use std::path::Path;
+use std::path::PathBuf;
 
 struct Check {
     id: &'static str,
@@ -63,7 +64,10 @@ fn installed_skills_check(root: &Path, p: &install::Plugin) -> Check {
             return warn(
                 "skills-installed",
                 e,
-                format!("kojo install --harness {h} --target <skills folder>"),
+                format!(
+                    "kojo install --harness {h} --source {} --target <skills folder>",
+                    p.root.display()
+                ),
             );
         }
     };
@@ -72,12 +76,12 @@ fn installed_skills_check(root: &Path, p: &install::Plugin) -> Check {
         None => warn(
             "skills-installed",
             format!("no Kojo skills installed in {}", dir.display()),
-            format!("kojo install --harness {h}"),
+            format!("kojo install --harness {h} --source {}", p.root.display()),
         ),
         Some(n) if n < want => warn(
             "skills-installed",
             format!("{n} of {want} skills installed in {}", dir.display()),
-            format!("kojo install --harness {h}"),
+            format!("kojo install --harness {h} --source {}", p.root.display()),
         ),
         Some(n) => match link {
             Some(l) if !l.join(".kojo-installed.json").exists() && !skills_visible(&dir, &l) => {
@@ -89,7 +93,8 @@ fn installed_skills_check(root: &Path, p: &install::Plugin) -> Check {
                         l.display()
                     ),
                     format!(
-                        "kojo install --harness {h}   (links them into {})",
+                        "kojo install --harness {h} --source {}   (links them into {})",
+                        p.root.display(),
                         l.display()
                     ),
                 )
@@ -100,6 +105,36 @@ fn installed_skills_check(root: &Path, p: &install::Plugin) -> Check {
             ),
         },
     }
+}
+
+/// ~/.claude/skills when it holds Kojo skills (a kojo-* folder or link), or the marketplace
+/// plugin folder when kojo-skills is installed there: skills installed outside this repo count.
+fn claude_skills_folder() -> Option<PathBuf> {
+    let home = PathBuf::from(std::env::var_os("HOME")?);
+    let skills = home.join(".claude/skills");
+    let has = std::fs::read_dir(&skills)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| e.file_name().to_string_lossy().starts_with("kojo-"));
+    if has {
+        return Some(skills);
+    }
+    let plugins = home.join(".claude/plugins");
+    let found = std::fs::read_dir(&plugins)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| {
+            let p = e.path();
+            p.join("kojo-skills").is_dir()
+                || std::fs::read_dir(&p)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .any(|x| x.file_name() == "kojo-skills")
+        });
+    found.then_some(plugins)
 }
 
 /// True when the link folder holds an entry for the first installed skill (a link or a copy).
@@ -400,11 +435,17 @@ fn checks(root: &Path) -> Vec<Check> {
                 )
             });
         }
-        None => c.push(warn(
-            "skills",
-            "no skills plugin found from this repo",
-            "kojo install --harness <name> --source <plugin dir>",
-        )),
+        None => c.push(match claude_skills_folder() {
+            Some(d) => ok(
+                "skills",
+                format!("Kojo skills found in {} (installed outside this repo)", d.display()),
+            ),
+            None => warn(
+                "skills",
+                "no skills plugin found from this repo and no Kojo skills in ~/.claude/skills",
+                "kojo install --harness claude --source <kojo clone>/plugins/kojo-skills   (or /plugin marketplace add <owner>/kojo, then /plugin install kojo-skills@kojo)",
+            ),
+        }),
     }
     c
 }

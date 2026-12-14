@@ -18,6 +18,18 @@ cargo build --release && sudo install -m 0755 target/release/kojo /usr/local/bin
 
 Root-owned 0755 keeps the guard binary out of the agent's reach (`kojo doctor` warns otherwise).
 
+Skills, from an app repo (`--source` is needed because the plugin lives in this repo):
+
+```
+kojo install --harness claude --source <kojo clone>/plugins/kojo-skills
+```
+
+Or in Claude Code, from the marketplace: `/plugin marketplace add <owner>/kojo`, then `/plugin install kojo-skills@kojo`. `kojo doctor` counts skills in `~/.claude/skills` or the marketplace plugin as installed.
+
+`tracker none` in kojo.json is the default PR-only mode: no tracker, cards are PRs, and the guard and doctor work the same.
+
+**If an owner action locks the agent.** A merge of a CI change, a push of a branch that edits CI, `git config --global` or a hand edit of kojo.json denies the agent's next step. After reviewing the change, run `rm -rf $KOJO_STATE_DIR` (default `~/.local/state/kojo/guard`) from your own terminal; the next step asks once and the record is rebuilt. Re-running `kojo init` is re-signed for you.
+
 ---
 
 ## Quickstart

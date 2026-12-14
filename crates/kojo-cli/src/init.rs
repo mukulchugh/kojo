@@ -531,6 +531,8 @@ pub fn run(a: InitArgs) -> i32 {
             wire_hooks(&root, &mut out);
             wire_mcp(&root, &mut out);
             install_skills(&root, &mut out);
+            resign(&root, &mut out);
+            resign(&root, &mut out);
             if a.routines.is_some() {
                 install_routines(&root, a.routines.as_deref(), &mut out);
             }
@@ -544,7 +546,7 @@ pub fn run(a: InitArgs) -> i32 {
     let next = vec![
         "kojo doctor            (every check prints one FIX line)".to_string(),
         format!(
-            "kojo install --harness {}   (pinned skills for your runtime)",
+            "kojo install --harness {} --source <kojo clone>/plugins/kojo-skills   (pinned skills; or in Claude Code: /plugin marketplace add <owner>/kojo, then /plugin install kojo-skills@kojo)",
             harness_for(
                 proposed["adapters"]["runtime"]["kind"]
                     .as_str()
@@ -609,6 +611,7 @@ pub fn run(a: InitArgs) -> i32 {
     wire_hooks(&root, &mut out);
     wire_mcp(&root, &mut out);
     install_skills(&root, &mut out);
+    resign(&root, &mut out);
     let routines_choice = choose_routines(
         &a,
         interactive,
@@ -719,8 +722,16 @@ fn install_skills(root: &Path, out: &mut Out) {
     }
     if r.code != 0 {
         out.line(format!(
-            "note  skills not installed; run kojo install --harness {h}"
+            "note  skills not installed; run kojo install --harness {h} --source <kojo clone>/plugins/kojo-skills"
         ));
+    }
+}
+
+/// Outside a hook, the files init just wrote become the guard's checked state, so a re-run of
+/// init (a new binary, a refreshed pin) does not lock the next agent step. Other changes stay locked.
+fn resign(root: &Path, out: &mut Out) {
+    if let Ok(true) = kojo_core::post_guard::resign_after_init(root) {
+        out.line("GUARD  re-signed the checked state for the files init wrote");
     }
 }
 

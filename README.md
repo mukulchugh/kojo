@@ -221,3 +221,9 @@ Desk -> Spec -> Maker -> Critic (+ Sentinel on flags) -> Witness -> Merge packet
 - **Watched trees (N202).** A tree that only left its parent during a step, outside the repo and not tied to the step, is watched instead of failing the step. Resets and accepts are refused while one lives, and a step asks when one works in a checkout or the git folder.
 - **Runners (L1b).** `env -C` and `--chdir` are followed. The script ask also covers python, python3, npx, npm, pnpm, yarn and make.
 - **Lows.** The kill echo check reads only the kill command's own text, folds spaces and covers printf.
+
+## Round 37 changes
+
+- **Wiped state and staging (N201-E).** `--accept-staging` refuses when this checkout has no readable confirmed.json, and either no last.json or only an owner reset since: the owner runs a plain reset and lets one checked step run first. A shared step-pushed list that exists but is not signed by this guard counts as altered. A blind reset never takes live origin staging as the reviewed base, so the first step names every protected commit on it (at most 40, then a count).
+- **Runners (L1b).** In an unchecked worktree, make -C, npm --prefix, pnpm --dir or -C, --cwd and --directory are followed. sh or bash running a file, cargo run and uv run ask too.
+- **Text check.** Commands that name `kojo-accepted.json` are refused.

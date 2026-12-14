@@ -15585,6 +15585,15 @@ mod tests {
         std::fs::write(shared_pushed_file(t.d()), "{}").unwrap();
         let (deny, why) = before_in(&raw_of("ul1"), t.d(), t.st(), false).expect("refused");
         assert!(deny && why.contains("missing or altered"), "{why}");
+        // Accept too, with no record claiming the list.
+        let dir = repo_dir(t.st(), t.d());
+        let mut conf = read_signed(t.st(), &dir.join(CONFIRMED)).unwrap().unwrap();
+        conf.shared_list = false;
+        write_signed(t.st(), &dir.join(CONFIRMED), &conf).unwrap();
+        sh(t.d(), "git fetch -q origin");
+        let live = git_line(t.d(), &["rev-parse", "origin/staging"]);
+        let e = staging_to_accept(t.st(), t.d(), &live).unwrap_err();
+        assert!(e.contains("missing or altered"), "{e}");
     }
 
     /// Round 36 (N194): the record is written under an exclusive lock and read under a shared

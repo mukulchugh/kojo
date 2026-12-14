@@ -91,10 +91,11 @@ const verdict = (gate: string, sha = SHA, status: "pass" | "fail" = "pass") => (
   sha,
   status,
   exitCode: status === "pass" ? 0 : 1,
-  actor: { station: gate, session: "s-" + gate },
+  actor: { station: gate, session: "s-" + gate, modelFamily: "fam-" + gate },
   fixes: [],
 });
-const reviewed = [verdict("critic"), verdict("witness")];
+// The Maker's verdict carries its model family: vendor separation cannot be checked without it.
+const reviewed = [verdict("maker"), verdict("critic"), verdict("witness")];
 
 test("check-ready: kojo decides ready, not ready and unknown from a normalized snapshot", async () => {
   const k = new KojoBin({ bin });

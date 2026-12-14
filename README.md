@@ -115,7 +115,13 @@ Or in Claude Code, from the marketplace: `/plugin marketplace add <owner>/kojo`,
 - **Signed steps:** each before snapshot signs its agent process. A step counts as in flight from its signed snapshot, never from the nonce file, so deleting the nonce does not open a reset. A step whose nonce file was deleted or changed is checked against its snapshot and refused. A reset always keeps step snapshots.
 - **Concurrent subagents:** a subagent step that outlives another's after-check keeps its own child processes.
 - **cd you cannot see:** a cd into a computed folder (a variable or substitution) or with CDPATH set makes a later git write in the same command refused.
-- **Kill:** computed pids (`$((-1))`, `-$`, `$(pgrep ...)`), `pkill` or `killall` with `-u` or a match-everything pattern, and `systemd-run --user` are denied. `kill -1` with no pid runs.
+- **Kill:** computed pids (`$((-1))`, `-$$`, `$(pgrep ...)`), `pkill` or `killall` with `-u` or a match-everything pattern, and `systemd-run --user` are denied. `kill -1` with no pid runs.
+
+**Round 32 changes.**
+- **Worktrees added between steps:** a worktree the last checked step never saw is compared with origin staging (or its own HEAD, when HEAD adds no protected change, or this checkout's own local wiring), and every step is refused until it matches. An agent CLI (`claude`, `codex`) started in a worktree the guard has not checked is refused.
+- **Replace refs and grafts:** the guard's own git ignores both. A replace ref added, moved or removed, in a step or between steps, is held until the owner resets. `git replace` and any `refs/replace` ref in a command are denied. A graft file is a protected git-folder file, so a step that writes one has it put back.
+- **More kill forms:** `kill(-1)` or `kill(0)` (and `killpg`) in python, perl, node and ruby code, `pkill -U`, `--uid` and `--euid`, an empty or match-everything `-f` pattern, and xargs kill are denied.
+- **More folders the guard cannot work out:** `cd -`, `cd ~user`, `env -C $(...)`, `git -C`, `--git-dir` or `--work-tree` with `$`, and `GIT_DIR=$...` make a later git write in the same command refused.
 
 ## Quickstart
 

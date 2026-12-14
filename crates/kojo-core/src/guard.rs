@@ -1448,12 +1448,68 @@ fn kill_hits_group(argv: &[String]) -> bool {
         .any(|x| x.parse::<i64>().is_ok_and(|n| n <= 0))
 }
 
+/// The code an interpreter runs inline (round 32): python -c, perl, node and ruby -e.
+fn interp_code(c: &shell::SimpleCmd) -> Option<String> {
+    let name = c.name();
+    let flag = match name {
+        n if n.starts_with("python") => "-c",
+        "perl" | "node" | "ruby" | "nodejs" | "bun" | "deno" => "-e",
+        _ => return None,
+    };
+    let i = c.argv.iter().position(|w| {
+        w == flag
+            || (name != "node"
+                && w.starts_with('-')
+                && !w.starts_with("--")
+                && w.ends_with(&flag[1..]))
+            || (name == "node" && (w == "--eval" || w == "-p" || w == "--print"))
+    })?;
+    c.argv.get(i + 1).cloned()
+}
+
+/// Inline code that signals pid 0 or below: os.kill(-1, ...), os.killpg, process.kill(0),
+/// Process.kill(9, -1), perl kill 9, -1 (round 32).
+fn code_kills_group(code: &str) -> bool {
+    if code.contains("killpg") {
+        return true;
+    }
+    let mut from = 0;
+    while let Some(p) = code[from..].find("kill") {
+        let s = from + p + 4;
+        let tail: String = code[s..].chars().take(40).collect();
+        let args = tail.split([';', '\n', '}']).next().unwrap_or_default();
+        let words: Vec<&str> = args
+            .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '-' || ch == '$' || ch == '_'))
+            .filter(|w| !w.is_empty())
+            .collect();
+        if words
+            .iter()
+            .any(|w| w.starts_with("-$") || w.parse::<i64>().is_ok_and(|n| n <= 0))
+        {
+            return true;
+        }
+        from = s;
+    }
+    false
+}
+
 /// pkill or killall with -u (every process of a user) or a pattern that matches everything
 /// (round 31).
 fn kills_by_user_or_all(argv: &[String]) -> bool {
     let a: Vec<&str> = argv.iter().skip(1).map(String::as_str).collect();
+    // Round 32: an empty or match-everything -f pattern.
+    if a.iter().enumerate().any(|(i, w)| {
+        *w == "-f"
+            && a.get(i + 1)
+                .is_some_and(|p| p.is_empty() || p.chars().all(|ch| ".*+?^$|()[]{}".contains(ch)))
+    }) {
+        return true;
+    }
     a.iter().any(|w| {
         *w == "-u"
+            || *w == "-U"
+            || w.starts_with("--uid")
+            || w.starts_with("--euid")
             || w.starts_with("--user")
             || (w.starts_with('-') && !w.starts_with("--") && w.contains('u') && w.len() <= 3)
     }) || a
@@ -3565,6 +3621,35 @@ fn structured(cmd: &str, paths: &Paths, v: &mut Verdicts) {
                 "systemd-run --user starts a job outside this session that the guard never sees end; ask the owner".into(),
             )));
         }
+        // Round 32 (N2): replace refs change what a commit looks like to every git reader.
+        if name == "git" {
+            let sub = shell::git_call(&c.argv).sub;
+            if sub.as_deref() == Some("replace")
+                || c.argv.iter().any(|w| w.contains("refs/replace"))
+            {
+                v.add(Some((
+                    Permission::Deny,
+                    "git replace (and any refs/replace ref) changes what a commit looks like to git; ask the owner".into(),
+                )));
+            }
+        }
+        // Round 32 (low): kill fed by xargs gets pids the guard never sees.
+        if name == "kill" && fed_by_xargs {
+            v.add(Some((
+                Permission::Deny,
+                "xargs kill sends pids the guard cannot see (they could be 0 or -1); name the pids"
+                    .into(),
+            )));
+        }
+        // Round 32 (low): kill(-1) or kill(0) from interpreter code.
+        if let Some(code) = interp_code(&c) {
+            if code_kills_group(&code) {
+                v.add(Some((
+                    Permission::Deny,
+                    format!("{name} code that signals pid 0 or below (a whole group or every process); name the pids"),
+                )));
+            }
+        }
         if name == "kill" && kill_hits_group(&c.argv) {
             v.add(Some((
                 Permission::Deny,
@@ -4400,6 +4485,38 @@ mod tests {
             "kill -l",
             "kill -1",
             "pkill -f my-dev-server",
+        ] {
+            assert_ne!(cmd(c), Permission::Deny, "{c}");
+        }
+    }
+
+    #[test]
+    fn replace_refs_and_more_kill_forms_are_denied() {
+        for c in [
+            "git replace HEAD abc123",
+            "git update-ref refs/replace/abc def",
+            "git fetch origin 'refs/replace/*:refs/replace/*'",
+            "python3 -c 'import os; os.kill(-1, 9)'",
+            "python -c 'import os; os.kill(0, 15)'",
+            "python3 -c 'import os; os.killpg(1, 9)'",
+            "perl -e 'kill 9, -1'",
+            "node -e 'process.kill(-1)'",
+            "ruby -e 'Process.kill(9, -1)'",
+            "pkill -U 1000",
+            "pkill --uid=1000",
+            "pkill --euid 1000",
+            "pkill -f ''",
+            "pkill -f '.*'",
+            "echo 1 | xargs kill -9",
+            "timeout -s 9 1 kill -9 -1",
+        ] {
+            assert_eq!(cmd(c), Permission::Deny, "{c}");
+        }
+        for c in [
+            "python3 -c 'import os; os.kill(4242, 9)'",
+            "node -e 'process.kill(4242)'",
+            "pkill -f my-dev-server",
+            "git log",
         ] {
             assert_ne!(cmd(c), Permission::Deny, "{c}");
         }

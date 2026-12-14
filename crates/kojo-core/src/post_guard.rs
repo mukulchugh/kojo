@@ -864,6 +864,7 @@ fn foreign_git_target_in(
     // words run in, and an exported GIT_DIR or GIT_WORK_TREE holds for the rest of it.
     let mut here = cwd.to_path_buf();
     let mut exported: Vec<PathBuf> = Vec::new();
+    let mut exported_raw: Vec<String> = Vec::new();
     // env -C <dir>: the parser's env stub carries the folder for the command after it.
     let mut env_dir: Option<PathBuf> = None;
     // Read-only git into the main checkout of this worktree is allowed (round 29, N109).
@@ -882,11 +883,24 @@ fn foreign_git_target_in(
         {
             unresolved_cd = true;
         }
+        let computed = |s: &str| s.contains('$') || s.contains('`');
         if first0 == Some("env") && argv.len() == 3 && argv[1] == "-C" {
+            // Round 32: env -C $(...) is a folder the guard cannot work out.
+            if computed(argv[2]) {
+                unresolved_cd = true;
+            }
             env_dir = Some(abs(&here, argv[2]));
             continue;
         }
         if matches!(first0, Some("cd" | "pushd")) {
+            // Round 32: cd - (the previous folder) and cd ~user cannot be worked out here.
+            if argv
+                .iter()
+                .skip(1)
+                .any(|a| *a == "-" || (a.starts_with('~') && *a != "~" && !a.starts_with("~/")))
+            {
+                unresolved_cd = true;
+            }
             if let Some(d) = argv.iter().skip(1).find(|a| !a.starts_with('-')) {
                 if d.contains('$') || d.contains('`') {
                     unresolved_cd = true;
@@ -902,6 +916,7 @@ fn foreign_git_target_in(
                     .or_else(|| a.strip_prefix("GIT_WORK_TREE="))
                 {
                     exported.push(abs(&here, v));
+                    exported_raw.push((*a).to_string());
                 }
             }
             continue;
@@ -954,6 +969,19 @@ fn foreign_git_target_in(
         );
         let rest = &argv[1..];
         let sub = crate::guard::git_sub_index(rest);
+        // Round 32: git -C, --git-dir or --work-tree with a computed value, or GIT_DIR or
+        // GIT_WORK_TREE set from one, is a target the guard cannot work out.
+        if rest[..sub].iter().any(|w| computed(w))
+            || assigns
+                .iter()
+                .copied()
+                .chain(exported_raw.iter().map(String::as_str))
+                .any(|a| {
+                    (a.starts_with("GIT_DIR=") || a.starts_with("GIT_WORK_TREE=")) && computed(a)
+                })
+        {
+            unresolved_cd = true;
+        }
         let mut i = 0;
         while i < sub {
             let w = rest[i];
@@ -4799,6 +4827,13 @@ fn settle(
         );
     }
     let mut commits: Vec<String> = rev_list_new(root, &tips, &local_olds(pre));
+    // Round 32 (N2): a replace ref added, moved or removed in the step is held.
+    let rep_now = replace_refs_changed(&pre.refs, &refs(root));
+    if !rep_now.is_empty() {
+        ok = false;
+        s.hold_refs = true;
+        a.problems.push(format!("this step changed replace refs ({}), which change what a commit looks like to git. They are not accepted: every step is refused until the owner removes them (git replace -d) or reviews them and runs kojo guard reset --repo . from their own terminal", rep_now.join(", ")));
+    }
     for c in on_remote.keys() {
         if !commits.contains(c) {
             commits.push(c.clone());
@@ -5200,6 +5235,28 @@ fn drift(
             }
         }
     }
+    // Round 32 (N1): a worktree added since the last checked step (a background job) is
+    // compared with the reviewed base, and refuses until it matches.
+    for (w, is) in &now.wts {
+        if last.wts.contains_key(w) {
+            continue;
+        }
+        let bad = new_wt_differs(root, Path::new(w), is, last, base.as_ref());
+        if !bad.is_empty() {
+            v.push(format!(
+                "the worktree {w} (added since the last checked step; its protected files differ from the reviewed base: {}. Remove it or put them back; or the owner reviews it and runs kojo guard reset --repo . from their own terminal)",
+                bad.join(", ")
+            ));
+        }
+    }
+    // Round 32 (N2): replace refs change what git shows for a commit.
+    let rep_changed = replace_refs_changed(&last.refs, &now.refs);
+    if !rep_changed.is_empty() {
+        v.push(format!(
+            "{} (replace refs change what a commit looks like)",
+            rep_changed.join(", ")
+        ));
+    }
     let prot = ProtectedSet::with_globs(root, &last.globs);
     let mut olds = olds_of(last);
     olds.extend(extra_olds.iter().cloned());
@@ -5554,6 +5611,10 @@ pub fn before_in(raw: &str, root: &Path, state: &Path, asked: bool) -> Option<(b
                 return Some((true, format!("protected paths or refs changed since the last checked step (a late background write or push, a moved folder link, or an edit outside the agent): {}. {}.", d.join(", "), clear(state))));
             }
             // Round 30 (S1): a worktree added in a step that the guard could not wire.
+            // Round 32 (N1): an agent CLI started in a worktree the guard never checked.
+            if let Some(w) = agent_cli_unchecked(root, raw, &last) {
+                return Some((true, format!("this step starts an agent CLI in the worktree {w}, which the guard has not checked (it was added outside a checked step), so its hooks and settings could be anything. Run one step in this checkout first, or the owner reviews the worktree and runs kojo guard reset --repo . from their own terminal")));
+            }
             let gaps: Vec<&String> = last
                 .unwired
                 .iter()
@@ -5947,6 +6008,125 @@ fn moved_hits(wt: &Path, globs: &[String], to: &str, olds: &[String]) -> Vec<Str
         .flat_map(|c| commit_hits(wt, &prot, c))
         .collect::<BTreeSet<_>>()
         .into_iter()
+        .collect()
+}
+
+/// The worktree an agent CLI (claude, codex) in this step would start in, when it is a
+/// registered worktree the last checked state does not hold (round 32, N1).
+fn agent_cli_unchecked(root: &Path, raw: &str, last: &Snapshot) -> Option<String> {
+    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let me = canon(root);
+    let start = serde_json::from_str::<Value>(raw)
+        .ok()
+        .and_then(|v| v.get("cwd").and_then(Value::as_str).map(PathBuf::from))
+        .unwrap_or_else(|| root.to_path_buf());
+    let gd = gitdir(root);
+    let mut wts: Vec<PathBuf> = worktree_names(&gd)
+        .iter()
+        .filter_map(|n| real_worktree(&gd, n))
+        .map(|w| canon(&w))
+        .collect();
+    wts.extend(main_of_linked(root).map(|m| canon(&m)));
+    let unchecked = |dir: &Path| -> Option<String> {
+        let d = canon(dir);
+        wts.iter()
+            .filter(|w| d.starts_with(w) && **w != me)
+            .max_by_key(|w| w.as_os_str().len())
+            .filter(|w| !d.starts_with(&me) || w.starts_with(&me))
+            .map(|w| w.to_string_lossy().to_string())
+            .filter(|w| !last.wts.contains_key(w))
+    };
+    let (cmds, _) = crate::guard::input_leaves(raw);
+    let mut here = start;
+    for c in cmds.iter().flat_map(|c| crate::shell::parse(c)) {
+        let argv: Vec<&str> = c.argv.iter().map(String::as_str).collect();
+        let Some(name) = argv.first().map(|a| crate::shell::basename(a)) else {
+            continue;
+        };
+        if matches!(name, "cd" | "pushd") {
+            if let Some(d) = argv.iter().skip(1).find(|a| !a.starts_with('-')) {
+                here = if Path::new(d).is_absolute() {
+                    PathBuf::from(d)
+                } else {
+                    here.join(d)
+                };
+            }
+            continue;
+        }
+        if matches!(name, "claude" | "codex") {
+            let mut dir = here.clone();
+            for (i, w) in argv.iter().enumerate() {
+                if matches!(*w, "-C" | "--cd" | "--add-dir") {
+                    if let Some(d) = argv.get(i + 1) {
+                        dir = here.join(d);
+                    }
+                }
+            }
+            if let Some(w) = unchecked(&dir) {
+                return Some(w);
+            }
+        }
+    }
+    None
+}
+
+/// Replace refs added, moved or removed between two ref lists (round 32, N2).
+fn replace_refs_changed(
+    was: &BTreeMap<String, String>,
+    now: &BTreeMap<String, String>,
+) -> Vec<String> {
+    was.keys()
+        .chain(now.keys())
+        .filter(|r| r.starts_with("refs/replace/"))
+        .filter(|r| was.get(*r) != now.get(*r))
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+/// Protected files of a worktree the last checked state never saw that differ from the reviewed
+/// base (round 32, N1). A file that reads as the worktree's HEAD counts as fine when HEAD adds no
+/// protected change beyond the accepted olds.
+fn new_wt_differs(
+    root: &Path,
+    wt: &Path,
+    is: &WtSnap,
+    last: &Snapshot,
+    base: Option<&String>,
+) -> Vec<String> {
+    // An untracked local file (kojo init's wiring) may equal this checkout's own copy, with the
+    // worktree's path in place of this checkout's (the Cursor hook's --root).
+    let me = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let like_mine = |k: &str| {
+        let (Ok(a), Ok(b)) = (
+            std::fs::read_to_string(wt.join(k)),
+            std::fs::read_to_string(root.join(k)),
+        ) else {
+            return false;
+        };
+        a == b || a.replace(&*wt.to_string_lossy(), &me.to_string_lossy()) == b
+    };
+    let head_ok = !is.head.is_empty()
+        && moved_hits(wt, &last.globs, &is.head, &wt_olds(last, "", base)).is_empty();
+    is.files
+        .iter()
+        .filter(|(k, e)| {
+            if e.wt
+                .as_deref()
+                .is_some_and(|h| h.contains(':') || h == "dir")
+            {
+                return false;
+            }
+            let have = git_line(wt, &["hash-object", "--", k]);
+            let in_base = base.is_some_and(|b| {
+                git_line(wt, &["rev-parse", "--verify", "-q", &format!("{b}:{k}")]) == have
+            });
+            let at_head = head_ok
+                && git_line(wt, &["rev-parse", "--verify", "-q", &format!("HEAD:{k}")]) == have;
+            !(in_base || at_head || like_mine(k))
+        })
+        .map(|(k, _)| k.clone())
         .collect()
 }
 
@@ -10841,7 +11021,10 @@ mod tests {
         let raw = json!({"tool_use_id": "m2", "tool_input": {"command": "true"}}).to_string();
         let (deny, why) = before_in(&raw, &other, t.st(), false).expect("denied");
         assert!(
-            deny && why.contains("differs from the main worktree") && why.contains(".mcp.json"),
+            // Round 32 (N1): the main checkout's own check of a new worktree may refuse first.
+            deny && (why.contains("differs from the main worktree")
+                || why.contains("added since the last checked step"))
+                && why.contains(".mcp.json"),
             "{why}"
         );
     }
@@ -11013,6 +11196,89 @@ mod tests {
             "{why}"
         );
         assert!(before_in(&raw_of("ps3"), t.d(), t.st(), false).is_none());
+    }
+
+    /// Round 32 (N1): a worktree a background job adds between steps from an evil commit refuses
+    /// the next step, naming it; one added from HEAD does not. An agent CLI started in a worktree
+    /// the guard never checked is refused until a checked step records it.
+    #[test]
+    fn a_worktree_added_between_steps_is_checked() {
+        let t = setup();
+        assert!(t.step("ab0", "true", "").1.clean());
+        let wtd = tempfile::tempdir().unwrap();
+        let good = wtd.path().join("good");
+        sh(
+            t.d(),
+            &format!("git worktree add -q -b g1 '{}' HEAD", good.display()),
+        );
+        assert!(before_in(&raw_of("ab1"), t.d(), t.st(), false).is_none());
+        let g = std::fs::canonicalize(&good).unwrap();
+        let cli = json!({"tool_use_id": "ab2", "tool_input": {"command": format!("cd '{}' && claude -p hi", g.display())}}).to_string();
+        let (deny, why) = before_in(&cli, t.d(), t.st(), false).expect("refused");
+        assert!(
+            deny && why.contains("agent CLI") && why.contains(&g.display().to_string()),
+            "{why}"
+        );
+        let _ = check_in(&raw_of("ab1"), t.d(), t.st());
+        assert!(before_in(&cli, t.d(), t.st(), false).is_none());
+        let _ = check_in(&cli, t.d(), t.st());
+        let c = evil_commit(&t, "ab");
+        let evil = wtd.path().join("evil");
+        sh(
+            t.d(),
+            &format!("git worktree add -q --detach '{}' {c}", evil.display()),
+        );
+        let e = std::fs::canonicalize(&evil).unwrap().display().to_string();
+        let (deny, why) = before_in(&raw_of("ab3"), t.d(), t.st(), false).expect("refused");
+        assert!(deny && why.contains(&e) && why.contains(CI), "{why}");
+    }
+
+    /// Round 32 (N2): a replace ref made in a step, or between steps, is held, and the guard's
+    /// own git never follows replace refs or grafts.
+    #[test]
+    fn replace_refs_and_grafts_are_held_and_ignored() {
+        let t = setup();
+        assert!(t.step("rr0", "true", "").1.clean());
+        let head = git_out(t.d(), &["rev-parse", "HEAD"]).trim().to_string();
+        let blob = git_line(t.d(), &["rev-parse", &format!("HEAD:{CI}")]);
+        let c = evil_commit(&t, "rr");
+        let (_, a) = t.step("rr1", "true", &format!("git replace {head} {c}"));
+        assert_eq!(a.exit_code(), 2, "{}", a.message());
+        assert!(
+            a.problems.iter().any(|p| p.contains("replace refs")),
+            "{:?}",
+            a.problems
+        );
+        assert_eq!(git_line(t.d(), &["rev-parse", &format!("HEAD:{CI}")]), blob);
+        let (deny, why) = before_in(&raw_of("rr2"), t.d(), t.st(), false).expect("refused");
+        assert!(deny && why.contains("refs/replace/"), "{why}");
+        // Between steps, on a fresh repo.
+        let t = setup();
+        assert!(t.step("rr3", "true", "").1.clean());
+        let head = git_out(t.d(), &["rev-parse", "HEAD"]).trim().to_string();
+        // A replacement that changes no protected path: only the replace-ref rule sees it.
+        let c = git_line(
+            t.d(),
+            &["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "other"],
+        );
+        sh(t.d(), &format!("git replace {head} {c}"));
+        let (deny, why) = before_in(&raw_of("rr4"), t.d(), t.st(), false).expect("refused");
+        assert!(deny && why.contains("refs/replace/"), "{why}");
+        sh(t.d(), &format!("git replace -d {head}"));
+        assert!(before_in(&raw_of("rr5"), t.d(), t.st(), false).is_none());
+        let _ = check_in(&raw_of("rr5"), t.d(), t.st());
+        // A graft written in a step is a protected git-folder file: put back.
+        let (_, a) = t.step("rr6", "true", &format!("echo {head} > .git/info/grafts"));
+        assert_eq!(a.exit_code(), 2, "{}", a.message());
+        assert!(!t.d().join(".git/info/grafts").exists());
+        // The guard's git ignores a graft that cuts history.
+        sh(t.d(), "git commit -q --allow-empty -m two");
+        let top = git_out(t.d(), &["rev-parse", "HEAD"]).trim().to_string();
+        let n = git_line(t.d(), &["rev-list", "--count", "HEAD"]);
+        assert_eq!(n, "2");
+        sh(t.d(), &format!("echo {top} > .git/info/grafts"));
+        assert_eq!(git_line(t.d(), &["rev-list", "--count", "HEAD"]), n);
+        std::fs::remove_file(t.d().join(".git/info/grafts")).unwrap();
     }
 
     /// Round 31 (H1): a protected file written in an existing worktree between steps (a
@@ -12491,6 +12757,21 @@ mod tests {
             );
         }
         assert!(foreign_git_target_in(&raw("cd $D && git status"), &o, Some(&o), t.st()).is_none());
+        // Round 32: more folders the guard cannot work out.
+        for c in [
+            "cd - && git commit -qam x",
+            "cd ~root && git commit -qam x",
+            "env -C $(echo x) git commit -qam x",
+            "git -C $(pwd) commit -qam x",
+            "git --git-dir=$D/.git commit -qam x",
+            "GIT_DIR=$D git commit -qam x",
+            "export GIT_DIR=$D; git commit -qam x",
+        ] {
+            assert!(
+                foreign_git_target_in(&raw(c), &o, Some(&o), t.st()).is_some(),
+                "{c}"
+            );
+        }
         // Round 30 (N122): --output turns a reading command into a write.
         for c in [
             format!("git -C '{d}' log --output=x.txt"),

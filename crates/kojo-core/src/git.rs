@@ -145,7 +145,10 @@ fn ssh_command() -> String {
 pub fn command(root: Option<&Path>) -> Command {
     count_spawn();
     let mut c = Command::new(git_program());
-    c.env("GIT_CONFIG_NOSYSTEM", "1")
+    // Round 32 (N2): replace refs and grafts never change what the guard reads.
+    c.env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_GRAFT_FILE", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_ASKPASS", "true")

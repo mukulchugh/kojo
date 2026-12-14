@@ -1524,9 +1524,16 @@ fn reset_took(
     if prev.is_none() {
         // Nothing to compare: every protected commit beyond the reviewed base is listed. With no
         // remote base (a repo with no origin) the owner starting the guard is the review.
-        olds = trusted_base(&now.remotes, &RemoteMap::default())
-            .into_iter()
-            .collect();
+        // Round 37 (N201-E): a blind reset (no record to compare with: a first start, or the state
+        // folder, marker and shared list all deleted) never takes live origin staging as the
+        // reviewed base: every protected commit on it is named.
+        olds = if full {
+            Vec::new()
+        } else {
+            trusted_base(&now.remotes, &RemoteMap::default())
+                .into_iter()
+                .collect()
+        };
         if !olds.is_empty() || full {
             new_tips.extend(local_olds(now));
         }
@@ -1563,9 +1570,17 @@ fn reset_took(
             out.push(format!("commit {} cannot be read here", short(c)));
         }
     }
+    // Round 37 (N201-E): at most 40 commits are named, then a count.
+    let mut more = 0usize;
+    let mut named = 0usize;
     for c in rev_list_new(root, &new_tips, &olds) {
         let hits = commit_hits(root, &prot, &c);
         if !hits.is_empty() {
+            if named >= 40 {
+                more += 1;
+                continue;
+            }
+            named += 1;
             let who = git_line(root, &["log", "-1", "--format=%an", &c]);
             out.push(format!(
                 "commit {} by {who}: {}",
@@ -1573,6 +1588,9 @@ fn reset_took(
                 hits.join(", ")
             ));
         }
+    }
+    if more > 0 {
+        out.push(format!("and {more} more protected commits"));
     }
     if prev.is_none() {
         // Round 35 (NEW-5): every protected repo file compared with HEAD by blob, ignored files
@@ -1815,10 +1833,14 @@ fn verify_staging(state: &Path, root: &Path, sha: &str) -> Result<(Vec<String>, 
             &live[..12]
         ));
     }
-    let last = read_signed(state, &d.join("last.json"))
-        .ok()
-        .flatten()
-        .unwrap_or_default();
+    let last_rec = read_signed(state, &d.join("last.json")).ok().flatten();
+    // Round 37 (N201-E): with no readable checked record (the state folder was wiped), or only a
+    // blind reset since, an accept cannot tell an agent's staging push from the owner's.
+    let conf_rec = read_signed(state, &d.join(CONFIRMED)).ok().flatten();
+    if conf_rec.is_none() && last_rec.as_ref().is_none_or(|l| l.owner_reset) {
+        return Err(format!("{}, so an agent's push to origin staging cannot be told from the owner's; nothing written. FIX: run kojo guard reset --repo . (plain) from your own terminal, let one checked step run (its ask names the protected commits on staging), then accept again", if last_rec.is_none() { "the guard has no readable confirmed.json or last.json for this checkout (the state folder was deleted or never started)" } else { "no checked step has run since the last owner reset and there is no confirmed record (the state folder may have been deleted)" }));
+    }
+    let last = last_rec.unwrap_or_default();
     let was: Vec<String> = trusted_base(&last.remotes, &RemoteMap::default())
         .into_iter()
         .collect();
@@ -1839,7 +1861,8 @@ fn verify_staging(state: &Path, root: &Path, sha: &str) -> Result<(Vec<String>, 
             }
         }
     }
-    if claimed && !shared_ok(root, state) {
+    // Round 37 (N201-E): a list that is there but not signed by this guard is altered.
+    if (claimed || shared_pushed_file(root).exists()) && !shared_ok(root, state) {
         return Err(format!("the shared list of commits agent steps pushed ({}) is missing or altered while a checkout's record says it was made, so a staging move cannot be checked; nothing written. FIX: run kojo guard reset --repo . (plain) first, then accept again", shared_pushed_file(root).display()));
     }
     if conf.is_none() && !shared_pushed_file(root).is_file() && marker_used(root) {
@@ -7133,7 +7156,7 @@ pub fn before_in(raw: &str, root: &Path, state: &Path, asked: bool) -> Option<(b
             let mut script_ask = None;
             if let Some((deny, w)) = agent_cli_unchecked(root, raw, &last) {
                 if !deny {
-                    script_ask = Some(format!("this step runs a script or package runner (node, bun, deno, python, npx, npm, pnpm, yarn or make) in {w}, a worktree the guard has not checked, so it needs the owner's yes. Run one step in that checkout first, or the owner reviews it and runs kojo guard reset --repo . from their own terminal"));
+                    script_ask = Some(format!("this step runs a script or package runner (node, bun, deno, python, npx, npm, pnpm, yarn, make, sh or bash with a file, cargo run or uv run) in {w}, a worktree the guard has not checked, so it needs the owner's yes. Run one step in that checkout first, or the owner reviews it and runs kojo guard reset --repo . from their own terminal"));
                 } else {
                     return Some((true, format!("this step starts an agent CLI in the worktree {w}, which the guard has not checked (it was added outside a checked step), so its hooks and settings could be anything. Run one step in this checkout first, or the owner reviews the worktree and runs kojo guard reset --repo . from their own terminal")));
                 }
@@ -7289,7 +7312,8 @@ pub fn before_in(raw: &str, root: &Path, state: &Path, asked: bool) -> Option<(b
                 }
             }
             // Round 36 (N210): once made, the shared list of step pushes must stay.
-            if last.shared_list && !shared_ok(root, state) {
+            // Round 37 (N201-E): one that is there but not signed by this guard counts as altered.
+            if (last.shared_list || shared_pushed_file(root).exists()) && !shared_ok(root, state) {
                 return Some((true, format!("the shared list of commits agent steps pushed ({}) is missing or altered, so a staging move by an agent step could later be accepted. Every step is refused until the owner runs kojo guard reset --repo . from his own terminal", shared_pushed_file(root).display())));
             }
             let mut also = Vec::new();
@@ -7964,7 +7988,8 @@ fn agent_cli_unchecked(root: &Path, raw: &str, last: &Snapshot) -> Option<(bool,
         }
         // Round 35 (L1b): node, bun or deno running a script in an unchecked worktree asks.
         // Round 36 (L1b): python, npx, npm, pnpm, yarn and make too.
-        let script = matches!(
+        // Round 37 (L1b): sh or bash running a file, cargo run and uv run too.
+        let script = (matches!(
             name,
             "node"
                 | "bun"
@@ -7976,18 +8001,47 @@ fn agent_cli_unchecked(root: &Path, raw: &str, last: &Snapshot) -> Option<(bool,
                 | "pnpm"
                 | "yarn"
                 | "make"
+                | "sh"
+                | "bash"
         ) && (matches!(name, "make" | "yarn")
-            || argv.iter().skip(1).any(|a| !a.starts_with('-')));
+            || argv.iter().skip(1).any(|a| !a.starts_with('-'))))
+            || (matches!(name, "cargo" | "uv") && argv.get(1) == Some(&"run"));
+        // Round 37 (L1b): the runner's own folder options (make -C, npm --prefix, pnpm --dir).
+        let mut run_dirs: Vec<String> = Vec::new();
+        for (i, w) in argv.iter().enumerate().skip(1) {
+            for o in [
+                "--prefix",
+                "--dir",
+                "--cwd",
+                "--directory",
+                "--manifest-path",
+            ] {
+                if let Some(v) = w.strip_prefix(&format!("{o}=")) {
+                    run_dirs.push(v.to_string());
+                } else if *w == o {
+                    run_dirs.extend(argv.get(i + 1).map(|v| v.to_string()));
+                }
+            }
+            if *w == "-C" {
+                run_dirs.extend(argv.get(i + 1).map(|v| v.to_string()));
+            } else if w.starts_with("-C") && w.len() > 2 && name == "make" {
+                run_dirs.push(w[2..].to_string());
+            }
+        }
         if script && ask.is_none() {
             if unknown && any_unchecked() {
                 ask = Some(LOST.to_string());
+            } else if run_dirs.iter().any(|d| computed(d)) && any_unchecked() {
+                ask = Some(LOST.to_string());
             } else {
-                ask = unchecked(&here).or_else(|| {
-                    env_dirs
-                        .iter()
-                        .filter(|d| !computed(d))
-                        .find_map(|d| unchecked(&here.join(d)))
-                });
+                ask = unchecked(&here)
+                    .or_else(|| {
+                        env_dirs
+                            .iter()
+                            .filter(|d| !computed(d))
+                            .find_map(|d| unchecked(&here.join(d)))
+                    })
+                    .or_else(|| run_dirs.iter().find_map(|d| unchecked(&here.join(d))));
             }
         }
     }
@@ -15481,6 +15535,58 @@ mod tests {
         );
     }
 
+    /// Round 37 (N201-E): an agent's CI commit on origin staging, then the state folder wiped
+    /// (alone, or with the marker and the shared list): accept refuses, and a plain reset's
+    /// first step names the commit.
+    #[test]
+    fn a_wiped_state_never_takes_an_agents_staging_push() {
+        for also in [false, true] {
+            let t = setup();
+            assert!(t.step("ws0", "true", "").1.clean());
+            let c = evil_commit(&t, "ws");
+            let p = t.st().join("push.sh");
+            std::fs::write(&p, format!("git push -q origin {c}:refs/heads/staging\n")).unwrap();
+            let (_, a) = t.step("ws1", "bash push.sh", &format!("bash '{}'", p.display()));
+            assert_eq!(a.exit_code(), 2, "{}", a.message());
+            sh(t.d(), "git fetch -q origin");
+            let dir = repo_dir(t.st(), t.d());
+            std::fs::remove_dir_all(&dir).unwrap();
+            if also {
+                let _ = std::fs::remove_file(outside_marker(t.d()));
+                let _ = std::fs::remove_file(shared_pushed_file(t.d()));
+            }
+            let e = staging_to_accept(t.st(), t.d(), &c).unwrap_err();
+            assert!(
+                e.contains("no readable confirmed.json or last.json") || e.contains("altered"),
+                "{also}: {e}"
+            );
+            assert_eq!(reset_repo(t.st(), t.d()), Ok(true));
+            let e = staging_to_accept(t.st(), t.d(), &c).unwrap_err();
+            assert!(
+                e.contains("no checked step has run") || e.contains("altered"),
+                "{also}: {e}"
+            );
+            let (_, why) =
+                before_in(&raw_of("ws2"), t.d(), t.st(), false).expect("refused or asked");
+            assert!(why.contains(&c[..12]), "{also}: {why}");
+        }
+    }
+
+    /// Round 37 (N201-E): a shared list that is there but not signed by this guard is altered.
+    #[test]
+    fn an_unsigned_shared_list_is_altered() {
+        let t = setup();
+        assert!(t.step("ul0", "true", "").1.clean());
+        let mut last = read_signed(t.st(), &repo_dir(t.st(), t.d()).join("last.json"))
+            .unwrap()
+            .unwrap();
+        last.shared_list = false;
+        write_last(t.st(), &repo_dir(t.st(), t.d()), &last).unwrap();
+        std::fs::write(shared_pushed_file(t.d()), "{}").unwrap();
+        let (deny, why) = before_in(&raw_of("ul1"), t.d(), t.st(), false).expect("refused");
+        assert!(deny && why.contains("missing or altered"), "{why}");
+    }
+
     /// Round 36 (N194): the record is written under an exclusive lock and read under a shared
     /// one, so a reader never sees half a write.
     #[test]
@@ -15811,7 +15917,8 @@ mod tests {
         assert!(e.contains("missing or altered"), "{e}");
         std::fs::remove_file(dir.join(CONFIRMED)).unwrap();
         let e = staging_to_accept(t.st(), t.d(), &c).unwrap_err();
-        assert!(e.contains("both missing"), "{e}");
+        // Round 37 (N201-E): with no readable record at all, the earlier refusal names that.
+        assert!(e.contains("no readable confirmed.json or last.json"), "{e}");
     }
 
     /// Round 35 (N201): a staging push from a worktree's step is refused from the main checkout
@@ -15986,6 +16093,17 @@ mod tests {
             format!("cd '{w}' && yarn"),
             format!("cd '{w}' && make"),
             format!("env -C '{w}' node x.js"),
+            // Round 37 (L1b): the runner's folder options, sh or bash with a file, cargo and uv run.
+            format!("make -C '{w}'"),
+            format!("make -C'{w}' all"),
+            format!("npm --prefix '{w}' test"),
+            format!("npm --prefix='{w}' test"),
+            format!("pnpm --dir '{w}' build"),
+            format!("pnpm -C '{w}' build"),
+            format!("cd '{w}' && sh x.sh"),
+            format!("cd '{w}' && bash x.sh"),
+            format!("cd '{w}' && cargo run"),
+            format!("cd '{w}' && uv run x.py"),
         ]
         .iter()
         .enumerate()

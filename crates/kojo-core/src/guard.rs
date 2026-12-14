@@ -3198,6 +3198,8 @@ fn touches_guard_state(text: &str) -> bool {
         "kojo-guard-seen",
         // Round 36 (N201-D): the shared list of commits agent steps pushed.
         "kojo-step-pushed",
+        // Round 37: the signed note of the last accept.
+        "kojo-accepted",
     ]
     .iter()
     .any(|m| t.contains(m))
@@ -7134,6 +7136,8 @@ mod tests {
             "KOJO_STATE_DIR=/tmp/x true",
             "rm .git/kojo-guard-seen",
             "rm .git/kojo-step-pushed.json",
+            "rm -f .git/kojo-accepted.json",
+            "cp x \"$(git rev-parse --git-common-dir)/kojo-accepted.json\"",
             ": > \"$(git rev-parse --git-common-dir)/kojo-step-pushed.json\"",
             "rm -f \"$(git rev-parse --git-common-dir)/kojo-guard-seen\"",
             "truncate -s0 .git/kojo-guard-seen",

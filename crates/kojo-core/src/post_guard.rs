@@ -150,6 +150,15 @@ struct Snapshot {
     /// then on a missing or altered list refuses every step and every accept.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     shared_list: bool,
+    /// Round 37 (N221): the count and hash of the full step-pushed list when this record was
+    /// written (the record's own step_pushed holds that full list).
+    #[serde(default, skip_serializing_if = "usize_zero")]
+    shared_n: usize,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    shared_hash: String,
+    /// Round 37: this blind reset came right after another reset, with no step between.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    back_to_back: bool,
     /// Round 36 (N213): the one-time numbers of --accept-staging runs this checkout has seen.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     accepts_seen: Vec<String>,
@@ -505,7 +514,7 @@ fn marker_sha(root: &Path) -> String {
 fn marker_core_sha(m: &str) -> String {
     let core: String = m
         .lines()
-        .filter(|l| !l.starts_with("rec ") && !l.starts_with("mac "))
+        .filter(|l| !l.starts_with("rec ") && !l.starts_with("mac ") && !l.starts_with("pushed "))
         .map(|l| format!("{l}\n"))
         .collect();
     hex::encode(Sha256::digest(core.as_bytes()))
@@ -1714,6 +1723,8 @@ fn used_resets(root: &Path, state: &Path) -> Vec<String> {
 }
 
 fn use_reset(root: &Path, state: &Path, nonce: &str) {
+    // Round 37 (N194): under the record's exclusive lock.
+    let _lk = record_lock(&repo_dir(state, root), true);
     let mut body = match marker_state(root, state) {
         Marker::Ok(b) => b,
         _ => "seen\n".to_string(),
@@ -1764,6 +1775,109 @@ fn shared_pushed(root: &Path, state: &Path) -> Vec<String> {
 /// Round 36 (N210): the list is signed and readable.
 fn shared_ok(root: &Path, state: &Path) -> bool {
     matches!(read_signed(state, &shared_pushed_file(root)), Ok(Some(_)))
+}
+
+fn usize_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+/// Round 37 (N221): the "pushed <sha>" lines of a marker text.
+fn pushed_lines(m: &str) -> Vec<String> {
+    m.lines()
+        .filter_map(|l| l.strip_prefix("pushed "))
+        .filter(|s| matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(str::to_string)
+        .collect()
+}
+
+fn list_hash(l: &[String]) -> String {
+    hex::encode(Sha256::digest(l.join("\n").as_bytes()))
+}
+
+/// Round 37 (N221): adds "pushed" lines to the main checkout's signed git-folder marker (a reset
+/// never drops them), under the main record's lock. An unsigned or missing marker is left alone.
+fn add_marker_pushed(root: &Path, state: &Path, add: &[String]) {
+    let m = main_of_linked(root).unwrap_or_else(|| root.to_path_buf());
+    let _lk = record_lock(&repo_dir(state, &m), true);
+    let Marker::Ok(mut body) = marker_state(&m, state) else {
+        return;
+    };
+    let have = pushed_lines(&body);
+    let mut changed = false;
+    for c in add {
+        if !have.contains(c) && matches!(c.len(), 40 | 64) {
+            body.push_str(&format!("pushed {c}\n"));
+            changed = true;
+        }
+    }
+    if changed {
+        let _ = write_signed_marker(&m, state, &body);
+    }
+}
+
+/// Round 37 (N221): every commit an agent step pushed, from `own`, the shared file, the main
+/// marker's lines (signed or not: a line only refuses more) and every checkout's signed records.
+fn union_step_pushed(root: &Path, state: &Path, own: &[String]) -> Vec<String> {
+    let mut u: BTreeSet<String> = own.iter().cloned().collect();
+    u.extend(shared_pushed(root, state));
+    if let Ok(t) = std::fs::read_to_string(gitdir(root).join("kojo-guard-seen")) {
+        u.extend(pushed_lines(&t));
+    }
+    for w in checkouts(root) {
+        let wd = repo_dir(state, &w);
+        for f in ["last.json", CONFIRMED] {
+            if let Some(r) = read_signed(state, &wd.join(f)).ok().flatten() {
+                u.extend(r.step_pushed);
+            }
+        }
+    }
+    u.into_iter().collect()
+}
+
+/// Round 37 (N221): a list shorter than, or at the same count different from, what a signed
+/// record saw.
+fn list_rolled_back(root: &Path, state: &Path, u: &[String]) -> Option<String> {
+    let h = list_hash(u);
+    for w in checkouts(root) {
+        let wd = repo_dir(state, &w);
+        for f in ["last.json", CONFIRMED] {
+            let Some(r) = read_signed(state, &wd.join(f)).ok().flatten() else {
+                continue;
+            };
+            if r.shared_n > u.len() {
+                return Some(format!("a signed record ({}) saw {} commits agent steps pushed, but only {} are listed now", wd.join(f).display(), r.shared_n, u.len()));
+            }
+            if r.shared_n > 0
+                && r.shared_n == u.len()
+                && !r.shared_hash.is_empty()
+                && r.shared_hash != h
+            {
+                return Some(format!(
+                    "a signed record ({}) saw a different list of {} commits agent steps pushed",
+                    wd.join(f).display(),
+                    r.shared_n
+                ));
+            }
+        }
+    }
+    None
+}
+
+/// Round 37 (N221): a checkout with a git-folder marker but no readable record.
+fn checkout_record_missing(root: &Path, state: &Path) -> Option<String> {
+    for w in checkouts(root) {
+        if std::fs::symlink_metadata(outside_marker(&w)).is_err() {
+            continue;
+        }
+        let wd = repo_dir(state, &w);
+        let any = ["last.json", CONFIRMED]
+            .iter()
+            .any(|f| matches!(read_signed(state, &wd.join(f)), Ok(Some(_))));
+        if !any {
+            return Some(format!("the guard's record for the checkout {} is missing, so the commits its steps pushed cannot be read; nothing written", w.display()));
+        }
+    }
+    None
 }
 
 /// Round 36 (N210): every checkout of the repo (the main one and each real worktree).
@@ -1863,8 +1977,20 @@ fn verify_staging(state: &Path, root: &Path, sha: &str) -> Result<(Vec<String>, 
     }
     // Round 37 (N201-E): a list that is there but not signed by this guard is altered.
     if (claimed || shared_pushed_file(root).exists()) && !shared_ok(root, state) {
-        return Err(format!("the shared list of commits agent steps pushed ({}) is missing or altered while a checkout's record says it was made, so a staging move cannot be checked; nothing written. FIX: run kojo guard reset --repo . (plain) first, then accept again", shared_pushed_file(root).display()));
+        return Err(format!("the shared list of commits agent steps pushed ({}) is missing or altered while a checkout's record says it was made, so a staging move cannot be checked; nothing written. The owner checks origin staging for agent pushes himself", shared_pushed_file(root).display()));
     }
+    // Round 37 (N221): every checkout's record must be readable, and the union of every list
+    // must not be shorter than, or differ from, what a signed record saw.
+    if let Some(m) = checkout_record_missing(root, state) {
+        return Err(m);
+    }
+    let u = union_step_pushed(root, state, &last.step_pushed);
+    if let Some(m) = list_rolled_back(root, state, &u) {
+        return Err(format!(
+            "{m}, so a list put back could hide an agent's push; nothing written"
+        ));
+    }
+    shared.extend(u);
     if conf.is_none() && !shared_pushed_file(root).is_file() && marker_used(root) {
         return Err("the guard's signed lists of commits agent steps pushed (confirmed.json and kojo-step-pushed.json) are both missing in a repo that was already started, so a staging move cannot be checked; nothing written. FIX: run kojo guard reset --repo . (plain), let one checked step run, then accept again".into());
     }
@@ -1913,7 +2039,7 @@ pub fn reset_repo_accepting(
             ));
         }
     }
-    refuse_reset_in_step(state, &d)?;
+    refuse_reset_in_step(state, &d, Some(root))?;
     // Round 34 (N180c): the sha verify_staging checked, never a second ls-remote.
     let accepted = match accept {
         Some(sha) => Some(verify_staging(state, root, sha)?.1),
@@ -1933,13 +2059,19 @@ pub fn reset_repo_accepting(
     // The marker is written first, so the record holds its hash (N70).
     if gitdir(root).is_dir() {
         let mut body = "seen\n".to_string();
-        for l in read_marker(root).unwrap_or_default().lines() {
+        let old = read_marker(root).unwrap_or_default();
+        for l in old.lines() {
             if let Some(n) = l.strip_prefix("used ") {
                 if !n.is_empty() && n.len() <= 64 && n.bytes().all(|b| b.is_ascii_hexdigit()) {
                     body.push_str(&format!("used {n}\n"));
                 }
             }
         }
+        // Round 37 (N221): the pushed lines are never dropped.
+        for p in pushed_lines(&old) {
+            body.push_str(&format!("pushed {p}\n"));
+        }
+        let _lk = record_lock(&d, true);
         write_signed_marker(root, state, &body)?;
     }
     // Round 36 (NEW-6): no readable confirmed record is blind whatever the marker says (a deleted
@@ -2051,12 +2183,24 @@ fn write_owner_reset_full(
         .filter(|w| procs::alive(w.0, w.1).is_some())
         .collect();
     let mut shared_list = false;
+    let mut accept_took: Vec<String> = Vec::new();
     if let Some(r) = root {
+        // Round 37 (N221): rebuilt from the union, never from empty.
+        base.step_pushed = union_step_pushed(r, state, &base.step_pushed);
         add_shared_pushed(r, state, &base.step_pushed, true, true);
+        add_marker_pushed(r, state, &base.step_pushed);
+        base.shared_n = base.step_pushed.len();
+        base.shared_hash = list_hash(&base.step_pushed);
         shared_list = shared_ok(r, state);
         if let Some(a) = accept {
-            let was: Vec<String> = prev
-                .and_then(|p| trusted_base(&p.remotes, &RemoteMap::default()))
+            // Round 37 (N223): named against the last accepted base (a step's own record may
+            // already hold the moved staging), so the accepting checkout asks with them.
+            let was: Vec<String> = read_signed(state, &accepted_file(r))
+                .ok()
+                .flatten()
+                .map(|n| n.owner_base)
+                .filter(|b| !b.is_empty())
+                .or_else(|| prev.and_then(|p| trusted_base(&p.remotes, &RemoteMap::default())))
                 .into_iter()
                 .collect();
             let prot = ProtectedSet::with_globs(r, &base.globs);
@@ -2066,10 +2210,12 @@ fn write_owner_reset_full(
                 .map(|c| format!("commit {}", &c[..c.len().min(12)]))
                 .collect();
             let n = random_hex();
+            accept_took = took.iter().map(|t| format!("accepted {t}")).collect();
             let note = Snapshot {
                 version: SNAPSHOT_VERSION,
                 reset_nonce: n.clone(),
                 reset_took: took,
+                owner_base: a.to_string(),
                 ..Snapshot::default()
             };
             if write_signed(state, &accepted_file(r), &note).is_ok() {
@@ -2090,9 +2236,11 @@ fn write_owner_reset_full(
     } else {
         reset_nonce.clone()
     };
-    let reset_took = root
+    let mut reset_took = root
         .map(|r| reset_took(r, diff, &base, accept, blind))
         .unwrap_or_default();
+    reset_took.extend(accept_took);
+    let back_to_back = deny_once && prev.is_some_and(|p| p.owner_reset);
     let rec = Snapshot {
         version: SNAPSHOT_VERSION,
         staging_pending,
@@ -2107,6 +2255,7 @@ fn write_owner_reset_full(
         shared_list,
         accepts_seen,
         watch,
+        back_to_back,
         ..base
     };
     write_last(state, dir, &rec)
@@ -2141,7 +2290,7 @@ pub fn reset_all(state: &Path) -> Result<usize, String> {
     dirs.sort();
     dirs.dedup();
     for p in &dirs {
-        refuse_reset_in_step(state, p)?;
+        refuse_reset_in_step(state, p, None)?;
     }
     for p in dirs {
         // Round 28: the repo path from the old signed record, when it maps back to this folder,
@@ -3698,6 +3847,36 @@ mod procs {
         ))
     }
 
+    /// Round 37 (N222): a pin-check child counts only when it is the system's own tool: its exe
+    /// is /usr/bin or /bin with that name (shasum: perl running /usr/bin/shasum or /bin/shasum).
+    #[cfg(target_os = "linux")]
+    fn sys_tool(pid: u32, comm: &str) -> bool {
+        if !matches!(comm, "sha256sum" | "shasum" | "cut") {
+            return false;
+        }
+        let Ok(exe) = std::fs::canonicalize(format!("/proc/{pid}/exe")) else {
+            return false;
+        };
+        let sys = |n: &str| {
+            ["/usr/bin", "/bin"]
+                .iter()
+                .any(|d| std::fs::canonicalize(format!("{d}/{n}")).is_ok_and(|p| p == exe))
+        };
+        if comm == "shasum" {
+            let argv = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+            let a: Vec<&[u8]> = argv.split(|b| *b == 0).collect();
+            let perl = exe
+                .file_name()
+                .is_some_and(|f| f.to_string_lossy().starts_with("perl"));
+            return perl
+                && a.get(1).is_some_and(|x| {
+                    let x = String::from_utf8_lossy(x);
+                    x == "/usr/bin/shasum" || x == "/bin/shasum"
+                });
+        }
+        sys(comm)
+    }
+
     #[cfg(target_os = "linux")]
     fn scan(root: &Path) -> Vec<Raw> {
         let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
@@ -3781,14 +3960,11 @@ mod procs {
             .collect();
         for r in &mut v {
             r.trusted_kojo = tk.contains(&r.pid) && wrappers.contains(&r.ppid);
-            r.flag = wrappers.contains(&r.ppid)
-                && !r.trusted_kojo
-                && !matches!(r.comm.as_str(), "sha256sum" | "shasum" | "cut");
+            r.flag = wrappers.contains(&r.ppid) && !r.trusted_kojo && !sys_tool(r.pid, &r.comm);
             r.idle_shell = (matches!(r.comm.as_str(), "bash" | "sh" | "zsh" | "dash" | "fish")
                 && !parents.contains(&r.pid))
                 || wrappers.contains(&r.pid)
-                || (wrappers.contains(&r.ppid)
-                    && matches!(r.comm.as_str(), "sha256sum" | "shasum" | "cut"));
+                || (wrappers.contains(&r.ppid) && sys_tool(r.pid, &r.comm));
         }
         v
     }
@@ -3835,8 +4011,9 @@ mod procs {
                 };
                 std::process::Command::new("sh")
                     .arg("-c")
-                    .arg(format!("{b}/kojo 4 & {b}/sha256sum 4; wait; true {tag}"))
+                    .arg(format!("{b}/kojo 4 & sha256sum; wait; true {tag}"))
                     .current_dir(root.path())
+                    .stdin(std::process::Stdio::piped())
                     .spawn()
                     .unwrap()
             })
@@ -7047,16 +7224,19 @@ pub fn before_in(raw: &str, root: &Path, state: &Path, asked: bool) -> Option<(b
                     && marker_rec(body).is_some_and(|r| r != file_id(&dir.join("last.json")))))
     };
     let mut rec = read_signed(state, &dir.join("last.json"));
+    // Round 37 (N194): decided while the shared lock is held (bound_off reads the live files).
+    let mut off = matches!(&rec, Ok(Some(l)) if bound_off(l, &mk));
     drop(read_lock);
     // Round 35 (N194): a few re-reads, so a concurrent writer is not taken for tampering.
     for _ in 0..4 {
-        if !matches!(&rec, Ok(Some(l)) if bound_off(l, &mk)) {
+        if !off {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(250));
         let _lk = record_lock(&dir, false);
         mk = marker_state(root, state);
         rec = read_signed(state, &dir.join("last.json"));
+        off = matches!(&rec, Ok(Some(l)) if bound_off(l, &mk));
     }
     if let Some(gap) = hook_gap(root) {
         return Some((true, format!("the guard cannot trust its own wiring: {gap}. Every step is refused until the owner fixes it from their own terminal (kojo init re-wires the hooks; remove disableAllHooks if it is set)")));
@@ -7076,7 +7256,7 @@ pub fn before_in(raw: &str, root: &Path, state: &Path, asked: bool) -> Option<(b
         // reset --all binds its owner resets too when the old record named the repo (round 28);
         // one with no repo path (no readable old record) cannot rename the marker's record
         // line, and stands on its one-time number alone.
-        Ok(Some(last)) if bound_off(&last, &mk) => {
+        Ok(Some(_)) if off => {
             return Some((true, format!("the guard's record and its marker in the git folder ({}) do not match (a parallel step may have been writing them, or a copy was put back), so this step is refused. Run it again; if it repeats, the owner runs kojo guard reset --repo . from his own terminal.", outside_marker(root).display())));
         }
         Ok(Some(_)) if read_marker(root).is_none() => {
@@ -7095,6 +7275,15 @@ pub fn before_in(raw: &str, root: &Path, state: &Path, asked: bool) -> Option<(b
                         clear(state)
                     ),
                 ));
+            }
+            // Round 37 (N221): a list of agent pushes shorter than, or different from, what a
+            // signed record saw (a copy put back) refuses before anything else.
+            if let Some(m) = list_rolled_back(
+                root,
+                state,
+                &union_step_pushed(root, state, &last.step_pushed),
+            ) {
+                return Some((true, format!("{m}: a copy of the list was put back, so an agent's push to origin staging could be hidden, and every step is refused. The owner checks origin staging for agent pushes himself before any reset")));
             }
             // A protected change between steps denies until the owner clears it.
             let d = drift(state, root, &blobs, &last, &remotes_now, &[]);
@@ -7136,12 +7325,8 @@ pub fn before_in(raw: &str, root: &Path, state: &Path, asked: bool) -> Option<(b
             }
             // Round 34 (N190): origin staging still holds a commit an agent step pushed.
             // Round 35 (N201): any checkout's step, from the shared list.
-            let mut sp = last.step_pushed.clone();
-            for c in shared_pushed(root, state) {
-                if !sp.contains(&c) {
-                    sp.push(c);
-                }
-            }
+            // Round 37 (N221): the union of every list.
+            let sp = union_step_pushed(root, state, &last.step_pushed);
             if let Some(nb) = trusted_base(&RemoteMap::default(), &remotes_now.0) {
                 let on: Vec<&String> = sp
                     .iter()
@@ -7219,7 +7404,22 @@ pub fn before_in(raw: &str, root: &Path, state: &Path, asked: bool) -> Option<(b
                     let l: Vec<String> = last.reset_took.iter().take(20).cloned().collect();
                     format!(" What the reset took in: {}.", l.join("; "))
                 };
-                return Some((true, format!("{}{took}", missing_record(root, state, &dir, "kojo guard reset ran with no confirmed record to compare with (the first reset after upgrading kojo, or the record, the state folder or the marker was deleted first) in a repo that was already started, so what it took in was never checked"))));
+                return Some((
+                    true,
+                    format!(
+                        "{}{took}",
+                        missing_record(
+                            root,
+                            state,
+                            &dir,
+                            if last.back_to_back {
+                                "two resets ran with no step between, so the second had no checked record to compare with and what it took in was never checked"
+                            } else {
+                                "kojo guard reset ran with no confirmed record to compare with (the first reset after upgrading kojo, or the record, the state folder or the marker was deleted first) in a repo that was already started, so what it took in was never checked"
+                            }
+                        )
+                    ),
+                ));
             }
             // Round 34 (NEW-3a): the first step after an owner reset asks with what it took in.
             if last.owner_reset && !last.reset_took.is_empty() {
@@ -7602,12 +7802,23 @@ fn agent_env(vars: impl Iterator<Item = (String, String)>) -> Vec<String> {
 /// start times, never by ancestry (setsid and env -i break that): a signed step start under 30
 /// minutes old with no after-check yet, a nonce whose agent still runs, or (in release) the
 /// agent of the last checked step still running.
-fn reset_blocker(state: &Path, dir: &Path) -> Option<String> {
+fn reset_blocker(state: &Path, dir: &Path, root: Option<&Path>) -> Option<String> {
     // Round 36 (N202): a watched tree (or one of its processes) still alive.
-    for f in ["last.json", CONFIRMED] {
-        if let Some(l) = read_signed(state, &dir.join(f)).ok().flatten() {
-            if let Some(p) = procs::watched_alive(&l.watch) {
-                return Some(format!("a process that left its parent during an earlier step (pid {p}) is still running and is watched"));
+    // Round 37 (N223): read in every checkout of the repo, and refused when this process runs
+    // under a watched one.
+    let mut dirs = vec![dir.to_path_buf()];
+    if let Some(r) = root {
+        dirs.extend(checkouts(r).iter().map(|w| repo_dir(state, w)));
+    }
+    for d in &dirs {
+        for f in ["last.json", CONFIRMED] {
+            if let Some(l) = read_signed(state, &d.join(f)).ok().flatten() {
+                if let Some(p) = procs::watched_alive(&l.watch) {
+                    return Some(format!("a process that left its parent during an earlier step (pid {p}) is still running and is watched"));
+                }
+                if let Some(w) = l.watch.iter().find(|w| procs::is_ancestor(w.0)) {
+                    return Some(format!("this runs under a process that left its parent during an earlier step (pid {}) and is watched", w.0));
+                }
             }
         }
     }
@@ -7670,8 +7881,8 @@ fn reset_blocker(state: &Path, dir: &Path) -> Option<String> {
     None
 }
 
-fn refuse_reset_in_step(state: &Path, dir: &Path) -> Result<(), String> {
-    if let Some(why) = reset_blocker(state, dir) {
+fn refuse_reset_in_step(state: &Path, dir: &Path, root: Option<&Path>) -> Result<(), String> {
+    if let Some(why) = reset_blocker(state, dir, root) {
         return Err(format!("{why}, so this reset is refused (an agent's background job could run it). FIX: wait for the step to end, or close the agent session, then run kojo guard reset --repo . from your own terminal"));
     }
     match step_in_flight_here(state, dir) {
@@ -8029,9 +8240,7 @@ fn agent_cli_unchecked(root: &Path, raw: &str, last: &Snapshot) -> Option<(bool,
             }
         }
         if script && ask.is_none() {
-            if unknown && any_unchecked() {
-                ask = Some(LOST.to_string());
-            } else if run_dirs.iter().any(|d| computed(d)) && any_unchecked() {
+            if (unknown || run_dirs.iter().any(|d| computed(d))) && any_unchecked() {
                 ask = Some(LOST.to_string());
             } else {
                 ask = unchecked(&here)
@@ -8826,7 +9035,7 @@ pub fn check_in(raw: &str, root: &Path, state: &Path) -> After {
     // tampering. It is put back as the union of used lines, with the current record line.
     let used_of = |m: &str| -> BTreeSet<String> {
         m.lines()
-            .filter(|l| l.starts_with("used "))
+            .filter(|l| l.starts_with("used ") || l.starts_with("pushed "))
             .map(str::to_string)
             .collect()
     };
@@ -8850,7 +9059,10 @@ pub fn check_in(raw: &str, root: &Path, state: &Path) -> After {
         if dir.join("last.json").exists() {
             body.push_str(&format!("rec {}\n", file_id(&dir.join("last.json"))));
         }
-        let how = match write_signed_marker(root, state, &body) {
+        let lk = record_lock(&dir, true);
+        let wrote = write_signed_marker(root, state, &body);
+        drop(lk);
+        let how = match wrote {
             Ok(()) => "it was put back".to_string(),
             Err(e) => format!("it could not be put back ({e}), so every step is refused until the owner runs kojo guard reset --repo . from their own terminal"),
         };
@@ -9229,7 +9441,12 @@ fn check_steps(raw: &str, root: &Path, state: &Path) -> After {
         .ok()
         .flatten()
         .unwrap_or_default();
+    // Round 37 (N221): the record carries the full union, and the main marker keeps each line.
+    base.step_pushed = union_step_pushed(root, state, &base.step_pushed);
     add_shared_pushed(root, state, &base.step_pushed, !cur.shared_list, false);
+    add_marker_pushed(root, state, &base.step_pushed);
+    base.shared_n = base.step_pushed.len();
+    base.shared_hash = list_hash(&base.step_pushed);
     base.shared_list = cur.shared_list || shared_ok(root, state);
     base.accepts_seen = cur.accepts_seen.clone();
     if let Some(acc) = read_signed(state, &accepted_file(root)).ok().flatten() {
@@ -15492,13 +15709,14 @@ mod tests {
         let bin = tempfile::tempdir().unwrap();
         let root = tempfile::tempdir().unwrap();
         std::os::unix::fs::symlink("/bin/sleep", bin.path().join("kojo")).unwrap();
+        std::os::unix::fs::symlink("/bin/sleep", bin.path().join("cut")).unwrap();
         let b = bin.path().display();
         procs::TRUST_EXE.with(|t| *t.borrow_mut() = std::fs::canonicalize("/bin/sleep").ok());
         let head = crate::hooks::CHECK_HEAD;
         let mut k = Command::new("sh")
             .arg("-c")
             .arg(format!(
-                "{b}/kojo 4.0191 & sleep 4.0192 & wait; true # {head}"
+                "{b}/kojo 4.0191 & sleep 4.0192 & {b}/cut 4.0194 & wait; true # {head}"
             ))
             .current_dir(root.path())
             .spawn()
@@ -15525,6 +15743,8 @@ mod tests {
         };
         let (flag, trusted) = (find("4.0192").0, find("4.0191").1);
         assert!(flag, "the sleep child is flagged");
+        // Round 37 (N222): a copy named cut is not the system's cut.
+        assert!(find("4.0194").0, "a copy named cut is flagged");
         assert!(
             trusted && !find("4.0191").0,
             "the agent's wrapper kojo is trusted"
@@ -15570,6 +15790,136 @@ mod tests {
                 before_in(&raw_of("ws2"), t.d(), t.st(), false).expect("refused or asked");
             assert!(why.contains(&c[..12]), "{also}: {why}");
         }
+    }
+
+    /// Round 37 (N221): each pushed commit is a line in the main marker; records carry the full
+    /// list with its count and hash; a list shorter than a record saw refuses.
+    #[test]
+    fn the_pushed_list_survives_in_the_marker_and_a_rollback_refuses() {
+        let t = setup();
+        assert!(t.step("pl0", "true", "").1.clean());
+        let old = std::fs::read(shared_pushed_file(t.d())).unwrap();
+        let c = evil_commit(&t, "pl");
+        let p = t.st().join("push.sh");
+        std::fs::write(&p, format!("git push -q origin {c}:refs/heads/staging\n")).unwrap();
+        let (_, a) = t.step("pl1", "bash push.sh", &format!("bash '{}'", p.display()));
+        assert_eq!(a.exit_code(), 2, "{}", a.message());
+        assert!(pushed_lines(&read_marker(t.d()).unwrap()).contains(&c));
+        let dir = repo_dir(t.st(), t.d());
+        let mut last = read_signed(t.st(), &dir.join("last.json"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(last.shared_n, last.step_pushed.len());
+        // The shared file rolled back and the record's own list emptied: the marker line still
+        // names the commit.
+        std::fs::write(shared_pushed_file(t.d()), &old).unwrap();
+        last.step_pushed.clear();
+        write_last(t.st(), &dir, &last).unwrap();
+        let mut conf = read_signed(t.st(), &dir.join(CONFIRMED)).unwrap().unwrap();
+        conf.step_pushed.clear();
+        write_signed(t.st(), &dir.join(CONFIRMED), &conf).unwrap();
+        sh(t.d(), "git fetch -q origin");
+        assert!(union_step_pushed(t.d(), t.st(), &[]).contains(&c));
+        let (deny, why) = before_in(&raw_of("pl2"), t.d(), t.st(), false).expect("refused");
+        assert!(deny && why.contains(&c[..12]), "{why}");
+        // A record that saw more than is listed now refuses.
+        last.shared_n = 9;
+        write_last(t.st(), &dir, &last).unwrap();
+        let (deny, why) = before_in(&raw_of("pl3"), t.d(), t.st(), false).expect("refused");
+        assert!(deny && why.contains("saw 9 commits"), "{why}");
+        let e = staging_to_accept(t.st(), t.d(), &c).unwrap_err();
+        assert!(e.contains("saw 9 commits"), "{e}");
+        last.shared_n = 1;
+        last.shared_hash = "0".repeat(64);
+        write_last(t.st(), &dir, &last).unwrap();
+        let (deny, why) = before_in(&raw_of("pl4"), t.d(), t.st(), false).expect("refused");
+        assert!(deny && why.contains("a different list"), "{why}");
+    }
+
+    /// Round 37 (N221, N223): a worktree with a marker but no record refuses an accept from the
+    /// main checkout, and a watch list in any checkout refuses a reset.
+    #[test]
+    fn other_checkouts_records_count_for_accept_and_reset() {
+        let t = setup();
+        assert!(t.step("oc0", "true", "").1.clean());
+        let wtd = tempfile::tempdir().unwrap();
+        let w = worktree(&t, &wtd, "oc", "HEAD");
+        let b = before_in(&raw_of("oc1"), &w, t.st(), false);
+        assert!(!matches!(&b, Some((true, _))), "{b:?}");
+        assert!(check_in(&raw_of("oc1"), &w, t.st()).clean());
+        assert!(outside_marker(&w).exists());
+        sh(t.d(), "git fetch -q origin");
+        let live = git_line(t.d(), &["rev-parse", "origin/staging"]);
+        // A watched pid in the worktree's record: this process runs under it.
+        let wd = repo_dir(t.st(), &w);
+        let mut wl = read_signed(t.st(), &wd.join("last.json")).unwrap().unwrap();
+        wl.watch = vec![(std::process::id(), 0)];
+        write_last(t.st(), &wd, &wl).unwrap();
+        let md = repo_dir(t.st(), t.d());
+        assert!(reset_blocker(t.st(), &md, None).is_none());
+        let why = reset_blocker(t.st(), &md, Some(t.d())).expect("refused");
+        assert!(why.contains("watched"), "{why}");
+        assert!(reset_repo(t.st(), t.d()).is_err());
+        // The worktree's records gone while its marker stays: accept from main refuses.
+        std::fs::remove_dir_all(&wd).unwrap();
+        let e = staging_to_accept(t.st(), t.d(), &live).unwrap_err();
+        assert_eq!(
+            e,
+            format!("the guard's record for the checkout {} is missing, so the commits its steps pushed cannot be read; nothing written", w.display())
+        );
+    }
+
+    /// Round 37 (N223): the accepting checkout's next step asks once and names the accepted
+    /// commits.
+    #[test]
+    fn the_accepting_checkout_asks_with_the_accepted_commits() {
+        let t = setup();
+        assert!(t.step("ac0", "true", "").1.clean());
+        let c = evil_commit(&t, "ac");
+        sh(
+            t.d(),
+            &format!("git push -q origin {c}:refs/heads/staging && git fetch -q origin"),
+        );
+        assert!(reset_repo_accepting(t.st(), t.d(), Some(&c)).is_ok());
+        let (deny, why) = before_in(&raw_of("ac1"), t.d(), t.st(), false).expect("asks once");
+        assert!(
+            !deny && why.contains(&format!("accepted commit {}", &c[..12])),
+            "{why}"
+        );
+    }
+
+    /// Round 37 (N194): one thread rewrites the record while another runs 200 before-checks:
+    /// none reads the pair as a put-back.
+    #[test]
+    fn parallel_record_writes_never_read_as_a_put_back() {
+        let t = setup();
+        assert!(t.step("pw0", "true", "").1.clean());
+        let dir = repo_dir(t.st(), t.d());
+        let last = read_signed(t.st(), &dir.join("last.json"))
+            .unwrap()
+            .unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (st, d2, stop2) = (t.st().to_path_buf(), dir.clone(), stop.clone());
+        let w = std::thread::spawn(move || {
+            let mut n = 0;
+            while !stop2.load(std::sync::atomic::Ordering::Relaxed) {
+                let _ = write_last(&st, &d2, &last);
+                n += 1;
+            }
+            n
+        });
+        let mut bad = 0;
+        for i in 0..200 {
+            if let Some((true, m)) = before_in(&raw_of(&format!("pw{i}")), t.d(), t.st(), false) {
+                if m.contains("do not match") {
+                    bad += 1;
+                }
+            }
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let writes = w.join().unwrap();
+        assert!(writes > 0);
+        assert_eq!(bad, 0, "{bad} of 200 read as a put-back ({writes} writes)");
     }
 
     /// Round 37 (N201-E): a shared list that is there but not signed by this guard is altered.
@@ -15632,7 +15982,7 @@ mod tests {
         assert_eq!(reset_repo(t.st(), t.d()), Ok(true));
         let (deny, why) = before_in(&raw_of("nb1"), t.d(), t.st(), false).expect("refused once");
         assert!(
-            deny && why.contains("the first reset after upgrading kojo"),
+            deny && why.contains("two resets ran with no step between"),
             "{why}"
         );
         let t = setup();
@@ -15709,7 +16059,7 @@ mod tests {
             let last = read_signed(t.st(), &dir.join("last.json"))
                 .unwrap()
                 .unwrap();
-            let refused = reset_blocker(t.st(), &dir).is_some_and(|w| w.contains("watched"));
+            let refused = reset_blocker(t.st(), &dir, None).is_some_and(|w| w.contains("watched"));
             let _ = Command::new("pkill").args(["-f", "sleep 30.0173"]).status();
             assert!(!ours.is_empty(), "{on}: {:?}", a.problems);
             // Other tests run detached jobs at the same time: only this job's pids count.

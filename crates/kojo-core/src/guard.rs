@@ -1446,9 +1446,16 @@ fn kill_text_echoes_bad(cmd: &str) -> bool {
     while let Some(k) = cmd[i..].find("kill") {
         let at = i + k;
         i = at + 4;
-        let word_start =
-            at == 0 || matches!(b[at - 1], b' ' | b'\t' | b';' | b'&' | b'|' | b'(' | b'\n');
-        if !word_start || !matches!(b.get(at + 4), Some(b' ') | Some(b'\t')) {
+        // Round 37: /bin/kill, \kill and a quoted "kill" too.
+        let word_start = at == 0
+            || matches!(
+                b[at - 1],
+                b' ' | b'\t' | b';' | b'&' | b'|' | b'(' | b'\n' | b'/' | b'\\' | b'"' | b'\''
+            );
+        let space = |i: usize| matches!(b.get(i), Some(b' ') | Some(b'\t'));
+        let word_end =
+            space(at + 4) || (matches!(b.get(at + 4), Some(b'"') | Some(b'\'')) && space(at + 5));
+        if !word_start || !word_end {
             continue;
         }
         let rest = &cmd[at + 4..];
@@ -4874,6 +4881,11 @@ mod tests {
             "kill $( echo -1)",
             "kill  -9   $(printf -- -1)",
             "kill `printf -1`",
+            // Round 37: a path, a backslash or quotes around kill.
+            "/bin/kill $(echo -1)",
+            "/usr/bin/kill -9 $(echo -1)",
+            "\\kill $(echo -1)",
+            "\"kill\" $(echo -1)",
         ] {
             assert_eq!(cmd(c), Permission::Deny, "{c}");
         }

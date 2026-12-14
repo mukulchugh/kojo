@@ -3146,7 +3146,10 @@ fn guard_from_an_added_folder_outside_git_checks_the_project() {
         pre_args.extend(extra.iter().copied());
         let (mut code, mut out) = run(&pre_args, &input, env);
         // Round 36 (N211): a second reset with no checked step between is refused once.
-        if n == 0 && out.contains("no confirmed record to compare with") {
+        if n == 0
+            && (out.contains("no confirmed record to compare with")
+                || out.contains("two resets ran with no step between"))
+        {
             (code, out) = run(&pre_args, &input, env);
         }
         assert_eq!(code, 0, "{n}: {out}");

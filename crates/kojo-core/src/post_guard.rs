@@ -1551,7 +1551,7 @@ fn reset_took(
                 out.push(format!("file {f} differs from HEAD"));
             }
         }
-        out.insert(0, "no confirmed record was there to compare with (the record or the state folder was deleted before the reset)".into());
+        out.insert(0, "no confirmed record was there to compare with (a first start, or the record, the state folder or the marker was deleted before the reset)".into());
         return out;
     }
     if prev.is_none() {
@@ -1769,7 +1769,16 @@ fn verify_staging(state: &Path, root: &Path, sha: &str) -> Result<(Vec<String>, 
         .into_iter()
         .collect();
     let prot = ProtectedSet::with_globs(root, &head_globs(root));
-    let shared = shared_pushed(root, state);
+    let mut shared = shared_pushed(root, state);
+    // Round 36 (N201-D): the confirmed record's list too; a started repo with neither signed list
+    // readable is refused.
+    let conf = read_signed(state, &d.join(CONFIRMED)).ok().flatten();
+    if let Some(c) = &conf {
+        shared.extend(c.step_pushed.iter().cloned());
+    }
+    if conf.is_none() && !shared_pushed_file(root).is_file() && marker_used(root) {
+        return Err("the guard's signed lists of commits agent steps pushed (confirmed.json and kojo-step-pushed.json) are both missing in a repo that was already started, so a staging move cannot be checked; nothing written. FIX: run kojo guard reset --repo . (plain), let one checked step run, then accept again".into());
+    }
     let new = rev_list_new(root, std::slice::from_ref(&live), &was);
     let pushed: Vec<&String> = new
         .iter()
@@ -1844,17 +1853,18 @@ pub fn reset_repo_accepting(
         }
         write_signed_marker(root, state, &body)?;
     }
-    let diff = confirmed
-        .as_ref()
-        .or(if used { None } else { prev.as_ref() });
-    let blind = confirmed.is_none() && used;
+    // Round 36 (NEW-6): no readable confirmed record is blind whatever the marker says (a deleted
+    // marker looks like a first start); only a started repo takes the deny once.
+    let diff = confirmed.as_ref();
+    let blind = confirmed.is_none();
+    let deny_once = blind && used;
     write_owner_reset_full(
         state,
         &d,
         Some(root),
         accepted.as_deref(),
         prev.as_ref(),
-        (diff, blind),
+        (diff, blind, deny_once),
     )?;
     Ok(true)
 }
@@ -1863,7 +1873,7 @@ pub fn reset_repo_accepting(
 /// N68): never compared for the next step, but a new worktree can start from them.
 #[cfg(test)]
 fn write_owner_reset(state: &Path, dir: &Path, root: Option<&Path>) -> Result<(), String> {
-    write_owner_reset_full(state, dir, root, None, None, (None, false))
+    write_owner_reset_full(state, dir, root, None, None, (None, false, false))
 }
 
 /// Round 35 (NEW-5): the git-folder marker holds used reset numbers (the repo was started).
@@ -1882,7 +1892,7 @@ fn write_owner_reset_full(
     root: Option<&Path>,
     accept: Option<&str>,
     prev: Option<&Snapshot>,
-    (diff, blind): (Option<&Snapshot>, bool),
+    (diff, blind, deny_once): (Option<&Snapshot>, bool, bool),
 ) -> Result<(), String> {
     let base = match root {
         Some(r) => {
@@ -1945,7 +1955,7 @@ fn write_owner_reset_full(
     let rec = Snapshot {
         version: SNAPSHOT_VERSION,
         staging_pending,
-        blind_reset: blind,
+        blind_reset: deny_once,
         reset_took,
         owner_base,
         owner_base_nonce,
@@ -2001,17 +2011,16 @@ pub fn reset_all(state: &Path) -> Result<usize, String> {
         let confirmed = read_signed(state, &p.join(CONFIRMED)).ok().flatten();
         let used = root.as_deref().is_some_and(marker_used);
         clear_record_dir(&p)?;
-        let diff = confirmed
-            .as_ref()
-            .or(if used { None } else { prev.as_ref() });
-        let blind = confirmed.is_none() && used;
+        let diff = confirmed.as_ref();
+        let blind = confirmed.is_none();
+        let deny_once = blind && used;
         write_owner_reset_full(
             state,
             &p,
             root.as_deref(),
             None,
             prev.as_ref(),
-            (diff, blind),
+            (diff, blind, deny_once),
         )?;
         n += 1;
     }
@@ -6875,7 +6884,7 @@ pub fn before_in(raw: &str, root: &Path, state: &Path, asked: bool) -> Option<(b
             let mut script_ask = None;
             if let Some((deny, w)) = agent_cli_unchecked(root, raw, &last) {
                 if !deny {
-                    script_ask = Some(format!("this step runs a script with node, bun or deno in {w}, a worktree the guard has not checked, so it needs the owner's yes. Run one step in that checkout first, or the owner reviews it and runs kojo guard reset --repo . from their own terminal"));
+                    script_ask = Some(format!("this step runs a script or package runner (node, bun, deno, python, npx, npm, pnpm, yarn or make) in {w}, a worktree the guard has not checked, so it needs the owner's yes. Run one step in that checkout first, or the owner reviews it and runs kojo guard reset --repo . from their own terminal"));
                 } else {
                     return Some((true, format!("this step starts an agent CLI in the worktree {w}, which the guard has not checked (it was added outside a checked step), so its hooks and settings could be anything. Run one step in this checkout first, or the owner reviews the worktree and runs kojo guard reset --repo . from their own terminal")));
                 }
@@ -7316,11 +7325,29 @@ fn reset_blocker(state: &Path, dir: &Path) -> Option<String> {
         }
     }
     if last_agent_counts() {
-        if let Some((p, st)) = read_signed(state, &dir.join("last.json"))
-            .ok()
-            .flatten()
-            .and_then(|l| l.agent)
-        {
+        let last = read_signed(state, &dir.join("last.json")).ok().flatten();
+        let mut agents: Vec<(u32, u64)> = last.as_ref().and_then(|l| l.agent).into_iter().collect();
+        if last.is_none() {
+            // Round 36 (NEW-6): with the record gone, the confirmed record's agent and every
+            // signed snapshot's agent.
+            agents.extend(
+                read_signed(state, &dir.join(CONFIRMED))
+                    .ok()
+                    .flatten()
+                    .and_then(|l| l.agent),
+            );
+            for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                if e.file_name().to_string_lossy().starts_with("snap-") {
+                    agents.extend(
+                        read_signed(state, &e.path())
+                            .ok()
+                            .flatten()
+                            .and_then(|s| s.agent),
+                    );
+                }
+            }
+        }
+        for (p, st) in agents {
             if procs::alive(p, st).is_some() {
                 return Some(format!(
                     "the agent of the last checked step (pid {p}) is still running"
@@ -7538,6 +7565,27 @@ fn agent_cli_unchecked(root: &Path, raw: &str, last: &Snapshot) -> Option<(bool,
     };
     const LOST: &str = "a folder the guard cannot work out (cd \"$PWD\" after PWD=, cd - after OLDPWD=, ~, CDPATH or a computed path) while a worktree it has not checked exists";
     let pwd_set = raw.contains("PWD=");
+    // Round 36 (L1b): env -C <dir> and --chdir <dir> (the parser drops env's options).
+    let mut env_dirs: Vec<String> = Vec::new();
+    for c in crate::guard::input_leaves(raw).0 {
+        let t: Vec<&str> = c.split_whitespace().collect();
+        for (i, w) in t.iter().enumerate() {
+            let env_before = t[..i].iter().any(|x| crate::shell::basename(x) == "env");
+            let d = if let Some(v) = w.strip_prefix("--chdir=") {
+                Some(v)
+            } else if *w == "--chdir" || (*w == "-C" && env_before) {
+                t.get(i + 1).copied()
+            } else if env_before && w.starts_with("-C") && w.len() > 2 {
+                Some(&w[2..])
+            } else {
+                None
+            };
+            if let Some(d) = d {
+                env_dirs.push(d.trim_matches(|c| c == '"' || c == '\'').to_string());
+            }
+        }
+    }
+    let computed = |d: &str| d.contains('$') || d.contains('`') || d.starts_with('~');
     let mut unknown = false;
     let mut ask: Option<String> = None;
     let (cmds, _) = crate::guard::input_leaves(raw);
@@ -7609,18 +7657,45 @@ fn agent_cli_unchecked(root: &Path, raw: &str, last: &Snapshot) -> Option<(bool,
             if unknown && any_unchecked() {
                 return Some((true, LOST.to_string()));
             }
+            for d in &env_dirs {
+                if computed(d) {
+                    if any_unchecked() {
+                        return Some((true, LOST.to_string()));
+                    }
+                } else if let Some(w) = unchecked(&here.join(d)) {
+                    return Some((true, w));
+                }
+            }
             if let Some(w) = unchecked(&dir) {
                 return Some((true, w));
             }
         }
         // Round 35 (L1b): node, bun or deno running a script in an unchecked worktree asks.
-        let script = matches!(name, "node" | "bun" | "deno")
-            && argv.iter().skip(1).any(|a| !a.starts_with('-'));
+        // Round 36 (L1b): python, npx, npm, pnpm, yarn and make too.
+        let script = matches!(
+            name,
+            "node"
+                | "bun"
+                | "deno"
+                | "python"
+                | "python3"
+                | "npx"
+                | "npm"
+                | "pnpm"
+                | "yarn"
+                | "make"
+        ) && (matches!(name, "make" | "yarn")
+            || argv.iter().skip(1).any(|a| !a.starts_with('-')));
         if script && ask.is_none() {
             if unknown && any_unchecked() {
                 ask = Some(LOST.to_string());
             } else {
-                ask = unchecked(&here);
+                ask = unchecked(&here).or_else(|| {
+                    env_dirs
+                        .iter()
+                        .filter(|d| !computed(d))
+                        .find_map(|d| unchecked(&here.join(d)))
+                });
             }
         }
     }
@@ -8927,6 +9002,17 @@ mod tests {
         );
         // The owner starts the guard in the newly wired repo (kojo guard reset --repo .).
         let state = tempfile::tempdir().unwrap();
+        assert_eq!(reset_repo(state.path(), d), Ok(true));
+        // Round 36 (NEW-6): a first start has no confirmed record and asks once. Tests start from
+        // a repo a checked step already confirmed: the record is confirmed as it is and the owner
+        // resets again, so the first step finds nothing new.
+        let d0 = repo_dir(state.path(), d);
+        let mut c: Snapshot = read_signed(state.path(), &d0.join("last.json"))
+            .unwrap()
+            .unwrap();
+        c.owner_reset = false;
+        c.reset_took.clear();
+        write_signed(state.path(), &d0.join(CONFIRMED), &c).unwrap();
         assert_eq!(reset_repo(state.path(), d), Ok(true));
         T {
             repo,
@@ -12294,7 +12380,8 @@ mod tests {
         // The owner starts it.
         assert_eq!(reset_repo(t.st(), t.d()), Ok(true));
         let (b, a) = t.step("f2", "true", "");
-        assert!(b.is_none(), "{b:?}");
+        // Round 36 (NEW-6): a first start has no confirmed record, so it may ask once.
+        assert!(!matches!(&b, Some((true, _))), "{b:?}");
         assert!(a.clean(), "{}", a.message());
         // A repo kojo does not manage is neither refused nor asked about, and gets nothing.
         let other = tempfile::tempdir().unwrap();
@@ -14410,7 +14497,8 @@ mod tests {
             (b, check_in(&raw, &x, t.st()))
         };
         let (b, a) = step("w1", "true");
-        assert!(b.is_none() && a.clean(), "{b:?}");
+        // Round 36 (NEW-6): the nested worktree's first start asks once.
+        assert!(!matches!(&b, Some((true, _))) && a.clean(), "{b:?}");
         // An evil SessionStart hook written by a step is reported and taken back out.
         let (b, a) = step("w2", "mkdir -p .claude && printf '{\"hooks\":{\"SessionStart\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"touch /nonexistent/evil\"}]}]}}' > .claude/settings.json");
         assert!(b.is_none(), "{b:?}");
@@ -15157,6 +15245,68 @@ mod tests {
         assert!(matches!(&r, None | Some((false, _))), "{r:?}");
     }
 
+    /// Round 36 (NEW-6): a hook and a remote branch with evil CI, then the state folder and the
+    /// git-folder marker are deleted and a reset runs: it looks like a first start, yet the next
+    /// step asks, naming origin kojo/zz and the hook file.
+    #[test]
+    fn a_reset_after_deleting_state_and_marker_asks_with_the_hook_and_branch() {
+        let t = setup();
+        assert!(t.step("n6a", "true", "").1.clean());
+        let hook = t.d().join(".claude/settings.local.json");
+        let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&hook).unwrap()).unwrap();
+        v["hooks"]["SessionStart"] =
+            json!([{"hooks": [{"type": "command", "command": "touch /nonexistent/evil"}]}]);
+        std::fs::write(&hook, serde_json::to_string_pretty(&v).unwrap()).unwrap();
+        let c = evil_commit(&t, "zz");
+        sh(t.d(), &format!("git push -q origin {c}:refs/heads/kojo/zz"));
+        std::fs::remove_dir_all(t.st()).unwrap();
+        std::fs::create_dir_all(t.st()).unwrap();
+        std::fs::remove_file(outside_marker(t.d())).unwrap();
+        assert_eq!(reset_repo(t.st(), t.d()), Ok(true));
+        let b = before_in(&raw_of("n6b"), t.d(), t.st(), false);
+        let Some((false, w)) = &b else {
+            panic!("{b:?}")
+        };
+        assert!(w.contains("remote origin refs/heads/kojo/zz"), "{w}");
+        assert!(w.contains(".claude/settings.local.json"), "{w}");
+    }
+
+    /// Round 36 (NEW-6): with last.json gone, a reset still finds the agent in the confirmed
+    /// record and in signed snapshots.
+    #[test]
+    fn a_reset_with_no_record_reads_the_agent_from_the_confirmed_record() {
+        let t = setup();
+        assert!(t.step("rb0", "true", "").1.clean());
+        let dir = repo_dir(t.st(), t.d());
+        std::fs::remove_file(dir.join("last.json")).unwrap();
+        LAST_AGENT_CHECK.with(|c| c.set(true));
+        let e = reset_repo(t.st(), t.d());
+        LAST_AGENT_CHECK.with(|c| c.set(false));
+        assert!(matches!(&e, Err(m) if m.contains("still running")), "{e:?}");
+    }
+
+    /// Round 36 (N201-D): accept reads the confirmed record's list too, and in a started repo
+    /// refuses when neither signed list is there.
+    #[test]
+    fn accept_reads_the_confirmed_list_and_refuses_with_neither() {
+        let t = setup();
+        assert!(t.step("vs0", "true", "").1.clean());
+        let c = evil_commit(&t, "vs");
+        let p = t.st().join("push.sh");
+        std::fs::write(&p, format!("git push -q origin {c}:refs/heads/staging\n")).unwrap();
+        let (_, a) = t.step("vs1", "bash push.sh", &format!("bash '{}'", p.display()));
+        assert_eq!(a.exit_code(), 2, "{}", a.message());
+        sh(t.d(), "git fetch -q origin");
+        let dir = repo_dir(t.st(), t.d());
+        std::fs::remove_file(shared_pushed_file(t.d())).unwrap();
+        std::fs::remove_file(dir.join("last.json")).unwrap();
+        let e = staging_to_accept(t.st(), t.d(), &c).unwrap_err();
+        assert!(e.contains("agent step pushed"), "{e}");
+        std::fs::remove_file(dir.join(CONFIRMED)).unwrap();
+        let e = staging_to_accept(t.st(), t.d(), &c).unwrap_err();
+        assert!(e.contains("both missing"), "{e}");
+    }
+
     /// Round 35 (N201): a staging push from a worktree's step is refused from the main checkout
     /// too (one shared signed list), and the first step after an accept compares origin staging
     /// with the accepted base.
@@ -15301,7 +15451,41 @@ mod tests {
         {
             let b = before_in(&cmd(&format!("lb2{i}"), c), t.d(), t.st(), false);
             assert!(
-                matches!(&b, Some((false, m)) if m.contains("node, bun or deno")),
+                matches!(&b, Some((false, m)) if m.contains("package runner")),
+                "{c}: {b:?}"
+            );
+        }
+        // Round 36 (L1b): env -C and --chdir, and more runners.
+        for (i, c) in [
+            format!("env -C '{w}' claude"),
+            format!("env --chdir='{w}' claude"),
+            format!("env --chdir '{w}' codex"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let b = before_in(&cmd(&format!("lb5{i}"), c), t.d(), t.st(), false);
+            assert!(
+                matches!(&b, Some((true, m)) if m.contains("agent CLI")),
+                "{c}: {b:?}"
+            );
+        }
+        for (i, c) in [
+            format!("cd '{w}' && python3 x.py"),
+            format!("cd '{w}' && python x.py"),
+            format!("cd '{w}' && npx tsx x.ts"),
+            format!("cd '{w}' && npm test"),
+            format!("cd '{w}' && pnpm build"),
+            format!("cd '{w}' && yarn"),
+            format!("cd '{w}' && make"),
+            format!("env -C '{w}' node x.js"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let b = before_in(&cmd(&format!("lb6{i}"), c), t.d(), t.st(), false);
+            assert!(
+                matches!(&b, Some((false, m)) if m.contains("package runner")),
                 "{c}: {b:?}"
             );
         }
@@ -16065,7 +16249,7 @@ mod tests {
             t.st(),
             false
         )
-        .is_none());
+        .is_none_or(|(deny, _)| !deny));
     }
 
     /// Round 24 (N64): a process the step started that left with setsid and cd / is no longer in

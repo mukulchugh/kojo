@@ -3154,6 +3154,8 @@ fn touches_guard_state(text: &str) -> bool {
         "kojo_state_dir",
         "xdg_state_home",
         "kojo-guard-seen",
+        // Round 36 (N201-D): the shared list of commits agent steps pushed.
+        "kojo-step-pushed",
     ]
     .iter()
     .any(|m| t.contains(m))
@@ -7090,6 +7092,8 @@ mod tests {
             "rm -rf ~/.local/state",
             "KOJO_STATE_DIR=/tmp/x true",
             "rm .git/kojo-guard-seen",
+            "rm .git/kojo-step-pushed.json",
+            ": > \"$(git rev-parse --git-common-dir)/kojo-step-pushed.json\"",
             "rm -f \"$(git rev-parse --git-common-dir)/kojo-guard-seen\"",
             "truncate -s0 .git/kojo-guard-seen",
             ": > .git/kojo-guard-seen",

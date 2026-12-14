@@ -505,6 +505,11 @@ pub fn run(a: InitArgs) -> i32 {
         if let Some(b) = cur.pointer("/ratchet/baseline") {
             prop["ratchet"]["baseline"] = b.clone();
         }
+        // A rerun keeps the runtime the file names unless --runtime is given: the first run's own
+        // hook files would otherwise change what detection finds.
+        if let (None, Some(k)) = (&a.runtime, cur.pointer("/adapters/runtime")) {
+            prop["adapters"]["runtime"] = k.clone();
+        }
         if let (Some(s), Some(o)) = (cur.get("$schema"), prop.as_object()) {
             let mut m = serde_json::Map::new();
             m.insert("$schema".into(), s.clone());

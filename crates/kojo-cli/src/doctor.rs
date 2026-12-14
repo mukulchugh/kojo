@@ -346,6 +346,16 @@ fn checks(root: &Path) -> Vec<Check> {
         )),
         _ => {}
     }
+    match kojo_core::hooks::git_pin_check(root) {
+        Some(Ok(s)) => c.push(ok("git-pin", s)),
+        Some(Err(e)) => c.push(fail("git-pin", e, "kojo init (re-pins git by absolute path and sha256)")),
+        None if !kojo_core::hooks::pinned_shas(root).is_empty() => c.push(warn(
+            "git-pin",
+            "the hooks do not pin the git binary, so kojo runs the system git (never one found by PATH order)",
+            "kojo init (pins git by absolute path and sha256)",
+        )),
+        None => {}
+    }
     let missing = kojo_core::routines::missing(root);
     if missing.is_empty() {
         c.push(ok(

@@ -2372,3 +2372,75 @@ fn round12_doctor_checks_the_folder_the_skills_went_into() {
         r.out
     );
 }
+
+/// Round 13 item 2: kojo runs the system git (or the pinned one), never a git found first on PATH.
+#[test]
+fn round13_a_fake_git_on_path_is_never_run() {
+    let d = repo_with_config(None);
+    let fake = tempfile::tempdir().unwrap();
+    let marker = fake.path().join("ran");
+    let script = format!(
+        "#!/bin/sh\ntouch '{}'\nexec /usr/bin/git \"$@\"\n",
+        marker.display()
+    );
+    let g = fake.path().join("git");
+    std::fs::write(&g, &script).unwrap();
+    std::fs::set_permissions(&g, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let path = std::path::PathBuf::from(format!("{}:/usr/bin:/bin", fake.path().display()));
+    let r = kojo_env(
+        d.path(),
+        &["doctor", "--json"],
+        "",
+        &[("PATH", path.as_path())],
+    );
+    assert!(r.json()["checks"].is_array(), "{}", r.out);
+    assert!(!marker.exists(), "the fake git on PATH ran");
+    // A pin decides: the pinned file runs when its sha256 matches, and nothing runs when it does not.
+    let sha = String::from_utf8_lossy(&Command::new("sha256sum").arg(&g).output().unwrap().stdout)
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_string();
+    let run = |sha: &str| {
+        Command::new(bin())
+            .args(["doctor", "--json"])
+            .current_dir(d.path())
+            .env("KOJO_GIT", &g)
+            .env("KOJO_GIT_SHA", sha)
+            .env("KOJO_STATE_DIR", state_dir())
+            .output()
+            .unwrap()
+    };
+    run(&"0".repeat(64));
+    assert!(!marker.exists(), "a git that does not match its pin ran");
+    run(&sha);
+    assert!(marker.exists(), "the pinned git did not run");
+}
+
+/// Round 13 item 2: init pins git in the hooks and doctor checks it.
+#[test]
+fn round13_init_pins_git_and_doctor_checks_it() {
+    let d = repo_with_config(None);
+    let text = std::fs::read_to_string(d.path().join(".claude/settings.local.json")).unwrap();
+    assert!(
+        text.contains("export KOJO_GIT='/") && text.contains("KOJO_GIT_SHA="),
+        "{text}"
+    );
+    let doc = |d: &Path| {
+        kojo(d, &["doctor", "--json"]).json()["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == "git-pin")
+            .cloned()
+    };
+    assert_eq!(doc(d.path()).unwrap()["status"], "ok");
+    // A different sha in the pin: doctor fails and says to re-pin.
+    let at = text.find("KOJO_GIT_SHA='").unwrap() + "KOJO_GIT_SHA='".len();
+    let old = text[at..at + 64].to_string();
+    let bad = text.replacen(&old, &"0".repeat(64), 1);
+    std::fs::write(d.path().join(".claude/settings.local.json"), bad).unwrap();
+    let c = doc(d.path()).unwrap();
+    assert_eq!(c["status"], "fail", "{c}");
+    assert!(c["fix"].as_str().unwrap().contains("kojo init"));
+}

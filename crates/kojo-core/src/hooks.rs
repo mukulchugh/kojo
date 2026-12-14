@@ -28,6 +28,46 @@ const CHECK_MID: &str = "' 2>/dev/null || shasum -a 256 '";
 const CHECK_CUT: &str = "') | cut -c1-64); [ \"$h\" = \"";
 const CHECK_FAIL: &str = "\" ] || { echo 'kojo hook: the kojo binary does not match its pinned sha256, so the guard will not run it. The owner runs kojo init.' >&2; exit 2; }; '";
 
+/// (path, sha256) of a pinned git.
+type GitPin = (String, String);
+
+const GIT_HEAD: &str = "export KOJO_GIT='";
+const GIT_MID: &str = "' KOJO_GIT_SHA='";
+const GIT_TAIL: &str = "'; ";
+
+/// `cmd` with the git pin in front: the hook exports KOJO_GIT (an absolute path) and its sha256
+/// before it runs kojo, so every git kojo starts is that file or nothing. The pin is recorded the
+/// same way as the kojo pin: by `kojo init`, in the hook and MCP commands.
+pub fn with_git(cmd: &str, git: Option<&(PathBuf, String)>) -> String {
+    match git {
+        Some((p, s)) if !p.to_string_lossy().contains('\'') => {
+            format!("{GIT_HEAD}{}{GIT_MID}{s}{GIT_TAIL}{cmd}", p.display())
+        }
+        _ => cmd.to_string(),
+    }
+}
+
+/// (git pin, rest) when `cmd` starts with a well-formed git pin; (None, cmd) otherwise.
+fn split_git(cmd: &str) -> (Option<(String, String)>, &str) {
+    let Some(rest) = cmd.strip_prefix(GIT_HEAD) else {
+        return (None, cmd);
+    };
+    let Some((path, rest)) = rest.split_once(GIT_MID) else {
+        return (None, cmd);
+    };
+    let Some((sha, rest)) = rest.split_once(GIT_TAIL) else {
+        return (None, cmd);
+    };
+    if path.contains('\'')
+        || !path.starts_with('/')
+        || sha.len() != 64
+        || !sha.chars().all(|c| c.is_ascii_hexdigit())
+    {
+        return (None, cmd);
+    }
+    (Some((path.to_string(), sha.to_string())), rest)
+}
+
 /// The binary this process runs from, canonical, and its sha256.
 pub fn exe_pin() -> Result<(PathBuf, String), String> {
     let exe = std::env::current_exe().map_err(|e| format!("cannot find the kojo binary: {e}"))?;
@@ -55,23 +95,34 @@ pub fn mcp_command(exe: &str, sha: &str) -> String {
 
 /// (exe, sha) when an MCP entry is exactly the pinned form this module writes.
 fn parse_mcp(entry: &Value) -> Option<(String, String)> {
+    parse_mcp_git(entry).map(|x| (x.0, x.1))
+}
+
+/// (exe, sha, git pin) for an MCP entry in the pinned form.
+fn parse_mcp_git(entry: &Value) -> Option<(String, String, Option<GitPin>)> {
     if entry["command"] != "/bin/sh"
         || entry["args"].as_array().map(Vec::len) != Some(2)
         || entry["args"][0] != "-c"
     {
         return None;
     }
-    let cmd = entry["args"][1].as_str()?;
+    let (git, cmd) = split_git(entry["args"][1].as_str()?);
     let rest = &cmd[cmd.find(CHECK_HEAD)? + CHECK_HEAD.len()..];
     let (exe, _) = rest.split_once(CHECK_MID)?;
     let (_, after) = rest.split_once(CHECK_CUT)?;
     let (sha, _) = after.split_once(CHECK_FAIL)?;
     (!exe.contains('\'') && mcp_command(exe, sha) == cmd)
-        .then(|| (exe.to_string(), sha.to_string()))
+        .then(|| (exe.to_string(), sha.to_string(), git))
 }
 
 /// (post, exe, sha) when cmd is exactly a command this module writes.
 fn parse(cmd: &str) -> Option<(bool, String, String)> {
+    parse_git(cmd).map(|x| (x.0, x.1, x.2))
+}
+
+/// (post, exe, sha, git pin) when cmd is exactly a command this module writes.
+fn parse_git(cmd: &str) -> Option<(bool, String, String, Option<GitPin>)> {
+    let (git, cmd) = split_git(cmd);
     let rest = &cmd[cmd.find(CHECK_HEAD)? + CHECK_HEAD.len()..];
     let (exe, _) = rest.split_once(CHECK_MID)?;
     let (_, after) = rest.split_once(CHECK_CUT)?;
@@ -82,7 +133,66 @@ fn parse(cmd: &str) -> Option<(bool, String, String)> {
     [false, true]
         .into_iter()
         .find(|post| command(exe, sha, *post) == cmd)
-        .map(|post| (post, exe.to_string(), sha.to_string()))
+        .map(|post| (post, exe.to_string(), sha.to_string(), git))
+}
+
+/// Every (path, sha256) git pin the hook and MCP commands in this repo carry.
+pub fn pinned_git(root: &Path) -> Vec<(String, String)> {
+    let mut v = Vec::new();
+    for file in [CLAUDE_SHARED, CLAUDE, CURSOR] {
+        let Ok(Some(j)) = read_json(&root.join(file)) else {
+            continue;
+        };
+        for ev in [
+            "PreToolUse",
+            "PostToolUse",
+            "beforeShellExecution",
+            "afterShellExecution",
+            "afterFileEdit",
+            "preToolUse",
+            "postToolUse",
+        ] {
+            for (c, _) in commands(&j, ev) {
+                if let Some((_, _, _, Some(g))) = parse_git(&c) {
+                    v.push(g);
+                }
+            }
+        }
+    }
+    for file in [MCP_CLAUDE, MCP_CURSOR] {
+        if let Ok(Some(j)) = read_json(&root.join(file)) {
+            if let Some((_, _, Some(g))) = parse_mcp_git(&j["mcpServers"]["kojo"]) {
+                v.push(g);
+            }
+        }
+    }
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// Doctor's git check: Ok(summary) when the pinned git still matches, Err(why) when it does not,
+/// and Ok("not pinned") text via None when no hook carries a pin yet.
+pub fn git_pin_check(root: &Path) -> Option<Result<String, String>> {
+    let pins = pinned_git(root);
+    if pins.is_empty() {
+        return None;
+    }
+    let mut bad = Vec::new();
+    for (p, sha) in &pins {
+        match std::fs::read(p).map(|b| hex::encode(Sha256::digest(&b))) {
+            Ok(s) if s == *sha => {}
+            Ok(_) => bad.push(format!(
+                "{p} no longer matches its pinned sha256 (swapped or upgraded)"
+            )),
+            Err(_) => bad.push(format!("{p} is missing or unreadable")),
+        }
+    }
+    Some(if bad.is_empty() {
+        Ok(format!("git pinned at {}", pins[0].0))
+    } else {
+        Err(bad.join("; "))
+    })
 }
 
 /// Every sha256 a pinned hook or MCP entry in this repo names. This is Kojo's one pin: kojo init
@@ -400,7 +510,11 @@ pub fn wire_for(root: &Path, exe: &str, sha: &str, rt: &Runtimes) -> Result<Vec<
     if exe.contains('\'') {
         return Err(format!("the kojo binary path {exe} has a quote; move it"));
     }
-    let (pre, post) = (command(exe, sha, false), command(exe, sha, true));
+    let git = crate::git::trusted_git_pin();
+    let (pre, post) = (
+        with_git(&command(exe, sha, false), git.as_ref()),
+        with_git(&command(exe, sha, true), git.as_ref()),
+    );
     let mut changed = Vec::new();
     for file in [CLAUDE_SHARED, CLAUDE, CURSOR] {
         let path = root.join(file);
@@ -505,7 +619,8 @@ pub const MCP_CURSOR: &str = ".cursor/mcp.json";
 pub fn wire_mcp(root: &Path, exe: &str, files: &[&str]) -> Result<Vec<String>, String> {
     let mut changed = Vec::new();
     let sha = file_sha(Path::new(exe))?;
-    let want = json!({"command": "/bin/sh", "args": ["-c", mcp_command(exe, &sha)]});
+    let git = crate::git::trusted_git_pin();
+    let want = json!({"command": "/bin/sh", "args": ["-c", with_git(&mcp_command(exe, &sha), git.as_ref())]});
     for file in files.iter().copied() {
         let path = root.join(file);
         let mut v = read_json(&path)?.unwrap_or_else(|| json!({}));

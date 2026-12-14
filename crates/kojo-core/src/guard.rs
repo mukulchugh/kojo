@@ -1911,6 +1911,7 @@ fn git_key_runs_code(key: &str) -> bool {
         || matches!(
             last,
             "sshcommand"
+                | "update"
                 | "pager"
                 | "editor"
                 | "gitproxy"
@@ -2012,6 +2013,13 @@ fn git_config_code(c: &shell::SimpleCmd) -> Option<String> {
 /// The key when `git config ...` (any scope, --add, --replace-all, --file, or the newer
 /// `git config set`) writes a value to a key that runs code (or a protocol.* key). Reading a
 /// key (`--get`, a key with no value) or removing one returns None.
+/// protocol.<name>.allow and protocol.allow turn on the ext:: and fd:: transports; protocol.version
+/// only picks the wire version and is harmless.
+fn protocol_override(key: &str) -> bool {
+    let k = key.to_ascii_lowercase();
+    k.starts_with("protocol.") && k != "protocol.version"
+}
+
 fn git_config_sets_code(args: &[String]) -> Option<String> {
     let mut pos: Vec<&str> = Vec::new();
     let mut read_only = false;
@@ -2025,7 +2033,8 @@ fn git_config_sets_code(args: &[String]) -> Option<String> {
                 read_only = true;
                 i += 1;
             }
-            "-f" | "--file" | "--blob" | "--type" | "--default" | "--comment" => i += 2,
+            "-f" | "--file" | "--blob" | "--type" | "--default" | "--comment" | "--value"
+            | "--url" => i += 2,
             _ if w.starts_with('-') => i += 1,
             _ => {
                 pos.push(w);
@@ -2048,8 +2057,7 @@ fn git_config_sets_code(args: &[String]) -> Option<String> {
         return None;
     }
     let key = pos.first()?;
-    (git_key_runs_code(key) || key.to_ascii_lowercase().starts_with("protocol."))
-        .then(|| key.to_string())
+    (git_key_runs_code(key) || protocol_override(key)).then(|| key.to_string())
 }
 
 /// Env names that change where git reads config or what it runs.
@@ -2198,7 +2206,7 @@ fn git_argv_code(c: &shell::SimpleCmd) -> Option<(Permission, String)> {
         } else {
             return false;
         };
-        key.starts_with("protocol.")
+        protocol_override(key.split('=').next().unwrap_or(key))
     }) {
         return deny(
             "git sets a protocol.*.allow override, which turns on the ext:: and fd:: transports",
@@ -2866,152 +2874,291 @@ fn has_var(w: &str) -> bool {
         .any(|p| p[0] == b'$' && (p[1].is_ascii_alphabetic() || matches!(p[1], b'_' | b'{' | b'(')))
 }
 
-/// The files a sed script writes (`w file`, `W file`, `s/../../w file`) and whether it runs a
-/// shell command (`e`, the s///e flag). A file name runs to the end of the line, so both the
-/// whole rest and the part before a `;` are returned. Round 15.
-fn sed_script_writes(script: &str) -> (Vec<String>, bool) {
-    let mut out = Vec::new();
+/// The files a sed script writes (`w file`, `W file`, `s/../../w file`), whether it runs a
+/// shell command (`e`, the s///e flag), and weaker candidates. The script is walked command by
+/// command (addresses, s and y bodies, a/i/c text are skipped properly), not split on ';', and
+/// a file name runs to the end of the line, so the whole rest, the part before a ';' and the
+/// part without a closing '}' are all returned. The weak list is every spot that could be a w
+/// command in a script the walk may have misread; it is only checked against protected paths.
+/// Text parsing is a first line of defence; the post step is the backstop. Rounds 15 and 16.
+fn sed_script_writes(script: &str) -> (Vec<String>, Vec<String>, bool) {
+    let b: Vec<char> = script.chars().collect();
+    let n = b.len();
+    let mut out: Vec<String> = Vec::new();
     let mut runs = false;
-    for line in script.lines() {
-        for (k, seg) in line.split(';').enumerate() {
-            let mut s = seg.trim_start();
-            // Strip addresses: numbers, $, ranges, steps, /re/ and \cREc, then ! and spaces.
-            loop {
-                let before = s.len();
-                s = s.trim_start_matches(|c: char| {
-                    c.is_ascii_digit() || matches!(c, '$' | ',' | '~' | '+' | '!' | ' ' | '\t')
-                });
-                if let Some(rest) = s.strip_prefix('/') {
-                    s = skip_delim(rest, '/');
-                } else if let Some(rest) = s.strip_prefix('\\') {
-                    if let Some(d) = rest.chars().next() {
-                        s = skip_delim(&rest[d.len_utf8()..], d);
-                    }
-                }
-                s = s.trim_start_matches(['{', '}', ' ', '\t']);
-                if s.len() == before {
-                    break;
-                }
+    let eol = |mut j: usize| {
+        // End of line; a backslash escapes the newline (a/i/c continue, a name does not need it).
+        while j < n && b[j] != '\n' {
+            if b[j] == '\\' {
+                j += 1;
             }
-            let to_eol = || line.splitn(k + 1, ';').last().unwrap_or("");
-            let mut add = |f: &str, whole: &str| {
-                let f = f.trim();
-                if !f.is_empty() {
-                    out.push(f.to_string());
-                }
-                let w = whole.trim();
-                if !w.is_empty() && w != f {
-                    out.push(w.to_string());
-                }
-            };
-            let first = s.chars().next();
-            match first {
-                Some('w' | 'W') if s[1..].starts_with([' ', '\t']) => {
-                    let whole = to_eol();
-                    let whole = whole.trim_start();
-                    let whole = whole.get(1..).unwrap_or("");
-                    add(&s[1..], whole);
-                }
-                Some('e') if s.len() == 1 || s[1..].starts_with([' ', '\t']) => runs = true,
-                Some('s') if s.len() > 1 => {
-                    let d = s[1..].chars().next().unwrap_or('/');
-                    let r = skip_delim(&s[1 + d.len_utf8()..], d);
-                    let r = skip_delim(r, d);
-                    let flags: String = r
-                        .chars()
-                        .take_while(|c| !matches!(c, ' ' | '\t' | ';' | '}'))
-                        .collect();
-                    if flags.contains('e') {
-                        runs = true;
+            j += 1;
+        }
+        j.min(n)
+    };
+    // After the opening delimiter: the index just past the closing one.
+    let skip = |mut j: usize, d: char| {
+        while j < n {
+            if b[j] == '\\' {
+                j += 2;
+                continue;
+            }
+            if b[j] == d {
+                return j + 1;
+            }
+            j += 1;
+        }
+        n
+    };
+    let add_file = |from: usize, end: usize, out: &mut Vec<String>| {
+        let whole: String = b[from.min(end)..end].iter().collect();
+        let whole = whole.trim().to_string();
+        for cand in [
+            whole.clone(),
+            whole.trim_end_matches(['}', ' ', '\t']).to_string(),
+            whole.split(';').next().unwrap_or("").trim().to_string(),
+            whole
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim_end_matches(['}', ' ', '\t'])
+                .to_string(),
+        ] {
+            if !cand.is_empty() && !out.contains(&cand) {
+                out.push(cand);
+            }
+        }
+    };
+    let mut i = 0;
+    while i < n {
+        while i < n && matches!(b[i], ' ' | '\t' | '\n' | ';' | '{' | '}') {
+            i += 1;
+        }
+        if i >= n {
+            break;
+        }
+        // Addresses: numbers, $, ranges, steps, /re/ and \cREc (with I and M), then ! and blanks.
+        loop {
+            if i >= n {
+                break;
+            }
+            match b[i] {
+                '0'..='9' | '$' | ',' | '~' | '+' | '!' | ' ' | '\t' => i += 1,
+                '/' | '\\' => {
+                    let d = if b[i] == '/' {
+                        i += 1;
+                        '/'
+                    } else {
+                        let Some(d) = b.get(i + 1).copied() else {
+                            i = n;
+                            break;
+                        };
+                        i += 2;
+                        d
+                    };
+                    i = skip(i, d);
+                    while i < n && matches!(b[i], 'I' | 'M') {
+                        i += 1;
                     }
-                    if let Some(p) = r.find('w') {
-                        if flags.contains('w') {
-                            let f = &r[p + 1..];
-                            let rest_line = line.find(f).map(|i| &line[i..]).unwrap_or(f);
-                            add(f, rest_line);
+                }
+                _ => break,
+            }
+        }
+        if i >= n || matches!(b[i], '{' | '}' | ';' | '\n') {
+            continue;
+        }
+        let c = b[i];
+        i += 1;
+        match c {
+            'w' | 'W' => {
+                let end = eol(i);
+                add_file(i, end, &mut out);
+                i = end;
+            }
+            'e' => {
+                runs = true;
+                i = eol(i);
+            }
+            's' => {
+                let Some(d) = b.get(i).copied() else { break };
+                i = skip(skip(i + 1, d), d);
+                while i < n {
+                    match b[i] {
+                        '0'..='9' | 'g' | 'p' | 'i' | 'I' | 'm' | 'M' => i += 1,
+                        'e' => {
+                            runs = true;
+                            i += 1;
                         }
+                        'w' => {
+                            let end = eol(i + 1);
+                            add_file(i + 1, end, &mut out);
+                            i = end;
+                            break;
+                        }
+                        _ => break,
                     }
                 }
-                _ => {}
+            }
+            'y' => {
+                let Some(d) = b.get(i).copied() else { break };
+                i = skip(skip(i + 1, d), d);
+            }
+            'a' | 'i' | 'c' | 'r' | 'R' | '#' => i = eol(i),
+            ':' | 'b' | 't' | 'T' | 'l' | 'L' | 'q' | 'Q' => {
+                while i < n && !matches!(b[i], ';' | '\n' | '}') {
+                    i += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    // Weak candidates: anything after a w that follows a separator, address end or flag.
+    let mut weak: Vec<String> = Vec::new();
+    for (k, ch) in b.iter().enumerate() {
+        if !matches!(ch, 'w' | 'W') {
+            continue;
+        }
+        let before = if k == 0 { ';' } else { b[k - 1] };
+        if !(matches!(
+            before,
+            '/' | ';'
+                | '{'
+                | '}'
+                | '!'
+                | '\n'
+                | ','
+                | '$'
+                | 'g'
+                | 'p'
+                | 'i'
+                | 'I'
+                | 'm'
+                | 'M'
+                | 'e'
+        ) || before.is_ascii_digit())
+        {
+            continue;
+        }
+        let mut w2 = Vec::new();
+        add_file(k + 1, eol(k + 1), &mut w2);
+        for f in w2 {
+            if !out.contains(&f) && !weak.contains(&f) {
+                weak.push(f);
             }
         }
     }
-    (out, runs)
+    (out, weak, runs)
 }
 
-/// The rest of s after the next unescaped delimiter d.
-fn skip_delim(s: &str, d: char) -> &str {
-    let mut esc = false;
-    for (i, c) in s.char_indices() {
-        if esc {
-            esc = false;
-        } else if c == '\\' {
-            esc = true;
-        } else if c == d {
-            return &s[i + c.len_utf8()..];
-        }
-    }
-    ""
-}
-
-/// For sed and gsed: (files its scripts write, it runs a shell command, a script the guard
-/// cannot read). Scripts come from -e/--expression, -f/--file (read when readable), or the first
-/// non-option word.
-fn sed_writes(c: &shell::SimpleCmd, cwd: &Path) -> (Vec<String>, bool, bool) {
+/// For sed and gsed: (files its scripts write, weak candidates, it runs a shell command, a
+/// script the guard cannot read). Scripts come from -e/--expression, -f/--file (read when
+/// readable), or the first non-option word. Short flags are scanned as clusters (-ne, -nf, -sf,
+/// -nEf): e and f take the rest of the word or the next word, l takes a number that is skipped,
+/// i ends the cluster (a backup suffix).
+fn sed_writes(c: &shell::SimpleCmd, cwd: &Path) -> (Vec<String>, Vec<String>, bool, bool) {
     let rest = c.argv.get(1..).unwrap_or(&[]);
     let mut scripts: Vec<String> = Vec::new();
     let mut unseen = false;
     let mut explicit = false;
     let mut i = 0;
     let mut first_word = None;
+    let mut files: Vec<String> = Vec::new();
+    let mut only_words = false;
+    let read_script_file = |f: Option<String>, scripts: &mut Vec<String>, unseen: &mut bool| match f
+        .map(|f| cwd.join(f))
+        .and_then(|p| std::fs::read_to_string(p).ok())
+    {
+        Some(s) => scripts.push(s),
+        None => *unseen = true,
+    };
     while i < rest.len() {
         let w = rest[i].as_str();
-        if w == "-e" || w == "--expression" {
-            explicit = true;
-            scripts.extend(rest.get(i + 1).cloned());
-            i += 2;
-        } else if let Some(s) = w.strip_prefix("--expression=") {
-            explicit = true;
-            scripts.push(s.to_string());
-            i += 1;
-        } else if w == "-f" || w == "--file" || w.starts_with("--file=") {
-            explicit = true;
-            let f = w
-                .strip_prefix("--file=")
-                .map(String::from)
-                .or_else(|| rest.get(i + 1).cloned());
-            i += if w.starts_with("--file=") { 1 } else { 2 };
-            match f
-                .map(|f| cwd.join(f))
-                .and_then(|p| std::fs::read_to_string(p).ok())
-            {
-                Some(s) => scripts.push(s),
-                None => unseen = true,
-            }
-        } else if w.starts_with("-e") && w.len() > 2 && !w.starts_with("--") {
-            explicit = true;
-            scripts.push(w[2..].to_string());
-            i += 1;
-        } else if w.starts_with('-') {
-            i += 1;
-        } else {
+        if only_words || !w.starts_with('-') || w == "-" {
             if first_word.is_none() {
                 first_word = Some(w.to_string());
             }
             i += 1;
+        } else if w == "--" {
+            only_words = true;
+            i += 1;
+        } else if let Some(long) = w.strip_prefix("--") {
+            let (name, val) = match long.split_once('=') {
+                Some((n, v)) => (n, Some(v.to_string())),
+                None => (long, None),
+            };
+            i += 1;
+            match name {
+                "expression" => {
+                    explicit = true;
+                    match val {
+                        Some(v) => scripts.push(v),
+                        None => {
+                            scripts.extend(rest.get(i).cloned());
+                            i += 1;
+                        }
+                    }
+                }
+                "file" => {
+                    explicit = true;
+                    let f = match val {
+                        Some(v) => Some(v),
+                        None => {
+                            i += 1;
+                            rest.get(i - 1).cloned()
+                        }
+                    };
+                    read_script_file(f, &mut scripts, &mut unseen);
+                }
+                "line-length" if val.is_none() => i += 1,
+                _ => {}
+            }
+        } else {
+            // A cluster of short flags.
+            let chars: Vec<char> = w[1..].chars().collect();
+            i += 1;
+            let mut k = 0;
+            while k < chars.len() {
+                let c = chars[k];
+                let tail: String = chars[k + 1..].iter().collect();
+                match c {
+                    'e' | 'f' | 'l' => {
+                        let val = if tail.is_empty() {
+                            i += 1;
+                            rest.get(i - 1).cloned()
+                        } else {
+                            Some(tail)
+                        };
+                        match c {
+                            'e' => {
+                                explicit = true;
+                                scripts.extend(val);
+                            }
+                            'f' => {
+                                explicit = true;
+                                read_script_file(val, &mut scripts, &mut unseen);
+                            }
+                            _ => {}
+                        }
+                        break;
+                    }
+                    'i' => break,
+                    _ => k += 1,
+                }
+            }
         }
     }
     if !explicit {
         scripts.extend(first_word);
     }
-    let mut files = Vec::new();
+    let mut weak = Vec::new();
     let mut runs = false;
     for s in &scripts {
-        let (f, r) = sed_script_writes(s);
+        let (f, wk, r) = sed_script_writes(s);
         files.extend(f);
+        weak.extend(wk);
         runs |= r;
     }
-    (files, runs, unseen)
+    (files, weak, runs, unseen)
 }
 
 /// A write command whose target the guard cannot see: a glob or variable in a path word, or
@@ -3036,7 +3183,16 @@ fn unseen_path_writer(c: &shell::SimpleCmd) -> Option<String> {
     }
     let script_first = matches!(name, "sed" | "gsed" | "awk" | "gawk");
     let mut skipped = !script_first;
+    let mut skip_next = false;
     for w in rest {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if script_first && matches!(w.as_str(), "-l" | "--line-length") {
+            skip_next = true; // sed -l N: the number is not the script
+            continue;
+        }
         if w.starts_with('-') && !w.contains('/') {
             continue;
         }
@@ -3496,7 +3652,13 @@ fn structured(cmd: &str, paths: &Paths, v: &mut Verdicts) {
         }
         if matches!(name.as_str(), "sed" | "gsed") {
             let base = paths.root.join(&cmd_cwd);
-            let (files, runs, unseen) = sed_writes(&c, &base);
+            let (files, weak, runs, unseen) = sed_writes(&c, &base);
+            for f in weak {
+                let rel = paths.resolve(&cmd_cwd, &f);
+                v.add(paths.classify(&rel, true).map(|(p, why)| {
+                    (p, format!("{name} may write a protected path ({f}): {why}"))
+                }));
+            }
             if runs {
                 v.add(Some((Permission::Ask, format!("{name} runs a shell command (the e command or the s///e flag), so the guard cannot see what runs. Ask the owner."))));
             }
@@ -6269,6 +6431,10 @@ mod tests {
             "git config -f .git/config sequence.editor x",
             "git config diff.external /tmp/x",
             "git config set core.sshCommand x",
+            "git config set --value x core.sshCommand evil",
+            "git config --url https://x core.sshCommand evil",
+            "git -c submodule.x.update='!evil' status",
+            "git config submodule.x.update '!evil'",
             "git config protocol.ext.allow always",
             "git config --global protocol.allow always",
             "git ls-remote -u 'sh x' origin",
@@ -6284,6 +6450,8 @@ mod tests {
             "git config get core.editor",
             "git config user.name t",
             "git ls-remote origin",
+            "git config protocol.version 2",
+            "git -c protocol.version=2 fetch origin",
         ] {
             assert_ne!(cmd(c), Permission::Deny, "{c}");
         }
@@ -6306,6 +6474,58 @@ mod tests {
             "sed -n 'p;w ~/.bashrc' x",
         ] {
             assert_eq!(cmd(c), Permission::Deny, "{c}");
+        }
+        // Round 16: clusters, no blank after w, ';' inside an address or s body, {w file}, busybox.
+        for c in [
+            "sed -e p -ne 'w ~/.claude/settings.json' x",
+            "sed -n 'w~/.claude/settings.json' x",
+            "sed -n 'w/home/u/.claude/settings.json' x",
+            "sed -n 'w.github/workflows/ci.yml' x",
+            "sed -l 1 -n 'w ~/.claude/settings.json' x",
+            "sed --line-length 1 -n 'w ~/.claude/settings.json' x",
+            "sed -n '/a;b/w ~/.claude/settings.json' x",
+            "sed -n 's/[;]/z/w ~/.claude/settings.json' x",
+            "sed -n '1{w ~/.claude/settings.json}' x",
+            "sed -n '/x/{p;w ~/.ssh/authorized_keys}' x",
+            "sed -nEe 'w ~/.bashrc' x",
+            "sed -ne'w ~/.bashrc' x",
+            "busybox sed -n 'w ~/.bashrc' x",
+            "sed -n 'y/a;b/c;d/;w ~/.bashrc' x",
+            "sed -n 'a hi;there\nw ~/.bashrc' x",
+        ] {
+            assert_eq!(cmd(c), Permission::Deny, "{c}");
+        }
+        // A script file: the guard reads it from the working directory (-nf, -sf, -nEf, -f).
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("scr"), "w ~/.claude/settings.json\n").unwrap();
+        for flags in ["-nf", "-sf", "-nEf", "-f", "-n -f", "--file="] {
+            let c = if flags == "--file=" {
+                "sed --file=scr payload.json".to_string()
+            } else {
+                format!("sed {flags} scr payload.json")
+            };
+            let raw = serde_json::json!({"tool_input": {"command": c}}).to_string();
+            let r = decide(&raw, Some(d.path()), Tamper::Missing);
+            assert_eq!(r.permission, Permission::Deny, "{c}");
+        }
+        assert_eq!(cmd("sed 'ecmd' f"), Permission::Ask);
+        assert_eq!(cmd("busybox sed 's/a/b/e' f"), Permission::Ask);
+        for c in [
+            "sed -n 'p' x",
+            "sed -ne 'p' x",
+            "sed -nE 's/(a|b)+/c/g' x",
+            "sed -e 's/a/b/;s/c/d/' x",
+            "sed '/a;b/d' x",
+            "sed -n '/foo/{p;q}' x",
+            "sed -l 5 -n p x",
+            "sed -n '$!{h;d}' x",
+            "sed 's/\\w*/x/g;s/a/w b/' x",
+            "sed '1a hello world' x",
+            "sed 'y/abc/xyz/' x",
+            "busybox sed -n '/a/p' x",
+            "sed -i.bak 's/a/b/' src/a.ts",
+        ] {
+            assert_eq!(cmd(c), Permission::Allow, "{c}");
         }
         for c in [
             "sed 's/x/touch evil/e' f",

@@ -391,9 +391,8 @@ const RESERVED: [&str; 15] = [
     "!", "{", "}", "if", "then", "else", "elif", "fi", "do", "done", "while", "until", "time",
     "builtin", "coproc",
 ];
-const SHELLS: [&str; 9] = [
-    "sh", "bash", "zsh", "dash", "ksh", "ash", "mksh", "fish", "busybox",
-];
+// busybox is a transparent wrapper (wrapper_skip): busybox sed / busybox sh -c run as the applet.
+const SHELLS: [&str; 8] = ["sh", "bash", "zsh", "dash", "ksh", "ash", "mksh", "fish"];
 
 fn is_assign(w: &str) -> bool {
     let Some((k, _)) = w.split_once('=') else {
@@ -429,7 +428,8 @@ fn wrapper_skip(name: &str, rest: &[String]) -> Option<usize> {
         "ionice" => &["-c", "-n", "-p"],
         // exec [-cl] [-a NAME] command: -a takes a name; the command is what runs.
         "exec" => &["-a"],
-        "command" | "nohup" | "setsid" | "unbuffer" | "caffeinate" | "watch" | "chronic" => &[],
+        "command" | "nohup" | "setsid" | "unbuffer" | "caffeinate" | "watch" | "chronic"
+        | "busybox" => &[],
         _ => return None,
     };
     let mut i = 0;

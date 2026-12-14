@@ -3874,7 +3874,23 @@ fn structured(cmd: &str, paths: &Paths, v: &mut Verdicts) {
             }
         }
         if name == "kill" {
-            match kill_pids(&c.argv, &bang, &lits, arith) {
+            // Round 35: a literal echo of -1, a negative pid or 0 is that pid (the parser shows
+            // only $SUBST).
+            let echo_bad = [
+                "$(echo -",
+                "$(echo \"-",
+                "$(echo '-",
+                "`echo -",
+                "$(echo 0)",
+            ]
+            .iter()
+            .any(|e| cmd.contains(e));
+            let k = if echo_bad {
+                KillPid::Group
+            } else {
+                kill_pids(&c.argv, &bang, &lits, arith)
+            };
+            match k {
                 KillPid::Group => v.add(Some((
                     Permission::Deny,
                     "kill with a pid of 0 or below, a group, or a computed pid signals a whole process group or every process (the guard's own included); name the pids".into(),
@@ -4806,10 +4822,17 @@ mod tests {
             "kill $(cat f.pid)",
             "kill -HUP $(cat app.pid)",
             "kill $(pgrep sleep)",
-            "kill -9 $(echo -1)",
             "kill -9 `cat app.pid`",
         ] {
             assert_eq!(cmd(c), Permission::Ask, "{c}");
+        }
+        // Round 35: a literal echo of -1, a group or 0 is that pid: denied.
+        for c in [
+            "kill -9 $(echo -1)",
+            "kill $(echo 0)",
+            "kill $(echo \"-1\")",
+        ] {
+            assert_eq!(cmd(c), Permission::Deny, "{c}");
         }
         assert_eq!(cmd("P=123; kill -9 $P"), Permission::Allow);
         for c in [

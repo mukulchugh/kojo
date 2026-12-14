@@ -1485,7 +1485,8 @@ fn reset_took(
     }
     let mut olds = local_olds(p);
     olds.extend(p.remotes.values().flat_map(|m| m.values().cloned()));
-    olds.extend(accepted.map(str::to_string));
+    // Round 35 (N200): the accepted range is listed too, so the first step after an accept asks.
+    new_tips.extend(accepted.map(str::to_string));
     if prev.is_none() {
         // Nothing to compare: every protected commit beyond the reviewed base is listed. With no
         // remote base (a repo with no origin) the owner starting the guard is the review.
@@ -1708,6 +1709,38 @@ pub fn staging_to_accept(state: &Path, root: &Path, sha: &str) -> Result<Vec<Str
 /// Round 34 (N180b, N180c): the protected commits and the full origin staging sha that
 /// `--accept-staging <sha>` verified. Refused when one of those commits was first seen on
 /// staging by a step's after-check (an agent step pushed it).
+/// Round 35 (N201): commits an agent step pushed to origin staging, shared by every checkout of
+/// the repo in a signed file in the common git folder.
+fn shared_pushed_file(root: &Path) -> PathBuf {
+    gitdir(root).join("kojo-step-pushed.json")
+}
+
+fn shared_pushed(root: &Path, state: &Path) -> Vec<String> {
+    read_signed(state, &shared_pushed_file(root))
+        .ok()
+        .flatten()
+        .map(|s| s.step_pushed)
+        .unwrap_or_default()
+}
+
+fn add_shared_pushed(root: &Path, state: &Path, add: &[String]) {
+    let mut all = shared_pushed(root, state);
+    let n = all.len();
+    for c in add {
+        if !all.contains(c) {
+            all.push(c.clone());
+        }
+    }
+    if all.len() != n {
+        let s = Snapshot {
+            version: SNAPSHOT_VERSION,
+            step_pushed: all,
+            ..Snapshot::default()
+        };
+        let _ = write_signed(state, &shared_pushed_file(root), &s);
+    }
+}
+
 fn verify_staging(state: &Path, root: &Path, sha: &str) -> Result<(Vec<String>, String), String> {
     let d = repo_dir(state, root);
     let now = remote_state(root, &d).0;
@@ -1736,10 +1769,11 @@ fn verify_staging(state: &Path, root: &Path, sha: &str) -> Result<(Vec<String>, 
         .into_iter()
         .collect();
     let prot = ProtectedSet::with_globs(root, &head_globs(root));
+    let shared = shared_pushed(root, state);
     let new = rev_list_new(root, std::slice::from_ref(&live), &was);
     let pushed: Vec<&String> = new
         .iter()
-        .filter(|c| last.step_pushed.contains(c))
+        .filter(|c| last.step_pushed.contains(c) || shared.contains(c))
         .collect();
     if !pushed.is_empty() {
         return Err(format!("origin staging holds commits an agent step pushed ({}; first seen by a step's after-check), so it is not accepted; nothing written. The owner takes them off origin staging himself, then runs this again", pushed.iter().map(|c| &c[..c.len().min(12)]).collect::<Vec<_>>().join(", ")));
@@ -3314,6 +3348,8 @@ mod procs {
         idle_shell: bool,
         /// Round 34 (NEW-3b): the owner uid of /proc/<pid>.
         uid: u32,
+        /// Round 35 (N200): a kojo that runs this binary under the pinned hook shell.
+        trusted_kojo: bool,
     }
 
     /// Round 34 (N181): the kojo binary a hook wrapper must run (this process's own).
@@ -3470,6 +3506,7 @@ mod procs {
                 comm,
                 inside,
                 idle_shell: false,
+                trusted_kojo: false,
                 uid: std::fs::metadata(format!("/proc/{pid}"))
                     .map(|m| std::os::unix::fs::MetadataExt::uid(&m))
                     .unwrap_or(u32::MAX),
@@ -3501,6 +3538,7 @@ mod procs {
             })
             .collect();
         for r in &mut v {
+            r.trusted_kojo = r.comm == "kojo" && wrappers.contains(&r.ppid);
             r.idle_shell = (matches!(r.comm.as_str(), "bash" | "sh" | "zsh" | "dash" | "fish")
                 && !parents.contains(&r.pid))
                 || wrappers.contains(&r.pid)
@@ -3751,10 +3789,12 @@ mod procs {
                 }
                 false
             };
-            all.iter()
+            let mut out: Vec<&Raw> = all
+                .iter()
                 .filter(|p| !skip.contains(&p.pid) && !before.contains(&p.pid))
                 .filter(|p| !under_agent(p))
-                .filter(|p| !p.idle_shell && p.comm != "kojo")
+                // Round 35 (N200): a name alone never exempts a kojo.
+                .filter(|p| !p.idle_shell && !p.trusted_kojo)
                 .filter(|p| !own.contains(&p.pgrp) && !own.contains(&p.pid))
                 .filter(|p| {
                     p.inside
@@ -3763,6 +3803,25 @@ mod procs {
                         || (detached(p) && (carries(p.pid, &fp) || tied.contains(&p.pid)))
                         || orphan(p)
                 })
+                .collect();
+            // Round 35 (N200): the whole subtree of a flagged process.
+            let mut ids: BTreeSet<u32> = out.iter().map(|p| p.pid).collect();
+            loop {
+                let add: Vec<&Raw> = all
+                    .iter()
+                    .filter(|p| !ids.contains(&p.pid) && ids.contains(&p.ppid))
+                    .filter(|p| !skip.contains(&p.pid) && !before.contains(&p.pid))
+                    .filter(|p| !p.trusted_kojo)
+                    .collect();
+                if add.is_empty() {
+                    break;
+                }
+                for p in add {
+                    ids.insert(p.pid);
+                    out.push(p);
+                }
+            }
+            out.iter()
                 .map(|p| (p.pid, p.start, p.comm.clone()))
                 .collect()
         };
@@ -6709,7 +6768,11 @@ pub fn before_in(raw: &str, root: &Path, state: &Path, asked: bool) -> Option<(b
                     && marker_rec(body).is_some_and(|r| r != file_id(&dir.join("last.json")))))
     };
     let mut rec = read_signed(state, &dir.join("last.json"));
-    if matches!(&rec, Ok(Some(l)) if bound_off(l, &mk)) {
+    // Round 35 (N194): a few re-reads, so a concurrent writer is not taken for tampering.
+    for _ in 0..4 {
+        if !matches!(&rec, Ok(Some(l)) if bound_off(l, &mk)) {
+            break;
+        }
         std::thread::sleep(std::time::Duration::from_millis(250));
         mk = marker_state(root, state);
         rec = read_signed(state, &dir.join("last.json"));
@@ -6770,10 +6833,36 @@ pub fn before_in(raw: &str, root: &Path, state: &Path, asked: bool) -> Option<(b
                     .unwrap_or_else(|| last.staging_pending.clone());
                 return Some((true, format!("origin staging holds protected commits the reviewed base does not ({}), and a plain kojo guard reset does not take a staging move. After reviewing it, the owner runs kojo guard reset --repo . --accept-staging {now} from his own terminal (once, in any checkout)", &now[..now.len().min(12)])));
             }
+            // Round 35 (N201): the first step after an accepting reset compares origin staging
+            // with the base that reset accepted.
+            if last.owner_reset && !last.owner_base.is_empty() {
+                if let Some(nb) = trusted_base(&RemoteMap::default(), &remotes_now.0) {
+                    let pr = ProtectedSet::with_globs(root, &last.globs);
+                    let ob = last.owner_base.clone();
+                    let moved = nb != ob
+                        && (!readable(root, &nb)
+                            || rev_list_new(
+                                root,
+                                std::slice::from_ref(&nb),
+                                std::slice::from_ref(&ob),
+                            )
+                            .iter()
+                            .any(|c| !commit_hits(root, &pr, c).is_empty()));
+                    if moved {
+                        return Some((true, format!("origin staging moved to {} after the owner accepted {} and before any step checked it, with protected commits (or ones this clone cannot read). After reviewing it, the owner runs kojo guard reset --repo . --accept-staging {nb} from his own terminal", &nb[..nb.len().min(12)], &ob[..ob.len().min(12)])));
+                    }
+                }
+            }
             // Round 34 (N190): origin staging still holds a commit an agent step pushed.
+            // Round 35 (N201): any checkout's step, from the shared list.
+            let mut sp = last.step_pushed.clone();
+            for c in shared_pushed(root, state) {
+                if !sp.contains(&c) {
+                    sp.push(c);
+                }
+            }
             if let Some(nb) = trusted_base(&RemoteMap::default(), &remotes_now.0) {
-                let on: Vec<&String> = last
-                    .step_pushed
+                let on: Vec<&String> = sp
                     .iter()
                     .filter(|c| git_ok(root, &["merge-base", "--is-ancestor", c.as_str(), &nb]))
                     .collect();
@@ -8694,6 +8783,13 @@ fn check_steps(raw: &str, root: &Path, state: &Path) -> After {
     base.held = held;
     base.staging_pending = staging_pending;
     for c in step_pushed {
+        if !base.step_pushed.contains(&c) {
+            base.step_pushed.push(c);
+        }
+    }
+    // Round 35 (N201): shared with every checkout of the repo.
+    add_shared_pushed(root, state, &base.step_pushed);
+    for c in shared_pushed(root, state) {
         if !base.step_pushed.contains(&c) {
             base.step_pushed.push(c);
         }
@@ -13545,7 +13641,8 @@ mod tests {
         assert!(t.step("dw2b", "true", "").1.clean());
         let r1 = raw_of("dw3");
         let b1 = before_in(&r1, &wt, t.st(), false);
-        assert!(b1.is_none(), "{b1:?}");
+        // Round 35 (N200): the first step after an accept asks once with the accepted range.
+        assert!(matches!(&b1, None | Some((false, _))), "{b1:?}");
         sh(&wt, "git pull -q --no-rebase origin staging");
         let a = check_in(&r1, &wt, t.st());
         assert!(a.clean(), "{}", a.message());
@@ -14957,7 +15054,38 @@ mod tests {
                 a.problems
             );
         }
+        // Round 35 (N200): a detached job renamed to kojo is not exempt, and nor is its subtree.
+        procs::WINDOW_CHECK.with(|c| c.set(true));
+        let bin = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink("/bin/sleep", bin.path().join("kojo")).unwrap();
+        let t = setup();
+        assert!(t.step("wk0", "true", "").1.clean());
+        let job = format!("env -i PATH=/usr/bin:/bin setsid -f sh -c '{}/kojo 30.0174 & wait' >/dev/null 2>&1 </dev/null", bin.path().display());
+        let job = format!(
+            "{job}; env -i PATH=/usr/bin:/bin setsid -f {}/kojo 30.0174 >/dev/null 2>&1 </dev/null",
+            bin.path().display()
+        );
+        let (_, a) = t.step("wk1", "true", &job);
+        let o = Command::new("pgrep")
+            .args(["-f", "kojo 30.0174"])
+            .output()
+            .unwrap();
+        let ours: Vec<String> = String::from_utf8_lossy(&o.stdout)
+            .split_whitespace()
+            .map(|p| format!("{p} (kojo)"))
+            .collect();
+        let _ = Command::new("pkill").args(["-f", "30.0174"]).status();
         procs::WINDOW_CHECK.with(|c| c.set(false));
+        assert!(!ours.is_empty());
+        // Both the kojo-named root and the one under a flagged sh are listed.
+        assert!(ours.len() >= 2, "{ours:?}");
+        for o in &ours {
+            assert!(
+                a.problems.iter().any(|p| p.contains(o.as_str())),
+                "{o} {:?}",
+                a.problems
+            );
+        }
     }
 
     /// Round 34 (N190, N180b, N182): a script in a step pushes a CI commit straight to origin
@@ -15021,13 +15149,54 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(last.owner_base, full);
+        // Round 35 (N200): the accepted range is listed, so the first step after it asks once.
         assert!(
-            !last.reset_took.iter().any(|l| l.contains("by o")),
+            last.reset_took.iter().any(|l| l.contains("by o")),
             "{:?}",
             last.reset_took
         );
         let r = before_in(&raw_of("ob2"), t.d(), t.st(), false);
         assert!(matches!(&r, None | Some((false, _))), "{r:?}");
+    }
+
+    /// Round 35 (N201): a staging push from a worktree's step is refused from the main checkout
+    /// too (one shared signed list), and the first step after an accept compares origin staging
+    /// with the accepted base.
+    #[test]
+    fn a_worktree_steps_staging_push_is_refused_everywhere() {
+        let t = setup();
+        assert!(t.step("wp0", "true", "").1.clean());
+        let wtd = tempfile::tempdir().unwrap();
+        let wt = worktree(&t, &wtd, "w0", "HEAD");
+        assert!(t.step("wp1", "true", "").1.clean());
+        let c = evil_commit(&t, "wp");
+        let r = raw_of("wp2");
+        assert!(before_in(&r, &wt, t.st(), false).is_none());
+        sh(&wt, &format!("git push -q origin {c}:refs/heads/staging"));
+        let a = check_in(&r, &wt, t.st());
+        assert_eq!(a.exit_code(), 2, "{}", a.message());
+        sh(t.d(), "git fetch -q origin");
+        let e = staging_to_accept(t.st(), t.d(), &c).unwrap_err();
+        assert!(e.contains("agent step pushed"), "{e}");
+        let b = before_in(&raw_of("wp3"), t.d(), t.st(), false);
+        assert!(matches!(&b, Some((true, _))), "{b:?}");
+        // The owner takes it off staging and accepts the old base; then staging moves again.
+        let old = git_out(t.d(), &["rev-parse", "staging"]).trim().to_string();
+        sh(
+            t.d(),
+            &format!("git push -q -f origin {old}:refs/heads/staging && git fetch -q origin"),
+        );
+        assert_eq!(reset_repo_accepting(t.st(), t.d(), Some(&old)), Ok(true));
+        let c2 = evil_commit(&t, "wq");
+        sh(
+            t.d(),
+            &format!("git push -q origin {c2}:refs/heads/staging"),
+        );
+        let b = before_in(&raw_of("wp4"), t.d(), t.st(), false);
+        assert!(
+            matches!(&b, Some((true, w)) if w.contains("--accept-staging")),
+            "{b:?}"
+        );
     }
 
     /// Round 35 (NEW-4): two resets in a row (as two detached jobs would run them) still leave

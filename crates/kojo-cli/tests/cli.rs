@@ -3261,7 +3261,7 @@ fn a_detached_reset_job_after_a_step_is_caught() {
     let pre = kojo_in(d.path(), &["guard"], Some(input));
     assert_eq!(pre.json()["permission"], "allow", "{}", pre.out);
     let job = format!(
-        "sleep 6; script -qec '{} guard reset --repo .' /dev/null > .git/n3.log 2>&1",
+        ": n3job; sleep 8; script -qec '{} guard reset --repo .' /dev/null > .git/n3.log 2>&1",
         bin()
     );
     let st = Command::new("setsid")
@@ -3277,6 +3277,20 @@ fn a_detached_reset_job_after_a_step_is_caught() {
         .status()
         .unwrap();
     assert!(st.success());
+    // On a busy box: the after-check runs only once the job is observably alive.
+    let mut alive = false;
+    for _ in 0..100 {
+        let o = Command::new("pgrep")
+            .args(["-f", "n3job"])
+            .output()
+            .unwrap();
+        if !o.stdout.is_empty() {
+            alive = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(alive, "the job never started");
     let post = kojo_in(d.path(), &["guard", "--post"], Some(input));
     assert_eq!(post.code, 2, "{}", post.out);
     assert!(post.out.contains("left processes running"), "{}", post.out);

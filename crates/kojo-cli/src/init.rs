@@ -736,8 +736,7 @@ fn resign(root: &Path, ticket: &kojo_core::post_guard::InitTicket, out: &mut Out
         Ok(true) => out.line("GUARD  re-signed the checked state for the files init wrote"),
         Ok(false) => {}
         Err(why) => out.line(format!(
-            "GUARD  not re-signed ({why}); if the guard locks the next agent step, review the change and run rm -rf '{}' from your own terminal",
-            kojo_core::post_guard::state_root().display()
+            "GUARD  not re-signed ({why}); if the guard locks the next agent step, review the change and run kojo guard reset --repo . from your own terminal"
         )),
     }
 }

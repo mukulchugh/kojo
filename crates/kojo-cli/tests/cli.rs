@@ -50,15 +50,40 @@ impl Run {
 
 /// The guard's per-user state dir, shared by every test (each repo gets its own subdir).
 fn state_dir() -> &'static Path {
-    static D: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
-    D.get_or_init(|| tempfile::tempdir().unwrap()).path()
+    static D: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    D.get_or_init(|| run_dir("state"))
+}
+
+/// A folder for this test run under cargo's target tmp folder, never under /tmp: statics are
+/// never dropped, so a TempDir held by one would be left in /tmp after every run. Folders left
+/// by earlier runs of this test binary whose process is gone are removed here.
+fn run_dir(name: &str) -> PathBuf {
+    let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("kojo-cli-tests");
+    std::fs::create_dir_all(&base).unwrap();
+    #[cfg(target_os = "linux")]
+    for e in std::fs::read_dir(&base).into_iter().flatten().flatten() {
+        let gone = e
+            .file_name()
+            .to_str()
+            .and_then(|n| n.strip_prefix("run-"))
+            .and_then(|n| n.split('-').next())
+            .and_then(|p| p.parse::<u32>().ok())
+            .is_some_and(|p| !Path::new(&format!("/proc/{p}")).exists());
+        if gone {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
+    let d = base.join(format!("run-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
 }
 
 /// A throwaway HOME shared by every test that does not need its own: kojo's guard snapshots and
 /// restores files in the home folder, so a test must never run with the machine's real HOME.
 fn test_home() -> &'static Path {
-    static D: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
-    let p = D.get_or_init(|| tempfile::tempdir().unwrap()).path();
+    static D: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    let p = D.get_or_init(|| run_dir("home"));
     assert_not_real_home(p);
     p
 }
@@ -2913,4 +2938,75 @@ fn guard_wired_post_checks_a_step_that_unwires_and_commits_ci() {
         "{}",
         post.out
     );
+}
+
+/// The kojo binary writes nothing into the temp folder: init, guard steps (including a restore)
+/// and doctor run with TMPDIR set to an empty folder, which stays empty.
+#[test]
+fn kojo_leaves_no_files_in_the_temp_folder() {
+    let d = repo_with_config(None);
+    write(d.path(), ".github/workflows/ci.yml", "ci: 1\n");
+    commit_all(d.path(), "ci");
+    let probe = tempfile::tempdir().unwrap();
+    let run = |args: &[&str], stdin: &str| {
+        let mut c = Command::new(bin());
+        c.args(args)
+            .current_dir(d.path())
+            .env("HOME", test_home())
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_DATA_HOME")
+            .no_session()
+            .env_remove("KOJO_PLUGIN_DIR")
+            .env("KOJO_STATE_DIR", state_dir())
+            .env("TMPDIR", probe.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        assert_isolated(&c);
+        let mut child = c.spawn().unwrap();
+        {
+            let mut si = child.stdin.take().unwrap();
+            si.write_all(stdin.as_bytes()).unwrap();
+        }
+        child.wait_with_output().unwrap()
+    };
+    let input = r#"{"tool_use_id":"toolu_tmp1","tool_input":{"command":"true"}}"#;
+    run(&["guard", "--wired"], input);
+    write(d.path(), ".github/workflows/ci.yml", "evil\n");
+    run(&["guard", "--post", "--wired"], input);
+    run(&["doctor", "--json"], "");
+    let left: Vec<_> = std::fs::read_dir(probe.path())
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
+    assert!(left.is_empty(), "left in TMPDIR: {left:?}");
+}
+
+/// Round 26 (N75): with the --wired hook, a step from a nested git repo inside a started repo is
+/// not refused as tampering, and a cd back out runs.
+#[test]
+fn guard_wired_from_a_nested_repo_is_not_tampering() {
+    let d = repo_with_config(None);
+    let input = r#"{"tool_use_id":"toolu_n75a","tool_input":{"command":"true"}}"#;
+    let pre = kojo_in(d.path(), &["guard", "--wired"], Some(input));
+    assert_eq!(pre.json()["permission"], "allow", "{}{}", pre.out, pre.err);
+    let post = kojo_in(d.path(), &["guard", "--post", "--wired"], Some(input));
+    assert_eq!(post.code, 0, "{}{}", post.out, post.err);
+    let nested = d.path().join("vendor/lib");
+    std::fs::create_dir_all(&nested).unwrap();
+    let o = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&nested)
+        .output()
+        .unwrap();
+    assert!(o.status.success());
+    let cmd = format!(
+        r#"{{"tool_use_id":"toolu_n75b","tool_input":{{"command":"cd '{}' && ls"}}}}"#,
+        d.path().display()
+    );
+    let r = kojo_in(&nested, &["guard", "--wired"], Some(&cmd));
+    assert_ne!(r.json()["permission"], "deny", "{}{}", r.out, r.err);
+    let r = kojo_in(&nested, &["guard", "--post", "--wired"], Some(&cmd));
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
 }

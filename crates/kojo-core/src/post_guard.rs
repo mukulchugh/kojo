@@ -77,6 +77,12 @@ struct Snapshot {
     /// put back) is refused.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     marker_sha: String,
+    /// Round 26 (N76): the marker file's identity (device, inode, change time) when this record
+    /// was written. A copy put back (cp, or rename of a saved copy) has a new inode or a newer
+    /// ctime, which no user can set back, so an old record and old marker put back together
+    /// are refused.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    marker_id: String,
     /// Inode of each top-level home folder that was a real folder (~/.claude, ~/.codex ...): when
     /// one is moved away in a step, the guard finds where it went by this number.
     root_ids: BTreeMap<String, u64>,
@@ -305,6 +311,7 @@ fn write_last(state: &Path, dir: &Path, snap: &Snapshot) -> Result<(), String> {
             mark_outside(&root, state)?;
         }
         snap.marker_sha = marker_sha(&root);
+        snap.marker_id = marker_id(&root);
     }
     write_signed(state, &dir.join("last.json"), &snap)?;
     // Round 25 (N67): a link or folder planted at the seen marker is removed (only the link,
@@ -321,6 +328,28 @@ fn write_last(state: &Path, dir: &Path, snap: &Snapshot) -> Result<(), String> {
         }
     }
     write_nofollow(&m, b"seen", 0o600)
+}
+
+/// The git-folder marker's dev:inode:ctime (nanoseconds), empty when there is none.
+fn marker_id(root: &Path) -> String {
+    let Ok(md) = std::fs::symlink_metadata(outside_marker(root)) else {
+        return String::new();
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        format!(
+            "{}:{}:{}",
+            md.dev(),
+            md.ino(),
+            md.ctime() as i128 * 1_000_000_000 + md.ctime_nsec() as i128
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = md;
+        String::new()
+    }
 }
 
 /// sha256 of the git-folder marker as it is now, empty when there is none.
@@ -459,8 +488,15 @@ fn inherit_from_main(root: &Path, state: &Path, dir: &Path, blobs: &Path) -> Res
     // origin/staging commit from main's signed record or from the guard's own ls-remote (the
     // remote's main or master when there is no staging), never the local tracking ref, which a
     // step can move with update-ref. Home and git-folder files go by the main record.
-    let on_base = trusted_base(&last.remotes, &r.0)
-        .is_some_and(|b| git_ok(root, &["merge-base", "--is-ancestor", "HEAD", &b]));
+    // N77: and the local tracking ref, when there is one, must agree with it.
+    let on_base = trusted_base(&last.remotes, &r.0).is_some_and(|b| {
+        let local = git_line(
+            root,
+            &["rev-parse", "--verify", "-q", "refs/remotes/origin/staging"],
+        );
+        (local.is_empty() || local == b)
+            && git_ok(root, &["merge-base", "--is-ancestor", "HEAD", &b])
+    });
     let keys: BTreeSet<&String> = last.files.keys().chain(now.files.keys()).collect();
     let empty = Entry::default();
     let mut differs: Vec<String> = keys
@@ -630,17 +666,35 @@ pub fn wired_gap(cwd: &Path, root: Option<&Path>) -> Option<String> {
     wired_gap_in(cwd, root, &state_root())
 }
 
+/// The nearest folder at or above `cwd` that the guard has a record for (round 26, N75): a step
+/// run from a nested repo, a submodule or a plain folder inside a managed repo is guarded as
+/// that repo's step.
+pub fn guarded_root(cwd: &Path) -> Option<PathBuf> {
+    guarded_in(cwd, &state_root())
+}
+
+fn guarded_in(cwd: &Path, state: &Path) -> Option<PathBuf> {
+    let here = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    here.ancestors()
+        .find(|a| repo_dir(state, a).join("last.json").exists())
+        .map(Path::to_path_buf)
+}
+
 fn wired_gap_in(cwd: &Path, root: Option<&Path>, state: &Path) -> Option<String> {
     if root.is_some_and(configured) {
         return None;
     }
     let here = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-    let base = root.map(Path::to_path_buf).unwrap_or_else(|| {
-        here.ancestors()
-            .find(|a| repo_dir(state, a).join("last.json").exists())
-            .map(Path::to_path_buf)
-            .unwrap_or(here.clone())
-    });
+    // Tampering only when this repo (or, outside git, the managed repo this folder was in) is
+    // one the guard knows: a nested repo, a submodule or a plain folder is not (N75).
+    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let base = match (root, guarded_in(&here, state)) {
+        (Some(r), Some(g)) if canon(r) == g => r.to_path_buf(),
+        (Some(r), _) if managed(r, state) => r.to_path_buf(),
+        (Some(_), _) => return None,
+        (None, Some(g)) => g,
+        (None, None) => return None,
+    };
     let dir = repo_dir(state, &base);
     let put = restore_wiring(&base, state, &dir);
     let what = if root.is_none() {
@@ -1946,16 +2000,29 @@ fn read_entry(abs: &Path, blobs: &Path, idx: Option<&String>) -> Entry {
 /// Local git config except the four tracking keys a normal push or remote add writes
 /// (remote.*.url, remote.*.fetch, branch.*.remote, branch.*.merge).
 fn risky_config(root: &Path) -> Vec<String> {
-    git(root, &["config", "--local", "--list"])
+    let keep = |l: &&str| {
+        let k = l.split('=').next().unwrap_or("").to_ascii_lowercase();
+        !((k.starts_with("remote.") && k.ends_with(".fetch"))
+            || (k.starts_with("branch.") && (k.ends_with(".remote") || k.ends_with(".merge"))))
+    };
+    let mut v: Vec<String> = git(root, &["config", "--local", "--list"])
         .unwrap_or_default()
         .lines()
-        .filter(|l| {
-            let k = l.split('=').next().unwrap_or("").to_ascii_lowercase();
-            !((k.starts_with("remote.") && k.ends_with(".fetch"))
-                || (k.starts_with("branch.") && (k.ends_with(".remote") || k.ends_with(".merge"))))
-        })
+        .filter(keep)
         .map(str::to_string)
-        .collect()
+        .collect();
+    // Round 26 (N78): with extensions.worktreeConfig, a worktree's own config.worktree
+    // (core.hooksPath, say) applies too, and --local does not show it.
+    if git_line(root, &["config", "--bool", "extensions.worktreeConfig"]) == "true" {
+        v.extend(
+            git(root, &["config", "--worktree", "--list"])
+                .unwrap_or_default()
+                .lines()
+                .filter(keep)
+                .map(|l| format!("worktree:{l}")),
+        );
+    }
+    v
 }
 
 fn refs(root: &Path) -> BTreeMap<String, String> {
@@ -2174,7 +2241,11 @@ mod procs {
     /// Variables whose value differs for every agent session (round 25, N66). Constant ones
     /// (CLAUDECODE=1, CLAUDE_CODE_ENTRYPOINT=cli, the CURSOR_* paths every shell on a box shares)
     /// would tie other sessions' processes, and the box's own, to this step.
-    pub const SESSION_KEYS: &[&str] = &["CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_BRIDGE_SESSION_ID"];
+    pub const SESSION_KEYS: &[&str] = &[
+        "CLAUDE_CODE_SESSION_ID",
+        "CLAUDE_CODE_BRIDGE_SESSION_ID",
+        "CLAUDE_CODE_REMOTE_SESSION_ID",
+    ];
 
     /// The session variables among `vars`, with their values.
     pub fn session_fp(vars: impl Iterator<Item = (String, String)>) -> Vec<(String, String)> {
@@ -2212,6 +2283,32 @@ mod procs {
             })
             .collect();
         fp.iter().all(|(k, v)| env.get(k) == Some(v))
+    }
+
+    /// At kill time (round 26): the pid is still tied to this agent session: it carries the
+    /// session's own id variables, or, when the hook has none (Codex, Cursor), it is in the repo
+    /// or shares a session or process group with a process that is.
+    #[cfg(target_os = "linux")]
+    pub fn still_tied(root: &Path, pid: u32) -> bool {
+        let fp = fingerprint();
+        if !fp.is_empty() {
+            return carries(pid, &fp);
+        }
+        let all = scan(root);
+        let Some(p) = all.iter().find(|q| q.pid == pid) else {
+            return false;
+        };
+        p.inside
+            || all.iter().any(|q| {
+                q.inside
+                    && q.pid != pid
+                    && ((p.sid > 1 && q.sid == p.sid) || (p.pgrp > 1 && q.pgrp == p.pgrp))
+            })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn still_tied(_root: &Path, _pid: u32) -> bool {
+        true
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -2759,6 +2856,26 @@ thread_local! {
 fn write_nofollow_via(path: &Path, tmp: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
     let dir = path.parent().ok_or("no parent folder")?;
     no_link_in(dir)?;
+    // Round 26: the path checks alone leave a window between the last check and the open or
+    // rename. On Linux the folder is opened once, component by component with O_NOFOLLOW, and
+    // the temp file and rename then go through that open folder (/proc/self/fd/N), so a link
+    // swapped in on the way after the check cannot move the write anywhere else.
+    #[cfg(target_os = "linux")]
+    let held = open_dir_nofollow(dir)?;
+    #[cfg(target_os = "linux")]
+    let (path, tmp) = match &held {
+        Some(fd) => {
+            use std::os::unix::io::AsRawFd;
+            let base = PathBuf::from(format!("/proc/self/fd/{}", fd.as_raw_fd()));
+            (
+                base.join(path.file_name().ok_or("no file name")?),
+                base.join(tmp.file_name().ok_or("no file name")?),
+            )
+        }
+        None => (path.to_path_buf(), tmp.to_path_buf()),
+    };
+    #[cfg(target_os = "linux")]
+    let (path, tmp) = (path.as_path(), tmp.as_path());
     let mut o = std::fs::OpenOptions::new();
     o.write(true).create_new(true);
     #[cfg(unix)]
@@ -2822,6 +2939,66 @@ const O_NOFOLLOW: Option<i32> = Some(0x0100);
     target_os = "freebsd"
 )))]
 const O_NOFOLLOW: Option<i32> = None;
+
+/// O_DIRECTORY for the same Linux targets (None elsewhere).
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64")
+))]
+const O_DIRECTORY: Option<i32> = Some(0o200000);
+#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+const O_DIRECTORY: Option<i32> = Some(0o40000);
+#[cfg(all(
+    target_os = "linux",
+    not(any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "riscv64",
+        target_arch = "aarch64",
+        target_arch = "arm"
+    ))
+))]
+const O_DIRECTORY: Option<i32> = None;
+
+/// Opens the absolute folder `dir` one component at a time, each relative to the folder opened
+/// before it and with O_NOFOLLOW, so no link anywhere on the way is followed. Ok(None) when
+/// this target cannot do that (no known flags or no /proc); Err when a component is a link.
+#[cfg(target_os = "linux")]
+fn open_dir_nofollow(dir: &Path) -> Result<Option<std::fs::File>, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+    let (Some(nf), Some(dflag)) = (O_NOFOLLOW, O_DIRECTORY) else {
+        return Ok(None);
+    };
+    if !dir.is_absolute() || !Path::new("/proc/self/fd").is_dir() {
+        return Ok(None);
+    }
+    let open = |p: &Path| {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(nf | dflag)
+            .open(p)
+    };
+    let mut cur = open(Path::new("/")).map_err(|e| format!("cannot open /: {e}"))?;
+    let mut so_far = PathBuf::from("/");
+    for c in dir.components() {
+        match c {
+            std::path::Component::RootDir => {}
+            std::path::Component::Normal(n) => {
+                so_far.push(n);
+                let next = PathBuf::from(format!("/proc/self/fd/{}", cur.as_raw_fd())).join(n);
+                cur = open(&next).map_err(|_| {
+                    format!(
+                        "{} became a link while restoring (or is gone); not written",
+                        so_far.display()
+                    )
+                })?;
+            }
+            _ => return Err(format!("{} is not a resolved folder", dir.display())),
+        }
+    }
+    Ok(Some(cur))
+}
 
 /// Err when any component of `dir` (an absolute, resolved path) is a symlink now: a link
 /// swapped in after the path was resolved would send the write somewhere else.
@@ -4406,11 +4583,11 @@ pub fn before_in(raw: &str, root: &Path, state: &Path, asked: bool) -> Option<(b
             return Some((true, format!("the guard's marker in the git folder ({}) is not signed by this guard: it was written before round 25, edited by a script, or signed by a key that was wiped with the state folder, so its list of used resets cannot be trusted. The owner runs kojo guard reset --repo . from their own terminal once (it signs a new marker)", outside_marker(root).display())));
         }
         Ok(Some(last))
-            if !last.marker_sha.is_empty()
-                && matches!(mk, Marker::Ok(_))
-                && marker_sha(root) != last.marker_sha =>
+            if matches!(mk, Marker::Ok(_))
+                && ((!last.marker_sha.is_empty() && marker_sha(root) != last.marker_sha)
+                    || (!last.marker_id.is_empty() && marker_id(root) != last.marker_id)) =>
         {
-            return Some((true, format!("the guard's marker in the git folder ({}) is signed but is not the one the record was written beside (an older copy was put back, which would bring back used reset numbers), so it is refused. {}.", outside_marker(root).display(), clear(state))));
+            return Some((true, format!("the guard's marker in the git folder ({}) is signed but is not the file the record was written beside (its content, or its inode or change time, differs: a copy was put back, which would bring back used reset numbers), so it is refused. {}.", outside_marker(root).display(), clear(state))));
         }
         Ok(Some(_)) if read_marker(root).is_none() => {
             return Some((true, missing_record(root, state, &dir, &format!("the guard's marker in the git folder ({}) is gone while the record is there: it was deleted (only the guard writes it), so the record can no longer be trusted", outside_marker(root).display()))));
@@ -4445,7 +4622,7 @@ pub fn before_in(raw: &str, root: &Path, state: &Path, asked: bool) -> Option<(b
                 .collect();
             if !alive.is_empty() {
                 let pids: Vec<u32> = alive.iter().map(|p| p.0).collect();
-                if !kills_only(raw, &pids) {
+                if !kills_only(raw, &pids) || !pids.iter().all(|p| procs::still_tied(root, *p)) {
                     let list: Vec<String> =
                         alive.iter().map(|(p, c)| format!("{p} ({c})")).collect();
                     verdict = Some((false, format!("a process an earlier step started is still running: {}. It could still write, commit or push, so every step needs the owner's yes until it stops. The owner checks it.", list.join(", "))));
@@ -8848,6 +9025,16 @@ mod tests {
         std::fs::remove_file(outside_marker(t.d())).unwrap();
         let raw = json!({"tool_use_id": "g1", "tool_input": {"command": "true"}}).to_string();
         assert!(before_in(&raw, t.d(), t.st(), false).is_none());
+        // Round 26 (N75): with no record, no marker and no wiring left, nothing tells this repo
+        // from an unrelated one, so the --wired check leaves it alone too.
+        assert!(wired_gap_in(t.d(), Some(t.d()), t.st()).is_none());
+        // With the record still there (wiring and kojo.json committed away), it is tampering.
+        let t = setup();
+        assert!(t.step("g2", "true", "").1.clean());
+        sh(
+            t.d(),
+            "git rm -q kojo.json && git commit -qm drop && rm -rf .claude .cursor",
+        );
         let why = wired_gap_in(t.d(), Some(t.d()), t.st()).expect("denied");
         assert!(
             why.contains("no longer looks like a repo kojo manages"),
@@ -9145,7 +9332,7 @@ mod tests {
         std::fs::write(&m, &old).unwrap();
         assert!(matches!(marker_state(t.d(), t.st()), Marker::Ok(_)));
         let (deny, why) = before_in(&raw_of("o1"), t.d(), t.st(), false).expect("denied");
-        assert!(deny && why.contains("not the one the record"), "{why}");
+        assert!(deny && why.contains("not the file the record"), "{why}");
     }
 
     /// Round 25 (N71): a link at the git-folder marker stops the reset before anything is
@@ -9304,6 +9491,13 @@ mod tests {
         assert_eq!(get(&wt, CI).unwrap(), "evil\n");
         let (deny, why) = before_in(&raw_of("f2"), &wt, t.st(), false).expect("refused");
         assert!(deny, "{why}");
+        // N77: the same done between steps by a job, then a worktree at that commit.
+        let t = setup();
+        assert!(t.step("h0", "true", "").1.clean());
+        sh(t.d(), forge);
+        let wt = worktree(&t, &wtd, "forged2", "origin/staging");
+        let (deny, why) = before_in(&raw_of("h1"), &wt, t.st(), false).expect("refused");
+        assert!(deny, "{why}");
         // The main checkout with a change since its last step: a worktree does not start.
         let t = setup();
         assert!(t.step("g0", "true", "").1.clean());
@@ -9327,7 +9521,8 @@ mod tests {
         let od = out.path().join("d");
         put(&od, "settings.local.json", "outside\n");
         let swap = format!(
-            "mv .claude ../claude-away-$$ && ln -s '{}' .claude",
+            "mv .claude '{}' && ln -s '{}' .claude",
+            out.path().join("away").display(),
             od.display()
         );
         let (_, a) = t.step("l1", "true", &swap);
@@ -9452,6 +9647,99 @@ mod tests {
         ] {
             assert!(!ok(c), "{c}");
         }
+    }
+
+    /// Round 26 (N75): a step from a nested repo, a submodule or a plain folder is not tampering:
+    /// the --wired check leaves it alone and the managed parent is the repo that is guarded.
+    #[test]
+    fn nested_repos_submodules_and_plain_folders_are_not_tampering() {
+        let t = setup();
+        assert!(t.step("n0", "true", "").1.clean());
+        let top = std::fs::canonicalize(t.d()).unwrap();
+        let nested = t.d().join("vendor/lib");
+        std::fs::create_dir_all(&nested).unwrap();
+        sh(&nested, "git init -q");
+        assert!(wired_gap_in(&nested, Some(&nested), t.st()).is_none());
+        assert_eq!(guarded_in(&nested, t.st()), Some(top.clone()));
+        let sub = tempfile::tempdir().unwrap();
+        sh(sub.path(), "git init -q && git -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m s");
+        sh(
+            t.d(),
+            &format!(
+                "git -c protocol.file.allow=always submodule add -q '{}' deps/sm",
+                sub.path().display()
+            ),
+        );
+        let sm = t.d().join("deps/sm");
+        assert!(wired_gap_in(&sm, Some(&sm), t.st()).is_none());
+        assert_eq!(guarded_in(&sm, t.st()), Some(top.clone()));
+        let plain = tempfile::tempdir().unwrap();
+        assert!(wired_gap_in(plain.path(), None, t.st()).is_none());
+        assert_eq!(guarded_in(plain.path(), t.st()), None);
+        // F1 holds: the managed repo's own .git moved away is still refused.
+        std::fs::rename(t.d().join(".git"), t.d().join(".git-moved")).unwrap();
+        let why = wired_gap_in(t.d(), None, t.st()).expect("denied");
+        assert!(why.contains("not inside a git repo"), "{why}");
+        std::fs::rename(t.d().join(".git-moved"), t.d().join(".git")).unwrap();
+    }
+
+    /// Round 26 (N76): the old record and the old marker put back together (plain copies, no
+    /// key) are refused: the marker file's inode or change time is not the recorded one.
+    #[test]
+    fn an_old_record_and_marker_put_back_together_are_refused() {
+        let t = setup();
+        let last = repo_dir(t.st(), t.d()).join("last.json");
+        let m = outside_marker(t.d());
+        let (rec0, mk0) = (std::fs::read(&last).unwrap(), std::fs::read(&m).unwrap());
+        assert!(t.step("p1", "true", "").1.clean());
+        assert!(t.step("p2", "true", "").1.clean());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&last, &rec0).unwrap();
+        std::fs::write(&m, &mk0).unwrap();
+        let (deny, why) = before_in(&raw_of("p3"), t.d(), t.st(), false).expect("denied");
+        assert!(deny && why.contains("not the file the record"), "{why}");
+        // A saved copy renamed into place is refused the same way.
+        let t = setup();
+        let last = repo_dir(t.st(), t.d()).join("last.json");
+        let m = outside_marker(t.d());
+        let keep = t.home.path().join("mk");
+        std::fs::copy(&m, &keep).unwrap();
+        let rec0 = std::fs::read(&last).unwrap();
+        assert!(t.step("q1", "true", "").1.clean());
+        std::fs::write(&last, &rec0).unwrap();
+        std::fs::rename(&keep, &m).unwrap();
+        let (deny, why) = before_in(&raw_of("q2"), t.d(), t.st(), false).expect("denied");
+        assert!(deny, "{why}");
+    }
+
+    /// Round 26 (N78): a job that commits kojo.json away and deletes the hook files between steps
+    /// is refused, and the files come back (a record keeps the repo managed).
+    #[test]
+    fn unwiring_between_steps_is_refused_and_put_back() {
+        let t = setup();
+        assert!(t.step("u0", "true", "").1.clean());
+        sh(
+            t.d(),
+            "git rm -q kojo.json && git commit -qm drop && rm -f .claude/settings.local.json .cursor/hooks.json",
+        );
+        assert!(!configured(t.d()));
+        let (deny, why) = before_in(&raw_of("u1"), t.d(), t.st(), false).expect("denied");
+        assert!(deny, "{why}");
+        assert!(t.d().join("kojo.json").exists(), "{why}");
+        assert!(t.d().join(".claude/settings.local.json").exists(), "{why}");
+    }
+
+    /// Round 26 (N78): a worktree whose own config sets core.hooksPath does not start by itself.
+    #[test]
+    fn a_worktree_that_sets_core_hookspath_does_not_start() {
+        let t = setup();
+        sh(t.d(), "git config extensions.worktreeConfig true");
+        assert!(t.step("c0", "true", "").1.clean());
+        let wtd = tempfile::tempdir().unwrap();
+        let wt = worktree(&t, &wtd, "hp", "HEAD");
+        sh(&wt, "git config --worktree core.hooksPath .evil-hooks");
+        let (deny, why) = before_in(&raw_of("c1"), &wt, t.st(), false).expect("refused");
+        assert!(deny, "{why}");
     }
 
     /// Round 24 (N54): a plain repo (no kojo.json, no kojo guard in its own hook files) with the

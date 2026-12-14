@@ -163,6 +163,7 @@ pub fn pinned_git(root: &Path) -> Vec<(String, String)> {
         for ev in [
             "PreToolUse",
             "PostToolUse",
+            "PostToolUseFailure",
             "beforeShellExecution",
             "afterShellExecution",
             "afterFileEdit",
@@ -224,6 +225,7 @@ pub fn pinned_shas(root: &Path) -> Vec<String> {
         for ev in [
             "PreToolUse",
             "PostToolUse",
+            "PostToolUseFailure",
             "beforeShellExecution",
             "afterShellExecution",
             "afterFileEdit",
@@ -300,6 +302,16 @@ fn events(file: &str) -> (&'static [&'static str], &'static [&'static str]) {
         )
     } else {
         (&["PreToolUse"], &["PostToolUse"])
+    }
+}
+
+/// After-step events init writes but an older wiring may lack (round 26): checked when present,
+/// never required, so a repo wired before them keeps passing.
+fn optional_post(file: &str) -> &'static [&'static str] {
+    if file == CURSOR {
+        &[]
+    } else {
+        &["PostToolUseFailure"]
     }
 }
 
@@ -399,6 +411,9 @@ fn file_problems_pins(file: &str, v: &Value, pins: bool) -> (bool, Vec<String>) 
     };
     let pre = step(pre_events, false, &mut problems);
     let post = step(post_events, true, &mut problems);
+    for ev in optional_post(file) {
+        let _ = step(&[ev], true, &mut problems);
+    }
     if any && !pre {
         problems.push(format!(
             "{file} does not run kojo guard before each tool call"
@@ -553,7 +568,11 @@ pub fn wire_for(root: &Path, exe: &str, sha: &str, rt: &Runtimes) -> Result<Vec<
         }
         let before = v.clone();
         let (pre_events, post_events) = events(file);
-        for ev in pre_events.iter().chain(post_events) {
+        for ev in pre_events
+            .iter()
+            .chain(post_events)
+            .chain(optional_post(file))
+        {
             drop_guard(&mut v, ev);
         }
         if file == CLAUDE_SHARED {
@@ -579,6 +598,13 @@ pub fn wire_for(root: &Path, exe: &str, sha: &str, rt: &Runtimes) -> Result<Vec<
             push_event(
                 &mut v,
                 "PostToolUse",
+                json!({"matcher": MATCHER, "hooks": [{"type": "command", "command": post}]}),
+            );
+            // A failed tool call gets PostToolUseFailure instead of PostToolUse (round 26): the
+            // after-check runs for it too, so its before snapshot is never left in flight.
+            push_event(
+                &mut v,
+                "PostToolUseFailure",
                 json!({"matcher": MATCHER, "hooks": [{"type": "command", "command": post}]}),
             );
         }
@@ -759,7 +785,7 @@ pub fn verify_wiring(
         let (pre, post) = events(file);
         let hooks = v.get("hooks").and_then(Value::as_object);
         for (ev, _) in hooks.into_iter().flatten() {
-            let is_post = post.contains(&ev.as_str());
+            let is_post = post.contains(&ev.as_str()) || optional_post(file).contains(&ev.as_str());
             if !is_post && !pre.contains(&ev.as_str()) {
                 return Err(format!(
                     "{file} has a {ev} hook, which kojo init does not write"
@@ -881,7 +907,7 @@ pub fn binary_warnings(root: &Path) -> Vec<String> {
             continue;
         };
         let (pre, post) = events(file);
-        for ev in pre.iter().chain(post) {
+        for ev in pre.iter().chain(post).chain(optional_post(file)) {
             for (c, _) in commands(&v, ev) {
                 if let Some((_, exe, _)) = parse(&c) {
                     exes.push(exe);

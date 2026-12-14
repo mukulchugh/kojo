@@ -45,7 +45,7 @@ Or in Claude Code, from the marketplace: `/plugin marketplace add <owner>/kojo`,
 - **Worktree start:** `kojo guard reset --repo .` now saves the files it sees, so a new worktree can start from the main checkout's owner start. Tracked files are compared with HEAD when HEAD is on `origin/staging` (or the default branch when there is no staging), so a worktree made from the latest staging after your merge starts by itself. Otherwise the message says: run one step in the main checkout, or `kojo guard reset --repo .` here.
 - **Safe writes:** every file the guard writes (records, markers, restores) goes through one temp-file-and-rename writer that never follows a link. A link or folder planted at the state folder's `seen-*` marker is replaced, never written through.
 - **Reset checks first:** a link or folder at `.git/kojo-guard-seen` stops `kojo guard reset` before anything changes and prints `FIX: rm '<path>'`.
-- **Marker binding:** each record holds the hash of the marker it was written beside, so an older signed marker put back is refused.
+- **Marker binding:** each record holds the hash of the marker it was written beside and, since round 26, the marker file's inode and change time. An older record and marker put back together are refused when the marker's content, inode or change time differs (a write-back or rename changes the change time). Someone who forges both with the readable key is the documented limit.
 - **Folder links:** a file under your own folder link is resolved once, and refused when the link now leads somewhere else.
 - **Doctor:** `kojo doctor` warns `guard not started` in a wired repo with no record (FIX: `kojo guard reset --repo .`).
 
@@ -54,6 +54,15 @@ Or in Claude Code, from the marketplace: `/plugin marketplace add <owner>/kojo`,
 - **Pushes:** a commit counts as already on the remote only when ls-remote showed it before the step. A step that only moves a local tracking ref is not reported as "reached a remote".
 - **Folder links in the repo:** a `.claude` or `.cursor` swapped for a link is a change. The guard removes the link (never its target), puts the real folder back with the saved files, and never writes through it. Every restore is refused when its folder resolves outside the repo (repo files) or home (home files) at write time; your own recorded home links keep working.
 - **kill:** only `kill` or `pkill` aimed at the listed pids runs without an ask. A negative pid, `-1`, an unlisted pid after `--`, `-0` or `-STOP`, and `pkill -v` or `--inverse` all ask. `/bin/kill` and `builtin kill` follow the same rules.
+- **Worktree base, between steps:** a worktree also does not start when the local `refs/remotes/origin/staging` differs from the trusted base (the ls-remote result or the main checkout's record).
+- **Nested repos and plain folders:** a `--wired` step from a nested repo, a submodule or a folder outside git is tampering only when no managed repo is found above it. Outside git with none, it runs. `mv .git` in a managed repo is still refused and put back.
+- **Unwired between steps:** deleting `kojo.json` and the hook files between steps is refused and the files are put back.
+- **Worktree config:** a worktree that sets `core.hooksPath` (or other code-running keys) in its own `config.worktree` does not start by itself.
+- **Session ids:** `CLAUDE_CODE_REMOTE_SESSION_ID` now counts as a per-session id too.
+- **Failed tool calls:** `kojo init` also wires `PostToolUseFailure` to the after-check. Older wirings without it still pass.
+- **Kill re-check:** right before a listed pid is let through, the guard checks the pid still belongs to the step's session (or repo). A pid reused by another process asks.
+- **Safe writes (Linux):** the writer opens the target folder one part at a time without following links and writes through that open folder, so a link swapped in after the check cannot move the write.
+- **Temp files:** every test cleans up its temp folders, and the gate checks that a run leaves nothing in `TMPDIR`.
 
 ## Quickstart
 

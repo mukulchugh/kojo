@@ -598,7 +598,15 @@ fn run_guard(verify: bool, post: bool, wired: bool) -> i32 {
         }
     }
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let root = kojo_core::git::toplevel(&cwd);
+    let git_root = kojo_core::git::toplevel(&cwd);
+    let root = git_root.clone();
+    // Round 26 (N75): with the hook kojo init writes, a step from a nested repo, a submodule or a
+    // plain folder inside a managed repo is guarded as that managed repo's step.
+    let root = if wired {
+        kojo_core::post_guard::guarded_root(&cwd).or(root)
+    } else {
+        root
+    };
     if post {
         let blocked = |msg: &str| {
             let a = kojo_core::post_guard::After::problem(msg);
@@ -615,7 +623,7 @@ fn run_guard(verify: bool, post: bool, wired: bool) -> i32 {
         // Outside any git repo the --wired check is all there is. Inside one, the after-check
         // runs first (it puts back what the step changed, CI files included), then the --wired
         // check (round 25, N65).
-        if wired && root.is_none() {
+        if wired && git_root.is_none() {
             if let Some(msg) = kojo_core::post_guard::wired_gap(&cwd, None) {
                 return blocked(&msg);
             }
@@ -635,7 +643,7 @@ fn run_guard(verify: bool, post: bool, wired: bool) -> i32 {
         };
         let mut a = kojo_core::post_guard::check(&raw, &root);
         if wired {
-            if let Some(msg) = kojo_core::post_guard::wired_gap(&cwd, Some(&root)) {
+            if let Some(msg) = kojo_core::post_guard::wired_gap(&cwd, git_root.as_deref()) {
                 a.problems.push(msg);
             }
         }
@@ -649,7 +657,7 @@ fn run_guard(verify: bool, post: bool, wired: bool) -> i32 {
         return a.exit_code();
     }
     if wired {
-        if let Some(msg) = kojo_core::post_guard::wired_gap(&cwd, root.as_deref()) {
+        if let Some(msg) = kojo_core::post_guard::wired_gap(&cwd, git_root.as_deref()) {
             let d = guard::deny_with(&msg);
             eprintln!("{msg}");
             println!("{}", d.to_json());

@@ -10,7 +10,7 @@ This repository is structured in two layers:
 
 ## Install
 
-Needs Rust 1.82 or newer. Shellcheck is needed only for `kojo lint skills`.
+Needs Rust 1.89 or newer (the guard locks its record with std File::lock). Shellcheck is needed only for `kojo lint skills`.
 
 ```
 cargo build --release && sudo install -m 0755 target/release/kojo /usr/local/bin/kojo

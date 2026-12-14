@@ -6,7 +6,7 @@ members = ["crates/kojo-core", "crates/kojo-cli"]
 version = "2.2.0"
 edition = "2021"
 license = "MIT"
-rust-version = "1.82"
+rust-version = "1.89"
 
 [workspace.dependencies]
 clap = { version = "4.5", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }

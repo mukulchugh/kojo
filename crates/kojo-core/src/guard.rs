@@ -5198,7 +5198,7 @@ mod tests {
             let mut s = String::new();
             for _ in 0..len {
                 s.push_str(rng.pick(&pool));
-                if rng.next() % 4 != 0 {
+                if !rng.next().is_multiple_of(4) {
                     s.push(' ');
                 }
             }
@@ -5920,7 +5920,7 @@ mod tests {
                               r1: usize,
                               r2: usize|
              -> &'static str {
-                if allow_bad && r1 % 2 == 0 {
+                if allow_bad && r1.is_multiple_of(2) {
                     bad_slots += 1;
                     pick(bad, r2)
                 } else {

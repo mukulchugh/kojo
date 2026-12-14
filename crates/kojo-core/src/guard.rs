@@ -4597,6 +4597,17 @@ mod tests {
     }
 
     #[test]
+    fn an_agent_cannot_run_the_owner_reset() {
+        for c in [
+            "kojo guard reset --repo .",
+            "/usr/local/bin/kojo guard reset --repo /x",
+            "cd /tmp && kojo guard reset",
+        ] {
+            assert_eq!(permission(c), Permission::Deny, "{c}");
+        }
+    }
+
+    #[test]
     fn writers_with_globs_or_variables_ask() {
         // A HOME or XDG folder under /tmp must not turn the Allow cases into Ask.
         set_test_dirs(Some(PathBuf::from("/nonexistent/home")), None, None);

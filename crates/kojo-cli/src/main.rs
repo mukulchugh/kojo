@@ -23,6 +23,18 @@ struct Cli {
     cmd: Cmd,
 }
 
+/// Owner-only guard commands. The agent's text check denies every `kojo guard` it runs.
+#[derive(Subcommand)]
+enum GuardAction {
+    /// Clear this repo's guard lock after reviewing the change: removes the repo's record, which
+    /// the next step rebuilds from HEAD. Needs a terminal on stdin and stderr.
+    Reset {
+        /// The repo to clear (default: the current folder's repo).
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
+    },
+}
+
 #[derive(Subcommand)]
 enum Cmd {
     /// Onboard a repo: detect, ask up to 9 questions (7, plus the tracker team key and URL when a tracker is chosen), write kojo.json (never overwrites).
@@ -72,6 +84,8 @@ enum Cmd {
         /// The after-command check (PostToolUse hook).
         #[arg(long)]
         post: bool,
+        #[command(subcommand)]
+        action: Option<GuardAction>,
     },
     /// Rehearse one card locally: temp clone, synthetic branch, 1-line note, every core gate. No push, no merge.
     Try {
@@ -497,6 +511,38 @@ fn run_check(a: CheckArgs) -> i32 {
     emit(&r, a.json)
 }
 
+fn run_guard_reset(repo: &std::path::Path) -> i32 {
+    use std::io::IsTerminal;
+    if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
+        eprintln!("kojo guard reset: refused. Only the owner runs it, from their own terminal. FIX: review the change, then run it yourself (or rm -rf the state folder)");
+        return 2;
+    }
+    let Some(root) = kojo_core::git::toplevel(repo) else {
+        eprintln!(
+            "kojo guard reset: {} is not inside a git repo",
+            repo.display()
+        );
+        return 1;
+    };
+    match kojo_core::post_guard::reset_repo(&kojo_core::post_guard::state_root(), &root) {
+        Ok(true) => {
+            println!("kojo guard reset: cleared the record for {}. The next step runs and rebuilds it from HEAD", root.display());
+            0
+        }
+        Ok(false) => {
+            println!(
+                "kojo guard reset: no record for {} (nothing to clear)",
+                root.display()
+            );
+            0
+        }
+        Err(e) => {
+            eprintln!("kojo guard reset: {e}");
+            1
+        }
+    }
+}
+
 fn run_guard(verify: bool, post: bool) -> i32 {
     let exe = std::env::current_exe().ok();
     let here = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -832,7 +878,11 @@ fn main() {
             print!("{}", r.text(kojo_core::lint::LINT_OK));
             r.code()
         }
-        Cmd::Guard { verify, post } => run_guard(verify, post),
+        Cmd::Guard {
+            action: Some(GuardAction::Reset { repo }),
+            ..
+        } => run_guard_reset(&repo),
+        Cmd::Guard { verify, post, .. } => run_guard(verify, post),
         Cmd::Try {
             repo_root,
             json,

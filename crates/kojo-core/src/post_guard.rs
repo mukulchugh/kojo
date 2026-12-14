@@ -226,6 +226,18 @@ fn repo_dir(state: &Path, root: &Path) -> PathBuf {
     state.join(&h[..16])
 }
 
+/// The owner's clear for one repo (`kojo guard reset --repo .`): removes that repo's record and
+/// copies from the state folder. The next step finds no record, rebuilds it from HEAD and asks.
+/// Other repos' records stay. Returns whether a record existed.
+pub fn reset_repo(state: &Path, root: &Path) -> Result<bool, String> {
+    let d = repo_dir(state, root);
+    if !d.exists() {
+        return Ok(false);
+    }
+    std::fs::remove_dir_all(&d).map_err(|e| format!("cannot remove {}: {e}", d.display()))?;
+    Ok(true)
+}
+
 fn write_signed(state: &Path, file: &Path, snap: &Snapshot) -> Result<(), String> {
     let k = key(state)?;
     let body = serde_json::to_string(snap).map_err(|e| e.to_string())?;
@@ -2095,7 +2107,7 @@ pub fn before(raw: &str, root: &Path, asked: bool) -> Option<(bool, String)> {
 /// clears the record from their own terminal. There is no command for it in the agent's reach.
 fn clear(state: &Path) -> String {
     format!(
-        "Refused until they are restored to the checked state; tell the owner. The owner reviews the change, undoes it if they do not want it, then runs rm -rf '{}' from their own terminal (that is $KOJO_STATE_DIR, default ~/.local/state/kojo/guard); the next step runs and the record is rebuilt from HEAD",
+        "Refused until they are restored to the checked state; tell the owner. The owner reviews the change, undoes it if they do not want it, then runs kojo guard reset --repo . from their own terminal (or, as a fallback, rm -rf '{}', that is $KOJO_STATE_DIR, default ~/.local/state/kojo/guard); the next step runs and the record is rebuilt from HEAD",
         state.display()
     )
 }
@@ -4558,6 +4570,27 @@ mod tests {
         let r = resign_with(&t, &ticket, &|| None);
         assert!(r.is_err(), "{r:?}");
         assert!(pre_denies(&t, "i4"));
+    }
+
+    /// Round 19: the owner's reset clears one repo's lock and nothing else.
+    #[test]
+    fn reset_repo_clears_the_lock_for_that_repo_only() {
+        let t = setup();
+        let h = t.home.path().to_path_buf();
+        put(&h, ".bashrc", "owner\n");
+        let (_, a) = t.step("r0", "true", "");
+        assert!(a.clean(), "{}", a.message());
+        put(&h, ".bashrc", "changed\n");
+        assert!(pre_denies(&t, "r1"), "locked");
+        let other = tempfile::tempdir().unwrap();
+        let other_dir = repo_dir(t.st(), other.path());
+        std::fs::create_dir_all(&other_dir).unwrap();
+        assert_eq!(reset_repo(t.st(), t.d()), Ok(true));
+        assert!(other_dir.exists(), "another repo's record stays");
+        assert!(!pre_denies(&t, "r2"), "the record is rebuilt");
+        assert_eq!(reset_repo(t.st(), other.path()), Ok(true));
+        assert_eq!(reset_repo(t.st(), other.path()), Ok(false));
+        assert!(clear(t.st()).contains("kojo guard reset --repo ."));
     }
 
     /// Round 19: a folder over the watch limit is refused, not half watched.

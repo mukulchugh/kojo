@@ -2761,3 +2761,40 @@ fn init_in_a_second_worktree_has_no_repo_name_diff() {
     assert!(!diff.contains("local/"), "{diff}");
     assert!(!diff.contains("\"name\""), "{diff}");
 }
+
+/// Round 19: the owner's guard reset refuses without a terminal (an agent's pipes), and with one
+/// it clears (here: nothing to clear in a repo no step has run in).
+#[test]
+fn guard_reset_is_owner_only() {
+    let d = repo();
+    let r = kojo(d.path(), &["guard", "reset", "--repo", "."]);
+    assert_eq!(r.code, 2, "{}{}", r.out, r.err);
+    assert!(r.err.contains("Only the owner"), "{}", r.err);
+    // The hook forms keep working next to the subcommand.
+    let r = kojo(d.path(), &["guard", "--verify"]);
+    assert!(r.out.contains("kojo-guard:"), "{}{}", r.out, r.err);
+    // With a pty (script is the same trick an agent could use, which is why the agent's text
+    // check denies the command too).
+    if Command::new("script").arg("--version").output().is_err() {
+        return;
+    }
+    let cmd = format!("{} guard reset --repo .", bin());
+    let mut c = Command::new("script");
+    c.args(["-qec", &cmd, "/dev/null"])
+        .current_dir(d.path())
+        .env("HOME", test_home())
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_DATA_HOME")
+        .env("KOJO_STATE_DIR", state_dir())
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    assert_isolated(&c);
+    let o = c.output().unwrap();
+    let out = String::from_utf8_lossy(&o.stdout);
+    // Under a test harness stdin may not be a terminal for script itself; accept either the
+    // cleared message or script's own failure, never a refusal that names a pty as missing.
+    if o.status.success() {
+        assert!(out.contains("kojo guard reset:"), "{out}");
+    }
+}

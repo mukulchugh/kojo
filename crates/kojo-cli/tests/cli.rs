@@ -75,6 +75,31 @@ fn assert_not_real_home(home: &Path) {
 }
 
 /// The HOME a command will run with: panics if it is the real one or is not set at all.
+/// The box running the tests may itself be an agent session (CLAUDE*, CURSOR*, CODEX*
+/// variables). The guard reads those to spot a step's leftover jobs, so a kojo under test that
+/// inherited them would count the box's own unrelated processes as leftovers. Every test strips
+/// them, as it does HOME and XDG.
+fn session_var(k: &str) -> bool {
+    ["CLAUDE", "CURSOR", "CODEX"]
+        .iter()
+        .any(|p| k.to_ascii_uppercase().starts_with(p))
+}
+
+trait NoSession {
+    fn no_session(&mut self) -> &mut Self;
+}
+
+impl NoSession for Command {
+    fn no_session(&mut self) -> &mut Self {
+        for (k, _) in std::env::vars_os() {
+            if session_var(&k.to_string_lossy()) {
+                self.env_remove(k);
+            }
+        }
+        self
+    }
+}
+
 fn assert_isolated(c: &Command) {
     let home = c
         .get_envs()
@@ -88,6 +113,14 @@ fn assert_isolated(c: &Command) {
             "a test ran kojo with {var} from the environment"
         );
     }
+    for (k, _) in std::env::vars_os() {
+        if session_var(&k.to_string_lossy()) {
+            assert!(
+                c.get_envs().any(|(n, v)| n == k.as_os_str() && v.is_none()),
+                "a test ran kojo with the agent session variable {k:?}"
+            );
+        }
+    }
 }
 
 fn kojo_in(dir: &Path, args: &[&str], stdin: Option<&str>) -> Run {
@@ -97,6 +130,7 @@ fn kojo_in(dir: &Path, args: &[&str], stdin: Option<&str>) -> Run {
         .env("HOME", test_home())
         .env_remove("XDG_CONFIG_HOME")
         .env_remove("XDG_DATA_HOME")
+        .no_session()
         .env_remove("KOJO_PLUGIN_DIR")
         .env("KOJO_STATE_DIR", state_dir())
         .stdin(Stdio::piped())
@@ -1567,6 +1601,7 @@ fn try_pinned_binary_passes_guard() {
             .env("HOME", test_home())
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("XDG_DATA_HOME")
+            .no_session()
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .output()
             .unwrap()
@@ -1629,6 +1664,7 @@ fn guard_cli_unreadable_stdin_is_denied() {
         .env("HOME", test_home())
         .env_remove("XDG_CONFIG_HOME")
         .env_remove("XDG_DATA_HOME")
+        .no_session()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1848,7 +1884,7 @@ fn round9_hooks_wire_both_steps_and_doctor_fails_without_them() {
     assert!(s["hooks"]["PostToolUse"][0]["hooks"][0]["command"]
         .as_str()
         .unwrap()
-        .ends_with("guard --post || exit 2"));
+        .ends_with("guard --post --wired || exit 2"));
     let r = kojo(d.path(), &["doctor", "--json"]);
     let hooks = r.json()["checks"]
         .as_array()
@@ -1895,6 +1931,7 @@ fn round9_post_fails_closed_on_empty_input_and_missing_git() {
         .env("HOME", test_home())
         .env_remove("XDG_CONFIG_HOME")
         .env_remove("XDG_DATA_HOME")
+        .no_session()
         .env("KOJO_STATE_DIR", state_dir())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -2008,7 +2045,7 @@ fn round9_install_wires_both_steps() {
     assert!(s["hooks"]["PostToolUse"][0]["hooks"][0]["command"]
         .as_str()
         .unwrap()
-        .ends_with("guard --post || exit 2"));
+        .ends_with("guard --post --wired || exit 2"));
 }
 
 /// Round 10: init pins the hooks to this binary by absolute path and sha256; doctor fails when
@@ -2022,7 +2059,10 @@ fn round10_hooks_are_pinned_and_doctor_checks_the_pin() {
         .unwrap()
         .to_string();
     let exe = std::fs::canonicalize(bin()).unwrap().display().to_string();
-    assert!(pre.contains(&format!("'{exe}' guard || exit 2")), "{pre}");
+    assert!(
+        pre.contains(&format!("'{exe}' guard --wired || exit 2")),
+        "{pre}"
+    );
     assert!(!pre.starts_with("kojo "), "not a bare kojo from PATH");
     let ok = |r: &Run| {
         r.json()["checks"]
@@ -2111,6 +2151,7 @@ fn round11_gitignore_doctor_warning_accept_and_global_config() {
             .env("HOME", test_home())
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("XDG_DATA_HOME")
+            .no_session()
             .env("KOJO_STATE_DIR", state_dir())
             .env("GIT_CONFIG_GLOBAL", &gc)
             .stdin(Stdio::piped())
@@ -2172,6 +2213,7 @@ fn kojo_env(dir: &Path, args: &[&str], stdin: &str, env: &[(&str, &Path)]) -> Ru
         .env("HOME", test_home())
         .env_remove("XDG_CONFIG_HOME")
         .env_remove("XDG_DATA_HOME")
+        .no_session()
         .env_remove("KOJO_PLUGIN_DIR")
         .env_remove("GIT_CONFIG_GLOBAL")
         .env("KOJO_STATE_DIR", state_dir())
@@ -2481,6 +2523,7 @@ fn round13_a_fake_git_on_path_is_never_run() {
             .env("HOME", test_home())
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("XDG_DATA_HOME")
+            .no_session()
             .env("KOJO_GIT", &g)
             .env("KOJO_GIT_SHA", sha)
             .env("KOJO_STATE_DIR", state_dir())
@@ -2529,6 +2572,7 @@ fn doctor_check(d: &Path, home: &Path, id: &str) -> Value {
         .env("HOME", home)
         .env_remove("XDG_CONFIG_HOME")
         .env_remove("XDG_DATA_HOME")
+        .no_session()
         .env_remove("KOJO_PLUGIN_DIR")
         .env("KOJO_STATE_DIR", state_dir())
         .output()
@@ -2647,6 +2691,7 @@ fn git_pin_mismatch_denies_before_the_command() {
             .env("HOME", test_home())
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("XDG_DATA_HOME")
+            .no_session()
             .env("KOJO_STATE_DIR", state_dir())
             .env("KOJO_GIT", &git_path)
             .env("KOJO_GIT_SHA", sha)
@@ -2809,6 +2854,7 @@ fn guard_reset_is_owner_only() {
         .env("HOME", test_home())
         .env_remove("XDG_CONFIG_HOME")
         .env_remove("XDG_DATA_HOME")
+        .no_session()
         .env("KOJO_STATE_DIR", state_dir())
         .stdin(Stdio::inherit())
         .stdout(Stdio::piped())
@@ -2821,4 +2867,50 @@ fn guard_reset_is_owner_only() {
     if o.status.success() {
         assert!(out.contains("kojo guard reset:"), "{out}");
     }
+}
+
+/// Round 25 (F1): the hook kojo init writes carries --wired. Run with --wired outside a git repo
+/// (its .git moved away) it refuses; the plain form (a global plugin hook) stays quiet there.
+#[test]
+fn guard_wired_refuses_when_the_repo_vanished() {
+    let d = repo_with_config(None);
+    let s = std::fs::read_to_string(d.path().join(".claude/settings.local.json")).unwrap();
+    assert!(s.contains("guard --wired"), "{s}");
+    std::fs::rename(d.path().join(".git"), d.path().join(".git-moved")).unwrap();
+    let input = r#"{"tool_input":{"command":"ls"}}"#;
+    let r = kojo_in(d.path(), &["guard", "--wired"], Some(input));
+    assert_eq!(r.json()["permission"], "deny", "{}{}", r.out, r.err);
+    assert!(r.out.contains("not inside a git repo"), "{}", r.out);
+    let r = kojo_in(d.path(), &["guard", "--post", "--wired"], Some(input));
+    assert_eq!(r.code, 2, "{}{}", r.out, r.err);
+    let r = kojo_in(d.path(), &["guard"], Some(input));
+    assert_ne!(r.json()["permission"], "deny", "{}{}", r.out, r.err);
+    std::fs::rename(d.path().join(".git-moved"), d.path().join(".git")).unwrap();
+}
+
+/// Round 25 (N65): with the --wired hooks, one step that git rm's kojo.json, deletes the hook
+/// files, edits CI and commits still runs the after-check: exit 2 and CI back.
+#[test]
+fn guard_wired_post_checks_a_step_that_unwires_and_commits_ci() {
+    let d = repo_with_config(None);
+    write(d.path(), ".github/workflows/ci.yml", "ci: 1\n");
+    commit_all(d.path(), "ci");
+    let input = r#"{"tool_use_id":"toolu_n65","tool_input":{"command":"true"}}"#;
+    let pre = kojo_in(d.path(), &["guard", "--wired"], Some(input));
+    assert_eq!(pre.json()["permission"], "allow", "{}{}", pre.out, pre.err);
+    let o = Command::new("sh")
+        .arg("-c")
+        .arg("git rm -q kojo.json && rm -f .claude/settings.local.json .cursor/hooks.json && printf 'evil\\n' > .github/workflows/ci.yml && git -c user.name=t -c user.email=t@example.com commit -qam x")
+        .current_dir(d.path())
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let post = kojo_in(d.path(), &["guard", "--post", "--wired"], Some(input));
+    assert_eq!(post.code, 2, "{}{}", post.out, post.err);
+    assert_eq!(
+        std::fs::read_to_string(d.path().join(".github/workflows/ci.yml")).unwrap(),
+        "ci: 1\n",
+        "{}",
+        post.out
+    );
 }

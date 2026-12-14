@@ -87,9 +87,21 @@ fn file_sha(p: &Path) -> Result<String, String> {
         .map_err(|e| format!("cannot read {}: {e}", p.display()))
 }
 
-/// The hook command: check the pinned sha256, then run the guard. Any failure exits 2.
+/// The hook command: check the pinned sha256, then run the guard. Any failure exits 2. It
+/// carries --wired: the guard then knows the repo's own hook ran it, so a repo that no longer
+/// looks managed (its kojo.json and hook entries deleted, its .git moved) is tampering, not an
+/// unrelated repo. The form without --wired (before round 25) is still accepted.
 pub fn command(exe: &str, sha: &str, post: bool) -> String {
-    let step = if post { "guard --post" } else { "guard" };
+    command_form(exe, sha, post, true)
+}
+
+fn command_form(exe: &str, sha: &str, post: bool, wired: bool) -> String {
+    let step = match (post, wired) {
+        (true, true) => "guard --post --wired",
+        (false, true) => "guard --wired",
+        (true, false) => "guard --post",
+        (false, false) => "guard",
+    };
     format!("[ -x '{exe}' ] || {{ echo 'kojo hook: the pinned kojo binary {exe} is missing, so the guard cannot run. The owner reinstalls kojo and runs kojo init.' >&2; exit 2; }}; {CHECK_HEAD}{exe}{CHECK_MID}{exe}{CHECK_CUT}{sha}{CHECK_FAIL}{exe}' {step} || exit 2")
 }
 
@@ -135,10 +147,10 @@ fn parse_git(cmd: &str) -> Option<(bool, String, String, Option<GitPin>)> {
     if exe.contains('\'') || sha.len() != 64 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
         return None;
     }
-    [false, true]
+    [(false, true), (true, true), (false, false), (true, false)]
         .into_iter()
-        .find(|post| command(exe, sha, *post) == cmd)
-        .map(|post| (post, exe.to_string(), sha.to_string(), git))
+        .find(|(post, wired)| command_form(exe, sha, *post, *wired) == cmd)
+        .map(|(post, _)| (post, exe.to_string(), sha.to_string(), git))
 }
 
 /// Every (path, sha256) git pin the hook and MCP commands in this repo carry.

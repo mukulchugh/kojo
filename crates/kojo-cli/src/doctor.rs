@@ -391,6 +391,13 @@ fn checks(root: &Path) -> Vec<Check> {
         )),
         None => {}
     }
+    if kojo_core::post_guard::guard_not_started(root) {
+        c.push(warn(
+            "guard-start",
+            "guard not started: this repo is wired for kojo but the guard has no record for it yet, so every agent step is refused",
+            "kojo guard reset --repo .   (from your own terminal, after reviewing the listed home files)",
+        ));
+    }
     let links = kojo_core::post_guard::links_in_watched_home();
     if !links.is_empty() {
         c.push(warn(

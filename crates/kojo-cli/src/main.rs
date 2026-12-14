@@ -87,6 +87,10 @@ enum Cmd {
         /// The after-command check (PostToolUse hook).
         #[arg(long)]
         post: bool,
+        /// Set by the hook commands kojo init writes: the repo's own hook ran this, so a repo
+        /// that no longer looks managed is tampering.
+        #[arg(long)]
+        wired: bool,
         #[command(subcommand)]
         action: Option<GuardAction>,
     },
@@ -558,7 +562,7 @@ fn run_guard_reset(repo: &std::path::Path, all: bool) -> i32 {
     }
 }
 
-fn run_guard(verify: bool, post: bool) -> i32 {
+fn run_guard(verify: bool, post: bool, wired: bool) -> i32 {
     let exe = std::env::current_exe().ok();
     let here = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let top = kojo_core::git::toplevel(&here);
@@ -608,6 +612,14 @@ fn run_guard(verify: bool, post: bool) -> i32 {
         if let Some(msg) = kojo_core::git::pin_mismatch() {
             return blocked(msg.trim_end_matches('.'));
         }
+        // Outside any git repo the --wired check is all there is. Inside one, the after-check
+        // runs first (it puts back what the step changed, CI files included), then the --wired
+        // check (round 25, N65).
+        if wired && root.is_none() {
+            if let Some(msg) = kojo_core::post_guard::wired_gap(&cwd, None) {
+                return blocked(&msg);
+            }
+        }
         let Some(root) = root else {
             let git_runs = kojo_core::git::command(None)
                 .arg("--version")
@@ -621,7 +633,12 @@ fn run_guard(verify: bool, post: bool) -> i32 {
             println!("{}", serde_json::json!({"continue": true}));
             return 0;
         };
-        let a = kojo_core::post_guard::check(&raw, &root);
+        let mut a = kojo_core::post_guard::check(&raw, &root);
+        if wired {
+            if let Some(msg) = kojo_core::post_guard::wired_gap(&cwd, Some(&root)) {
+                a.problems.push(msg);
+            }
+        }
         for w in &a.warnings {
             eprintln!("kojo guard: warning: {w}");
         }
@@ -630,6 +647,14 @@ fn run_guard(verify: bool, post: bool) -> i32 {
         }
         println!("{}", a.to_json());
         return a.exit_code();
+    }
+    if wired {
+        if let Some(msg) = kojo_core::post_guard::wired_gap(&cwd, root.as_deref()) {
+            let d = guard::deny_with(&msg);
+            eprintln!("{msg}");
+            println!("{}", d.to_json());
+            return d.exit_code();
+        }
     }
     let mut d = guard::decide(&raw, root.as_deref(), tamper);
     if let Some(root) = root.as_deref() {
@@ -897,7 +922,12 @@ fn main() {
             action: Some(GuardAction::Reset { repo, all }),
             ..
         } => run_guard_reset(&repo, all),
-        Cmd::Guard { verify, post, .. } => run_guard(verify, post),
+        Cmd::Guard {
+            verify,
+            post,
+            wired,
+            ..
+        } => run_guard(verify, post, wired),
         Cmd::Try {
             repo_root,
             json,

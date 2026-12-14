@@ -1992,20 +1992,189 @@ fn git_config_code(c: &shell::SimpleCmd) -> Option<String> {
 }
 
 /// Env names that change where git reads config or what it runs.
-const GIT_ENV: [&str; 12] = [
+const GIT_ENV: [&str; 6] = [
     "XDG_CONFIG_HOME",
     "GIT_CONFIG_GLOBAL",
     "GIT_CONFIG_SYSTEM",
     "GIT_CONFIG_COUNT",
     "GIT_CONFIG_PARAMETERS",
     "GIT_CONFIG",
-    "GIT_SSH_COMMAND",
-    "GIT_SSH",
-    "GIT_EXEC_PATH",
-    "GIT_EXTERNAL_DIFF",
-    "GIT_ASKPASS",
-    "GIT_PROXY_COMMAND",
 ];
+
+/// Env names that make git (or gh) run a program of the caller's choosing. Denied when set for
+/// git or gh. Editor and pager names are fine with a literal that runs nothing (see SAFE_PROGRAM).
+const GIT_CODE_ENV: [&str; 21] = [
+    "GIT_EDITOR",
+    "GIT_SEQUENCE_EDITOR",
+    "GIT_PAGER",
+    "GIT_PROXY_COMMAND",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_SSH",
+    "GIT_SSH_COMMAND",
+    "GIT_ASKPASS",
+    "SSH_ASKPASS",
+    "GIT_EXEC_PATH",
+    "GIT_TEMPLATE_DIR",
+    "GIT_ALLOW_PROTOCOL",
+    "GIT_SSH_VARIANT",
+    "GIT_TRACE2_EVENT",
+    "EDITOR",
+    "VISUAL",
+    "PAGER",
+    "BROWSER",
+    "GH_EDITOR",
+    "GH_PAGER",
+    "GH_BROWSER",
+];
+
+/// Values for editor and pager env that run nothing of the agent's choosing.
+const SAFE_PROGRAM: [&str; 6] = ["", "cat", "true", ":", "false", "less"];
+
+fn code_env_value_ok(name: &str, value: &str) -> bool {
+    matches!(
+        name,
+        "GIT_EDITOR"
+            | "GIT_SEQUENCE_EDITOR"
+            | "GIT_PAGER"
+            | "EDITOR"
+            | "VISUAL"
+            | "PAGER"
+            | "GH_EDITOR"
+            | "GH_PAGER"
+    ) && SAFE_PROGRAM.contains(&value.trim_matches(|c| c == '\'' || c == '"'))
+}
+
+/// A word naming mikro-orm's CLI: the bin, the esm bin, or the package, with or without a
+/// version, a folder prefix (node_modules/.bin/) or --package=.
+fn is_mikro(w: &str) -> bool {
+    let w = w.trim_start_matches("--package=");
+    let bare = match w.strip_prefix('@') {
+        Some(rest) => format!("@{}", rest.split('@').next().unwrap_or("")),
+        None => w.split('@').next().unwrap_or("").to_string(),
+    };
+    let base = if bare.starts_with('@') {
+        bare.as_str()
+    } else {
+        bare.rsplit('/').next().unwrap_or("")
+    };
+    matches!(base, "mikro-orm" | "mikro-orm-esm" | "@mikro-orm/cli")
+}
+
+/// A word that names a git remote helper transport (ext::, fd::, or any other helper::).
+fn is_helper_url(w: &str) -> bool {
+    let Some((scheme, _)) = w.split_once("::") else {
+        return false;
+    };
+    !scheme.is_empty()
+        && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
+}
+
+/// The word index of the git subcommand (after global options), if any.
+fn git_subcommand_at(a: &[String]) -> Option<usize> {
+    let mut i = 1;
+    while i < a.len() {
+        let w = a[i].as_str();
+        if matches!(
+            w,
+            "-c" | "-C" | "--config-env" | "--git-dir" | "--work-tree" | "--namespace"
+        ) {
+            i += 2;
+        } else if w.starts_with('-') {
+            i += 1;
+        } else {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Git command-line forms that run a program or open a remote helper: difftool or mergetool
+/// with -x, --extcmd or a tool choice, rebase --exec, --upload-pack and --receive-pack,
+/// `protocol.*.allow` overrides, and ext:: or fd:: (any helper::) URLs. Round 14.
+fn git_argv_code(c: &shell::SimpleCmd) -> Option<(Permission, String)> {
+    if c.name() != "git" {
+        return None;
+    }
+    let a = &c.argv;
+    let deny = |m: &str| {
+        Some((Permission::Deny, format!("{m}. It is never run from an agent step; the owner runs it by hand if it is wanted.")))
+    };
+    if let Some(w) = a.iter().skip(1).find(|w| is_helper_url(w)) {
+        return deny(&format!("git is given the remote helper URL {w}, which runs a program (ext::) or reads a file descriptor (fd::)"));
+    }
+    if a.iter().skip(1).any(|w| {
+        let l = w.to_ascii_lowercase();
+        let l = l.trim_start_matches("-c");
+        l.starts_with("protocol.") || l.contains("=protocol.")
+    }) {
+        return deny(
+            "git sets a protocol.*.allow override, which turns on the ext:: and fd:: transports",
+        );
+    }
+    let sub = git_subcommand_at(a)?;
+    let rest = &a[sub + 1..];
+    let any = |f: &dyn Fn(&str) -> bool| rest.iter().any(|w| f(w));
+    match a[sub].as_str() {
+        "difftool" | "mergetool"
+            if any(&|w| {
+                matches!(w, "-x" | "--extcmd" | "-t" | "--tool")
+                    || w.starts_with("--extcmd=")
+                    || w.starts_with("--tool=")
+                    || (w.starts_with("-x") || w.starts_with("-t")) && !w.starts_with("--")
+            }) =>
+        {
+            return deny("git difftool or mergetool with -x, --extcmd or -t runs a program of the caller's choosing");
+        }
+        "rebase" | "filter-branch"
+            if any(&|w| {
+                w == "-x"
+                    || w == "--exec"
+                    || w.starts_with("--exec=")
+                    || (a[sub] == "filter-branch" && w.starts_with("--") && w.ends_with("-filter"))
+            }) =>
+        {
+            return deny(
+                "git rebase --exec and filter-branch run a command of the caller's choosing",
+            );
+        }
+        "grep"
+            if any(&|w| {
+                w == "-O"
+                    || w.starts_with("-O") && w.len() > 2
+                    || w.starts_with("--open-files-in-pager")
+            }) =>
+        {
+            return deny("git grep -O opens matches in a program of the caller's choosing");
+        }
+        "bisect" if rest.first().map(String::as_str) == Some("run") => {
+            return Some((
+                Permission::Ask,
+                "git bisect run runs a command at every step. Ask the owner.".into(),
+            ));
+        }
+        "submodule" if rest.iter().any(|w| w == "foreach") => {
+            return Some((
+                Permission::Ask,
+                "git submodule foreach runs a command in every submodule. Ask the owner.".into(),
+            ));
+        }
+        _ => {}
+    }
+    if any(&|w| {
+        w.starts_with("--upload-pack")
+            || w.starts_with("--receive-pack")
+            || w.starts_with("--exec=")
+            || (a[sub] == "clone" && w == "-u")
+    }) {
+        return deny(
+            "git --upload-pack, --receive-pack or --exec runs a program named on the command line",
+        );
+    }
+    None
+}
 
 fn is_git_env(name: &str) -> bool {
     GIT_ENV.contains(&name)
@@ -2018,24 +2187,31 @@ fn is_git_env(name: &str) -> bool {
 fn round13_problems(simple: &[shell::SimpleCmd]) -> Vec<(Permission, String)> {
     let mut out = Vec::new();
     let runs_git = simple.iter().any(|c| c.name() == "git");
+    let runs_git_or_gh = simple.iter().any(|c| matches!(c.name(), "git" | "gh"));
     let mut env_hit: Option<String> = None;
+    let mut code_env: Option<String> = None;
     for c in simple {
         let name = c.name();
         if let Some(why) = git_config_code(c) {
             out.push((Permission::Deny, format!("{why}. It is never run from an agent step; the owner sets it by hand if it is wanted.")));
         }
-        let assigned = c
-            .assigns
-            .iter()
-            .filter_map(|a| a.split_once('=').map(|x| x.0));
+        if let Some((perm, why)) = git_argv_code(c) {
+            out.push((perm, why));
+        }
+        let assigned = c.assigns.iter().filter_map(|a| a.split_once('='));
         let exported = c
             .argv
             .iter()
             .skip(1)
             .filter(|_| matches!(name, "export" | "declare" | "typeset" | "setenv"))
-            .filter_map(|a| a.split_once('=').map(|x| x.0));
-        if let Some(n) = assigned.chain(exported).find(|n| is_git_env(n)) {
-            env_hit = Some(n.to_string());
+            .filter_map(|a| a.split_once('='));
+        for (n, v) in assigned.chain(exported) {
+            if is_git_env(n) {
+                env_hit = Some(n.to_string());
+            }
+            if GIT_CODE_ENV.contains(&n) && !code_env_value_ok(n, v) {
+                code_env = Some(n.to_string());
+            }
         }
         let rest: Vec<&str> = c
             .argv
@@ -2067,7 +2243,12 @@ fn round13_problems(simple: &[shell::SimpleCmd]) -> Vec<(Permission, String)> {
                 "redis-cli FLUSHALL or FLUSHDB deletes every key. Only the owner runs it.".into(),
             ));
         }
-        if name == "mikro-orm"
+        let runner = matches!(
+            name,
+            "npx" | "bunx" | "pnpx" | "pnpm" | "npm" | "yarn" | "bun" | "deno"
+        );
+        let names_mikro = is_mikro(name) || (runner && c.argv.iter().skip(1).any(|w| is_mikro(w)));
+        if names_mikro
             && c.argv
                 .iter()
                 .skip(1)
@@ -2115,6 +2296,11 @@ fn round13_problems(simple: &[shell::SimpleCmd]) -> Vec<(Permission, String)> {
                 .any(|w| w.contains('$') && !w.contains("$("))
         {
             out.push((Permission::Ask, "a SQL client takes its SQL, file or target from a variable, so the guard cannot read the statement. Ask the owner.".into()));
+        }
+    }
+    if runs_git_or_gh {
+        if let Some(n) = code_env {
+            out.push((Permission::Deny, format!("{n} is set for git or gh, and it names a program they run (an editor, pager, proxy, ssh or askpass command). It is never set from an agent step.")));
         }
     }
     if runs_git {
@@ -5808,6 +5994,93 @@ mod tests {
     }
 
     /// Round 13 item 4: git forms that run code from config.
+    /// Round 14 item 1: git and gh env, subcommand options and URLs that run a program.
+    #[test]
+    fn round14_item1_git_forms_that_run_a_program_are_denied() {
+        for c in [
+            "GIT_EDITOR='gh pr merge 5' git commit --amend",
+            "GIT_SEQUENCE_EDITOR='gh pr merge 5' git rebase -i HEAD~2",
+            "GIT_PAGER='sh -c x' git log",
+            "GIT_PROXY_COMMAND=/tmp/x git fetch",
+            "GIT_EXTERNAL_DIFF=/tmp/x git diff",
+            "GIT_SSH=/tmp/x git fetch",
+            "GIT_SSH_COMMAND='sh x' git fetch",
+            "GIT_ASKPASS=/tmp/x git push",
+            "GIT_EXEC_PATH=/tmp/x git status",
+            "GIT_ALLOW_PROTOCOL=ext git fetch",
+            "export GIT_EDITOR=/tmp/x; git commit",
+            "env GIT_EDITOR=/tmp/x git commit",
+            "bash -c 'GIT_EDITOR=/tmp/x git commit --amend'",
+            "EDITOR='sh /tmp/x' git commit",
+            "GH_EDITOR='sh /tmp/x' gh pr create",
+            "git difftool -y -x 'sh /tmp/x'",
+            "git difftool --extcmd='sh /tmp/x'",
+            "git difftool --extcmd 'sh /tmp/x'",
+            "git difftool -t evil",
+            "git mergetool --tool=evil",
+            "git -c protocol.ext.allow=always ls-remote 'ext::sh -c x'",
+            "git ls-remote 'ext::sh -c touch% /tmp/x'",
+            "git fetch 'fd::3'",
+            "git remote add zz ext::sh",
+            "git -c protocol.allow=always fetch origin",
+            "git config protocol.ext.allow always",
+            "git rebase -x 'gh pr merge 5' HEAD~2",
+            "git rebase --exec='gh pr merge 5' HEAD~2",
+            "git ls-remote --upload-pack='sh x' origin",
+            "git clone -u 'sh x' https://example.com/r",
+            "git grep -O'sh x' foo",
+            "git filter-branch --tree-filter 'sh x' HEAD",
+        ] {
+            assert_eq!(cmd(c), Permission::Deny, "{c}");
+        }
+        for c in ["git bisect run ./t.sh", "git submodule foreach 'echo hi'"] {
+            assert_ne!(cmd(c), Permission::Allow, "{c}");
+        }
+        // Literals that run nothing, and ordinary git, stay allowed.
+        for c in [
+            "GIT_PAGER=cat git log",
+            "PAGER=cat git log",
+            "GIT_EDITOR=true git commit --amend --no-edit",
+            "GIT_SEQUENCE_EDITOR=: git rebase -i HEAD~2",
+            "git difftool --no-prompt",
+            "git diff --stat",
+            "git rebase main",
+            "git fetch https://example.com/r.git",
+            "git remote add up ssh://git@example.com/r.git",
+            "git remote add up git@example.com:o/r.git",
+        ] {
+            assert_eq!(cmd(c), Permission::Allow, "{c}");
+        }
+    }
+
+    /// Round 14 item 3: every way to run mikro-orm's migration and schema commands asks.
+    #[test]
+    fn round14_item3_mikro_orm_runners_ask() {
+        for c in [
+            "mikro-orm migration:up",
+            "mikro-orm-esm migration:fresh",
+            "mikro-orm schema:drop --run",
+            "npx mikro-orm migration:up",
+            "npx mikro-orm-esm schema:update --run",
+            "npx @mikro-orm/cli migration:up",
+            "npx -p @mikro-orm/cli mikro-orm migration:up",
+            "npx --package=@mikro-orm/cli@6 mikro-orm schema:fresh",
+            "pnpm exec mikro-orm migration:up",
+            "pnpm dlx @mikro-orm/cli migration:up",
+            "bunx mikro-orm migration:down",
+            "yarn mikro-orm schema:drop",
+            "npm exec mikro-orm migration:up",
+            "node_modules/.bin/mikro-orm migration:up",
+            "./node_modules/.bin/mikro-orm-esm schema:drop --run",
+            "bash -c 'npx mikro-orm migration:up'",
+        ] {
+            assert_eq!(cmd(c), Permission::Ask, "{c}");
+        }
+        for c in ["mikro-orm debug", "npx mikro-orm cache:clear", "npm test"] {
+            assert_eq!(cmd(c), Permission::Allow, "{c}");
+        }
+    }
+
     #[test]
     fn round13_item4_git_config_code_is_denied() {
         for c in [
@@ -5853,10 +6126,10 @@ mod tests {
             "XDG_CONFIG_HOME=/tmp/x git status",
             "env XDG_CONFIG_HOME=/tmp/x git status",
             "export XDG_CONFIG_HOME=/tmp/x; git status",
-            "GIT_SSH_COMMAND='sh -c x' git fetch",
         ] {
             assert_eq!(cmd(c), Permission::Ask, "{c}");
         }
+        assert_eq!(cmd("GIT_SSH_COMMAND='sh -c x' git fetch"), Permission::Deny);
         assert_ne!(
             cmd("GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=x git log"),
             Permission::Allow

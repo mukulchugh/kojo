@@ -30,8 +30,11 @@ enum GuardAction {
     /// the next step rebuilds from HEAD. Needs a terminal on stdin and stderr.
     Reset {
         /// The repo to clear (default: the current folder's repo).
-        #[arg(long, default_value = ".")]
+        #[arg(long, default_value = ".", conflicts_with = "all")]
         repo: PathBuf,
+        /// Clear every repo's record in the state folder.
+        #[arg(long)]
+        all: bool,
     },
 }
 
@@ -511,11 +514,23 @@ fn run_check(a: CheckArgs) -> i32 {
     emit(&r, a.json)
 }
 
-fn run_guard_reset(repo: &std::path::Path) -> i32 {
+fn run_guard_reset(repo: &std::path::Path, all: bool) -> i32 {
     use std::io::IsTerminal;
     if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
         eprintln!("kojo guard reset: refused. Only the owner runs it, from their own terminal. FIX: review the change, then run it yourself (or rm -rf the state folder)");
         return 2;
+    }
+    if all {
+        return match kojo_core::post_guard::reset_all(&kojo_core::post_guard::state_root()) {
+            Ok(n) => {
+                println!("kojo guard reset --all: cleared the records of {n} repo(s). Each repo's next step runs and records the state it finds");
+                0
+            }
+            Err(e) => {
+                eprintln!("kojo guard reset --all: {e}");
+                1
+            }
+        };
     }
     let Some(root) = kojo_core::git::toplevel(repo) else {
         eprintln!(
@@ -526,7 +541,7 @@ fn run_guard_reset(repo: &std::path::Path) -> i32 {
     };
     match kojo_core::post_guard::reset_repo(&kojo_core::post_guard::state_root(), &root) {
         Ok(true) => {
-            println!("kojo guard reset: cleared the record for {}. The next step runs and rebuilds it from HEAD", root.display());
+            println!("kojo guard reset: cleared the record for {}. The next step runs and records the state it finds", root.display());
             0
         }
         Ok(false) => {
@@ -879,9 +894,9 @@ fn main() {
             r.code()
         }
         Cmd::Guard {
-            action: Some(GuardAction::Reset { repo }),
+            action: Some(GuardAction::Reset { repo, all }),
             ..
-        } => run_guard_reset(&repo),
+        } => run_guard_reset(&repo, all),
         Cmd::Guard { verify, post, .. } => run_guard(verify, post),
         Cmd::Try {
             repo_root,

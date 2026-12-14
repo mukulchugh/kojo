@@ -571,6 +571,8 @@ pub fn home_watch_roots() -> Vec<HomeRoot> {
         r(".cursor/hooks.json", false, false, true, true, RUNTIME_WHY),
         r(".cursor/rules", false, true, true, true, RUNTIME_WHY),
         r(".claude.json", false, false, true, true, RUNTIME_WHY),
+        // A project MCP file in the home folder is read by every Claude Code run under it.
+        r(".mcp.json", false, false, true, true, RUNTIME_WHY),
         r(
             ".claude/settings.json",
             false,

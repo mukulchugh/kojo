@@ -2773,6 +2773,10 @@ fn guard_reset_is_owner_only() {
     // The hook forms keep working next to the subcommand.
     let r = kojo(d.path(), &["guard", "--verify"]);
     assert!(r.out.contains("kojo-guard:"), "{}{}", r.out, r.err);
+    let r = kojo(d.path(), &["guard", "reset", "--all"]);
+    assert_eq!(r.code, 2, "{}{}", r.out, r.err);
+    let r = kojo(d.path(), &["guard", "reset", "--all", "--repo", "."]);
+    assert_ne!(r.code, 0, "--all and --repo conflict");
     // With a pty (script is the same trick an agent could use, which is why the agent's text
     // check denies the command too).
     if Command::new("script").arg("--version").output().is_err() {

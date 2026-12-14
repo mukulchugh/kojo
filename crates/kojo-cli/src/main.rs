@@ -91,6 +91,10 @@ enum Cmd {
         /// that no longer looks managed is tampering.
         #[arg(long)]
         wired: bool,
+        /// The repo this hook serves (written by kojo init for runtimes that do not say it):
+        /// a step from a folder outside any git repo is checked as this repo's step.
+        #[arg(long)]
+        root: Option<PathBuf>,
         #[command(subcommand)]
         action: Option<GuardAction>,
     },
@@ -562,7 +566,7 @@ fn run_guard_reset(repo: &std::path::Path, all: bool) -> i32 {
     }
 }
 
-fn run_guard(verify: bool, post: bool, wired: bool) -> i32 {
+fn run_guard(verify: bool, post: bool, wired: bool, root_flag: Option<PathBuf>) -> i32 {
     let exe = std::env::current_exe().ok();
     let here = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let top = kojo_core::git::toplevel(&here);
@@ -600,10 +604,16 @@ fn run_guard(verify: bool, post: bool, wired: bool) -> i32 {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let git_root = kojo_core::git::toplevel(&cwd);
     let root = git_root.clone();
-    // Round 26 (N75): with the hook kojo init writes, a step from a nested repo, a submodule or a
-    // plain folder inside a managed repo is guarded as that managed repo's step.
+    // Round 26 (N75), round 27 (S1): with the hook kojo init writes, git's own toplevel is kept
+    // when it is managed or a linked worktree of a managed repo; only a plain nested repo, a
+    // submodule or a plain folder inside a managed repo is guarded as that managed repo's step.
+    // Round 27 (N90): outside any git repo, the project folder the runtime names (its adapter's
+    // variable) or the hook's --root decides which managed repo the step belongs to.
+    let project = root_flag
+        .filter(|p| p.is_absolute())
+        .or_else(kojo_core::adapters::hook_project_dir);
     let root = if wired {
-        kojo_core::post_guard::guarded_root(&cwd).or(root)
+        kojo_core::post_guard::hook_root(&cwd, root.as_deref(), project.as_deref())
     } else {
         root
     };
@@ -934,8 +944,9 @@ fn main() {
             verify,
             post,
             wired,
+            root,
             ..
-        } => run_guard(verify, post, wired),
+        } => run_guard(verify, post, wired, root),
         Cmd::Try {
             repo_root,
             json,

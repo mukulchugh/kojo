@@ -45,7 +45,7 @@ Or in Claude Code, from the marketplace: `/plugin marketplace add <owner>/kojo`,
 - **Worktree start:** `kojo guard reset --repo .` now saves the files it sees, so a new worktree can start from the main checkout's owner start. Tracked files are compared with HEAD when HEAD is on `origin/staging` (or the default branch when there is no staging), so a worktree made from the latest staging after your merge starts by itself. Otherwise the message says: run one step in the main checkout, or `kojo guard reset --repo .` here.
 - **Safe writes:** every file the guard writes (records, markers, restores) goes through one temp-file-and-rename writer that never follows a link. A link or folder planted at the state folder's `seen-*` marker is replaced, never written through.
 - **Reset checks first:** a link or folder at `.git/kojo-guard-seen` stops `kojo guard reset` before anything changes and prints `FIX: rm '<path>'`.
-- **Marker binding:** each record holds the hash of the marker it was written beside and, since round 26, the marker file's inode and change time. An older record and marker put back together are refused when the marker's content, inode or change time differs (a write-back or rename changes the change time). Someone who forges both with the readable key is the documented limit.
+- **Marker binding:** each record holds the hash of the marker's lasting lines (`seen`, `used`). Since round 27 the marker names the record file it was written beside (its inode and change time), not its own. An older record or marker put back (a copy, a rename back, a saved hard link) is refused. Someone who forges both with the readable key is the documented limit.
 - **Folder links:** a file under your own folder link is resolved once, and refused when the link now leads somewhere else.
 - **Doctor:** `kojo doctor` warns `guard not started` in a wired repo with no record (FIX: `kojo guard reset --repo .`).
 
@@ -63,6 +63,17 @@ Or in Claude Code, from the marketplace: `/plugin marketplace add <owner>/kojo`,
 - **Kill re-check:** right before a listed pid is let through, the guard checks the pid still belongs to the step's session (or repo). A pid reused by another process asks.
 - **Safe writes (Linux):** the writer opens the target folder one part at a time without following links and writes through that open folder, so a link swapped in after the check cannot move the write.
 - **Temp files:** every test cleans up its temp folders, and the gate checks that a run leaves nothing in `TMPDIR`.
+
+**Round 27 changes.**
+- **Worktrees inside the main checkout:** a worktree at `.wt/x` or `.claude/worktrees/x` is checked as its own repo, so its own `.claude/`, `kojo.json` and `.mcp.json` are guarded. Only a plain nested repo, a submodule or a plain folder is checked as the managed repo above it. A linked worktree of a managed repo counts as managed even before it has its own `kojo.json` or record.
+- **Not main's content:** files of a registered worktree inside the main checkout are never main's protected files, so a main step never counts them as a change or deletes them.
+- **kill:** `kill -19`, `-20` and other pause or ignore signals by number (17 to 23, 28), `CONT`, and the glued `-sSTOP` or `-n19` forms all ask.
+- **Normal maintenance:** chmod, touch or a rename and back of `.git/kojo-guard-seen`, and `git gc` (which rewrites `.git/info/refs`), no longer lock steps. `info/refs` is no longer watched: it only lists refs for dumb HTTP and runs nothing.
+- **What still refuses a step:** any change to the state record file itself (chmod, touch, a rename, a hard link, or the state folder restored from a backup) until `kojo guard reset --repo .`. Owner resets written by `kojo guard reset --all` carry no repo path, so they rely on their one-time number alone.
+- **Owner merges and new worktrees:** commits reachable from origin staging (as the guard reads it with ls-remote) are your merges, not drift. After the main checkout has stepped, a merge that touches CI, `kojo.json` or agent settings no longer stops new worktrees. A forged local ref still does. When the main checkout has real drift, the message says: review it and run `kojo guard reset --repo .` in the main checkout (its path).
+- **Your committed folder links:** a `.claude` or `.cursor` that HEAD holds as a link, with the same target, pointing inside the repo, is read through. An edit through it is reported (exit 2) and put back through the link, and the link stays. A link a step adds or re-points is still a change.
+- **Added working folders:** a step from a folder outside every git repo is checked as the project's repo. Claude Code names the project in its hook variable (read through the runtime adapter). Cursor's hook command now carries `--root '<repo>'`, written by `kojo init` (re-run it once). With neither, the step runs unchecked.
+- **Declined asks:** a step whose ask you decline (or Esc) leaves a marker that used to turn off the leftover-process check for 30 minutes. Now it counts only until the next finished step.
 
 ## Quickstart
 

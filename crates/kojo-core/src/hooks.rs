@@ -92,15 +92,38 @@ fn file_sha(p: &Path) -> Result<String, String> {
 /// looks managed (its kojo.json and hook entries deleted, its .git moved) is tampering, not an
 /// unrelated repo. The form without --wired (before round 25) is still accepted.
 pub fn command(exe: &str, sha: &str, post: bool) -> String {
-    command_form(exe, sha, post, true)
+    command_form(exe, sha, post, true, None)
 }
 
-fn command_form(exe: &str, sha: &str, post: bool, wired: bool) -> String {
-    let step = match (post, wired) {
+/// The hook command with `--root '<repo>'` (round 27, N90): for runtimes that do not tell the
+/// hook which project it serves, so a step run from a folder outside any git repo (an added
+/// working folder) is still checked as this repo's step.
+pub fn command_rooted(exe: &str, sha: &str, post: bool, root: Option<&str>) -> String {
+    command_form(exe, sha, post, true, root.filter(|r| ok_root(r)))
+}
+
+fn ok_root(r: &str) -> bool {
+    r.starts_with('/') && !r.contains('\'') && !r.contains('\n')
+}
+
+/// The `--root` this file's commands carry: the repo itself for the Cursor file, none elsewhere.
+fn root_for(file: &str, root: &Path) -> Option<String> {
+    (file == CURSOR)
+        .then(|| std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()))
+        .map(|r| r.to_string_lossy().to_string())
+        .filter(|r| ok_root(r))
+}
+
+fn command_form(exe: &str, sha: &str, post: bool, wired: bool, root: Option<&str>) -> String {
+    let base = match (post, wired) {
         (true, true) => "guard --post --wired",
         (false, true) => "guard --wired",
         (true, false) => "guard --post",
         (false, false) => "guard",
+    };
+    let step = match root {
+        Some(r) if wired => format!("{base} --root '{r}'"),
+        _ => base.to_string(),
     };
     format!("[ -x '{exe}' ] || {{ echo 'kojo hook: the pinned kojo binary {exe} is missing, so the guard cannot run. The owner reinstalls kojo and runs kojo init.' >&2; exit 2; }}; {CHECK_HEAD}{exe}{CHECK_MID}{exe}{CHECK_CUT}{sha}{CHECK_FAIL}{exe}' {step} || exit 2")
 }
@@ -147,9 +170,18 @@ fn parse_git(cmd: &str) -> Option<(bool, String, String, Option<GitPin>)> {
     if exe.contains('\'') || sha.len() != 64 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
         return None;
     }
+    // The --root form (round 27): the path between " --root '" and the closing "' || exit 2".
+    let root = cmd
+        .strip_suffix("' || exit 2")
+        .and_then(|c| c.rsplit_once(" --root '"))
+        .map(|(_, r)| r)
+        .filter(|r| ok_root(r));
     [(false, true), (true, true), (false, false), (true, false)]
         .into_iter()
-        .find(|(post, wired)| command_form(exe, sha, *post, *wired) == cmd)
+        .find(|(post, wired)| {
+            command_form(exe, sha, *post, *wired, None) == cmd
+                || root.is_some_and(|r| command_form(exe, sha, *post, *wired, Some(r)) == cmd)
+        })
         .map(|(post, _)| (post, exe.to_string(), sha.to_string(), git))
 }
 
@@ -581,6 +613,10 @@ pub fn wire_for(root: &Path, exe: &str, sha: &str, rt: &Runtimes) -> Result<Vec<
             if v.get("version").is_none() {
                 v["version"] = json!(1);
             }
+            // Round 27 (N90): Cursor's commands name the repo with --root.
+            let r = root_for(file, root);
+            let pre = with_git(&command_rooted(exe, sha, false, r.as_deref()), git.as_ref());
+            let post = with_git(&command_rooted(exe, sha, true, r.as_deref()), git.as_ref());
             push_event(
                 &mut v,
                 "beforeShellExecution",
@@ -791,8 +827,10 @@ pub fn verify_wiring(
                     "{file} has a {ev} hook, which kojo init does not write"
                 ));
             }
+            let rooted = root_for(file, root)
+                .map(|r| with_git(&command_rooted(exe, sha, is_post, Some(&r)), git));
             for (c, _) in commands(&v, ev) {
-                if c != with_git(&command(exe, sha, is_post), git) {
+                if c != with_git(&command(exe, sha, is_post), git) && Some(&c) != rooted.as_ref() {
                     return Err(format!(
                         "{file}: a {ev} hook command is not byte-equal to the pinned guard command"
                     ));
@@ -960,6 +998,15 @@ mod tests {
             assert_eq!(commands(&c, e).len(), 1, "{e}");
         }
         assert!(parse(&command(&exe, &sha, true)).is_some_and(|p| p.0));
+        // Round 27 (N90): the --root form parses back, a quoted or relative root does not.
+        let rooted = command_rooted(&exe, &sha, true, Some("/repo/x"));
+        assert!(rooted.contains("--root '/repo/x'"));
+        assert!(parse(&rooted).is_some_and(|p| p.0));
+        assert_eq!(
+            command_rooted(&exe, &sha, false, Some("rel")),
+            command(&exe, &sha, false)
+        );
+        assert!(parse(&rooted.replace("/repo/x", "/repo/x' ; evil '")).is_none());
     }
 
     #[test]

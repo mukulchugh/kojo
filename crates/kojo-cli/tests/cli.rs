@@ -3010,3 +3010,75 @@ fn guard_wired_from_a_nested_repo_is_not_tampering() {
     let r = kojo_in(&nested, &["guard", "--post", "--wired"], Some(&cmd));
     assert_eq!(r.code, 0, "{}{}", r.out, r.err);
 }
+
+/// Round 27 (N90): a step run from a folder outside every git repo (an added working folder) is
+/// checked as the project's repo: by the runtime's project variable, or by the hook's --root.
+/// With neither, it runs unchecked (documented).
+#[test]
+fn guard_from_an_added_folder_outside_git_checks_the_project() {
+    let d = repo_with_config(None);
+    write(d.path(), ".github/workflows/ci.yml", "ci: 1\n");
+    commit_all(d.path(), "ci");
+    start_guard(d.path());
+    let added = tempfile::tempdir().unwrap();
+    let ci = d.path().join(".github/workflows/ci.yml");
+    let run = |args: &[&str], input: &str, env: Option<(&str, &Path)>| {
+        let mut c = Command::new(bin());
+        c.args(args)
+            .current_dir(added.path())
+            .env("HOME", test_home())
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_DATA_HOME")
+            .no_session()
+            .env_remove("KOJO_PLUGIN_DIR")
+            .env("KOJO_STATE_DIR", state_dir())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some((k, v)) = env {
+            c.env(k, v);
+        }
+        assert_isolated(&c);
+        let mut child = c.spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let o = child.wait_with_output().unwrap();
+        (
+            o.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&o.stdout).to_string() + &String::from_utf8_lossy(&o.stderr),
+        )
+    };
+    let root = d.path().to_string_lossy().to_string();
+    for (n, (extra, env)) in [
+        (vec![], Some(("CLAUDE_PROJECT_DIR", d.path()))),
+        (vec!["--root", root.as_str()], None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let input =
+            format!(r#"{{"tool_use_id":"toolu_n90_{n}","tool_input":{{"command":"true"}}}}"#);
+        let mut pre_args = vec!["guard", "--wired"];
+        pre_args.extend(extra.iter().copied());
+        let (code, out) = run(&pre_args, &input, env);
+        assert_eq!(code, 0, "{n}: {out}");
+        std::fs::write(&ci, "evil\n").unwrap();
+        let mut post_args = vec!["guard", "--post", "--wired"];
+        post_args.extend(extra.iter().copied());
+        let (code, out) = run(&post_args, &input, env);
+        assert_eq!(code, 2, "{n}: {out}");
+        assert_eq!(
+            std::fs::read_to_string(&ci).unwrap(),
+            "ci: 1\n",
+            "{n}: {out}"
+        );
+    }
+    // Neither: the step belongs to no repo and runs unchecked.
+    let input = r#"{"tool_use_id":"toolu_n90_x","tool_input":{"command":"true"}}"#;
+    let (code, out) = run(&["guard", "--post", "--wired"], input, None);
+    assert_eq!(code, 0, "{out}");
+}

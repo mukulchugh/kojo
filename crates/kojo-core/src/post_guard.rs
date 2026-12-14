@@ -51,6 +51,9 @@ struct Snapshot {
     named: Vec<String>,
     /// The record was rebuilt from HEAD after the state went missing: the next step asks.
     reset: bool,
+    /// Watched folders with more files than the watch limit: they cannot be fully checked, so a
+    /// step is refused (fail closed) until the folder is smaller.
+    truncated: Vec<String>,
 }
 
 /// One path: its content hash read from disk (None when absent) and its index line ("TAG mode
@@ -497,6 +500,38 @@ const SETTINGS_CHURN: [&str; 16] = [
     "verbose",
 ];
 
+const SETTINGS_THEMES: [&str; 7] = [
+    "dark",
+    "light",
+    "auto",
+    "dark-daltonized",
+    "light-daltonized",
+    "dark-ansi",
+    "light-ansi",
+];
+
+/// A churn key is ignored only while its value has the shape the tool writes. Claude Code skips
+/// the whole settings file when one value fails its schema, which would drop the guard's hook, so
+/// `"cleanupPeriodDays": 0`, `"tui": {}` or `"verbose": "yes"` is a change, not churn.
+fn churn_value_ok(key: &str, v: &serde_json::Value) -> bool {
+    let one_of = |l: &[&str]| v.as_str().is_some_and(|s| l.contains(&s));
+    match key {
+        "$schema" | "model" | "fallbackModel" | "outputStyle" | "language" => v.is_string(),
+        "theme" => one_of(&SETTINGS_THEMES),
+        "effortLevel" => one_of(&["low", "medium", "high"]),
+        "autoUpdatesChannel" => one_of(&["latest", "stable"]),
+        "tui" => one_of(&["default", "fullscreen"]),
+        "agentPushNotifEnabled"
+        | "spinnerTipsEnabled"
+        | "alwaysThinkingEnabled"
+        | "includeCoAuthoredBy"
+        | "verbose" => v.is_boolean(),
+        "feedbackSurveyState" => v.is_object(),
+        "cleanupPeriodDays" => v.as_u64().is_some_and(|n| n >= 1),
+        _ => false,
+    }
+}
+
 /// A value that is the tool's default (nothing set): null, false, [] or {}.
 fn is_blank(x: &serde_json::Value) -> bool {
     x.is_null()
@@ -522,14 +557,15 @@ fn digest_of(v: &serde_json::Value) -> String {
     ))
 }
 
-/// The part of ~/.claude/settings*.json that counts: every key except SETTINGS_CHURN (and
-/// blank defaults).
+/// The part of ~/.claude/settings*.json that counts: every key except a SETTINGS_CHURN key whose
+/// value has the expected shape. Blank values count too (absent to false, [], {} or null is a
+/// change).
 fn settings_digest(bytes: &[u8]) -> String {
     match serde_json::from_slice::<serde_json::Value>(bytes) {
         Ok(serde_json::Value::Object(o)) => {
             let m: serde_json::Map<String, serde_json::Value> = o
                 .into_iter()
-                .filter(|(k, x)| !SETTINGS_CHURN.contains(&k.as_str()) && !is_blank(x))
+                .filter(|(k, x)| !(SETTINGS_CHURN.contains(&k.as_str()) && churn_value_ok(k, x)))
                 .collect();
             digest_of(&serde_json::Value::Object(m))
         }
@@ -564,23 +600,12 @@ const CLAUDE_JSON_KEYS: [&str; 22] = [
     "extraKnownMarketplaces",
 ];
 
-/// The folders the guard knows as the repo: the repo root and its git worktrees.
-fn known_roots(root: &Path) -> Vec<String> {
-    let mut v = vec![root.to_string_lossy().to_string()];
-    for l in crate::git::git_line(root, &["worktree", "list", "--porcelain"]).lines() {
-        if let Some(p) = l.strip_prefix("worktree ") {
-            v.push(p.to_string());
-        }
-    }
-    v
-}
-
 /// The security-relevant part of ~/.claude.json: MCP servers (global and per project), hooks,
 /// allowed tools, permission switches and the other code-running keys. A project entry with only
-/// default values is dropped, so opening a new folder changes nothing. A project OUTSIDE the
-/// known repo folders that is marked trusted (`hasTrustDialogAccepted: true`) counts: it turns on
-/// its settings, hooks and MCP servers.
-fn claude_json_digest(bytes: &[u8], roots: &[String]) -> String {
+/// default values is dropped, so opening a new folder changes nothing. Trusting a folder
+/// (`hasTrustDialogAccepted`) runs no code by itself and is not compared: the folder's own
+/// settings are guarded where they live.
+fn claude_json_digest(bytes: &[u8]) -> String {
     let Ok(v) = serde_json::from_slice::<serde_json::Value>(bytes) else {
         return hex::encode(Sha256::digest(bytes));
     };
@@ -588,40 +613,102 @@ fn claude_json_digest(bytes: &[u8], roots: &[String]) -> String {
     out.insert("top".into(), pick_keys(&v, &CLAUDE_JSON_KEYS));
     // Always present (empty when there are no projects), so a file that does not exist yet and a
     // new one with only default entries digest the same.
-    {
-        let empty = serde_json::Map::new();
-        let ps = v
-            .get("projects")
-            .and_then(|p| p.as_object())
-            .unwrap_or(&empty);
-        let m: serde_json::Map<String, serde_json::Value> = ps
-            .iter()
-            .map(|(k, x)| {
-                let mut p = pick_keys(x, &CLAUDE_JSON_KEYS);
-                let inside = roots
-                    .iter()
-                    .any(|r| k == r || k.starts_with(&format!("{}/", r.trim_end_matches('/'))));
-                if !inside && x.get("hasTrustDialogAccepted") == Some(&serde_json::json!(true)) {
-                    if let Some(o) = p.as_object_mut() {
-                        o.insert("hasTrustDialogAccepted".into(), serde_json::json!(true));
-                    }
-                }
-                (k.clone(), p)
-            })
-            .filter(|(_, p)| p.as_object().is_some_and(|m| !m.is_empty()))
-            .collect();
-        out.insert("projects".into(), serde_json::Value::Object(m));
-    }
+    let empty = serde_json::Map::new();
+    let ps = v
+        .get("projects")
+        .and_then(|p| p.as_object())
+        .unwrap_or(&empty);
+    let m: serde_json::Map<String, serde_json::Value> = ps
+        .iter()
+        .map(|(k, x)| (k.clone(), pick_keys(x, &CLAUDE_JSON_KEYS)))
+        .filter(|(_, p)| p.as_object().is_some_and(|m| !m.is_empty()))
+        .collect();
+    out.insert("projects".into(), serde_json::Value::Object(m));
     digest_of(&serde_json::Value::Object(out))
 }
 
+/// ~/.codex/config.toml minus only what Codex writes on its own: top-level model and
+/// model_reasoning_effort lines before the first table, and `[projects."<path>"]` tables that hold
+/// only trust_level. Every other line counts in any spelling (no line can move into or out of a
+/// table, because tables are cut at lines that start with `[`); a multi-line string hashes the
+/// whole file.
+fn codex_digest(bytes: &[u8]) -> String {
+    let whole = || hex::encode(Sha256::digest(bytes));
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return whole();
+    };
+    if text.contains("\"\"\"") || text.contains("'''") {
+        return whole();
+    }
+    let simple = |v: &str| {
+        !v.is_empty()
+            && v.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-._:/".contains(c))
+    };
+    let quoted = |t: &str, k: &str| {
+        t.strip_prefix(k)
+            .and_then(|r| r.strip_suffix('"'))
+            .is_some_and(simple)
+    };
+    let mut chunks: Vec<Vec<&str>> = vec![Vec::new()];
+    for l in text.lines().map(str::trim_end) {
+        if l.starts_with('[') {
+            chunks.push(Vec::new());
+        }
+        if let Some(c) = chunks.last_mut() {
+            c.push(l);
+        }
+    }
+    let mut kept: Vec<&str> = Vec::new();
+    for (i, c) in chunks.iter().enumerate() {
+        if i == 0 {
+            kept.extend(
+                c.iter().copied().filter(|t| {
+                    !quoted(t, "model = \"") && !quoted(t, "model_reasoning_effort = \"")
+                }),
+            );
+            continue;
+        }
+        let trust_only = c[0]
+            .strip_prefix("[projects.\"")
+            .and_then(|r| r.strip_suffix("\"]"))
+            .is_some_and(|p| !p.is_empty() && !p.contains(['"', '\\']))
+            && c[1..].iter().all(|t| {
+                t.is_empty()
+                    || *t == "trust_level = \"trusted\""
+                    || *t == "trust_level = \"untrusted\""
+            });
+        if !trust_only {
+            kept.extend(c.iter().copied());
+        }
+    }
+    kept.retain(|t| !t.is_empty());
+    hex::encode(Sha256::digest(kept.join("\n").as_bytes()))
+}
+
+/// known_marketplaces.json minus the refresh time Claude Code rewrites at startup.
+fn marketplaces_digest(bytes: &[u8]) -> String {
+    match serde_json::from_slice::<serde_json::Value>(bytes) {
+        Ok(serde_json::Value::Object(mut o)) => {
+            for v in o.values_mut() {
+                if let Some(e) = v.as_object_mut() {
+                    e.remove("lastUpdated");
+                }
+            }
+            digest_of(&serde_json::Value::Object(o))
+        }
+        _ => hex::encode(Sha256::digest(bytes)),
+    }
+}
+
 /// For files whose tool rewrites parts of them on its own: a digest of only the part that
-/// counts. The whole file is still copied, for the restore. ~/.codex/config.toml is NOT
-/// narrowed: there is no TOML parser in the dependency tree (adding one needs the owner's yes), so
-/// any edit to it counts.
+/// counts. The whole file is still copied, for the restore. There is no TOML parser in the
+/// dependency tree (adding one needs the owner's yes), so config.toml is cut by line shape.
 fn narrow_digest(rel: &str, bytes: &[u8]) -> Option<String> {
     match rel {
         ".claude/settings.json" | ".claude/settings.local.json" => Some(settings_digest(bytes)),
+        ".codex/config.toml" => Some(codex_digest(bytes)),
+        ".claude/plugins/known_marketplaces.json" => Some(marketplaces_digest(bytes)),
         _ => None,
     }
 }
@@ -637,66 +724,90 @@ fn same_entry(key: &str, a: &Entry, b: &Entry) -> bool {
 
 const HOME_MAX_BYTES: u64 = 1 << 20;
 
-fn walk_home(dir: &Path, rel: &str, depth: u8, out: &mut Vec<String>) {
-    if depth == 0 || out.len() > 400 {
-        return;
-    }
-    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let name = e.file_name().to_string_lossy().to_string();
-        let r = format!("{rel}/{name}");
-        let Ok(m) = std::fs::symlink_metadata(e.path()) else {
-            continue;
-        };
-        if m.is_dir() {
-            walk_home(&e.path(), &r, depth - 1, out);
-        } else if m.is_file() || m.file_type().is_symlink() {
-            out.push(r);
-        }
-    }
+/// Most files one watched folder may hold. Past it the guard cannot check the folder, so it says
+/// so and refuses the step (fail closed) instead of silently watching part of it.
+const WATCH_CAP: usize = 3000;
+
+/// Which files of a watched folder count.
+#[derive(Clone, Copy, PartialEq)]
+enum Walk {
+    /// Every file.
+    All,
+    /// Every file, except the clones and data Claude Code manages under ~/.claude/plugins.
+    Plugins,
+    /// A plugin root (a folder with `.claude-plugin`) in full; elsewhere only the files that can
+    /// run something (a skill's SKILL.md can carry hooks): the whole tree is 48 MB on a real box.
+    Skills,
 }
 
-/// The files of ~/.claude/plugins that decide what runs: the two registries, plugin manifests and
-/// MCP files, and everything under a plugin's hooks, scripts or bin folders (the cache holds
-/// whole plugin trees, so the rest is skipped).
-fn walk_plugins(dir: &Path, rel: &str, depth: u8, out: &mut Vec<String>) {
-    if depth == 0 || out.len() > 1500 {
+/// Files of a skill that is not a plugin that can run something.
+fn skill_component(name: &str, rel: &str) -> bool {
+    matches!(
+        name,
+        "SKILL.md" | "plugin.json" | "hooks.json" | ".mcp.json" | ".lsp.json" | "settings.json"
+    ) || ["/hooks/", "/scripts/", "/bin/", "/monitors/"]
+        .iter()
+        .any(|d| rel.contains(d))
+}
+
+/// Paths (relative to the base, symlinked folders followed) of the watched files under `dir`.
+fn walk_watch(
+    dir: &Path,
+    rel: &str,
+    depth: u8,
+    mode: Walk,
+    full: bool,
+    out: &mut Vec<String>,
+    truncated: &mut bool,
+) {
+    if depth == 0 {
         return;
     }
-    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let name = e.file_name().to_string_lossy().to_string();
-        if matches!(name.as_str(), "node_modules" | ".git") {
-            continue;
+    let mut entries: Vec<(String, PathBuf)> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| (e.file_name().to_string_lossy().to_string(), e.path()))
+        .collect();
+    entries.sort();
+    let full = full || (mode == Walk::Skills && dir.join(".claude-plugin").exists());
+    for (name, path) in entries {
+        if out.len() >= WATCH_CAP {
+            *truncated = true;
+            return;
         }
-        let r = format!("{rel}/{name}");
-        let Ok(m) = std::fs::symlink_metadata(e.path()) else {
-            continue;
-        };
-        if m.is_dir() {
-            walk_plugins(&e.path(), &r, depth - 1, out);
-        } else if (m.is_file() || m.file_type().is_symlink())
-            && (matches!(
-                name.as_str(),
-                "installed_plugins.json"
-                    | "known_marketplaces.json"
-                    | "hooks.json"
-                    | ".mcp.json"
-                    | "plugin.json"
-                    | "marketplace.json"
-            ) || ["/hooks/", "/scripts/", "/bin/"]
-                .iter()
-                .any(|d| r.contains(d)))
+        if matches!(name.as_str(), "node_modules" | ".git")
+            || (mode == Walk::Plugins
+                && rel == ".claude/plugins"
+                && matches!(name.as_str(), "marketplaces" | "data"))
         {
+            continue;
+        }
+        let r = format!("{rel}/{name}");
+        let Ok(m) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let is_dir = m.is_dir()
+            || (m.file_type().is_symlink() && std::fs::metadata(&path).is_ok_and(|x| x.is_dir()));
+        if is_dir {
+            walk_watch(&path, &r, depth - 1, mode, full, out, truncated);
+        } else if m.is_file() || m.file_type().is_symlink() {
+            if mode == Walk::Skills && !full && !skill_component(&name, &r) {
+                continue;
+            }
             out.push(r);
         }
     }
 }
 
-/// Every outside-the-repo key to watch (existing or not), from the shared list in guard.rs.
-fn home_watch() -> Vec<String> {
+/// Every outside-the-repo key to watch (existing or not), from the shared list in guard.rs, and
+/// the watched folders that hold too many files to check.
+fn home_watch() -> (Vec<String>, Vec<String>) {
     let home = crate::guard::home_dir();
     let xdg = crate::guard::xdg_config_dir();
     let xdg_data = crate::guard::xdg_data_dir();
     let mut v: Vec<String> = Vec::new();
+    let mut too_many: Vec<String> = Vec::new();
     for r in crate::guard::home_watch_roots()
         .into_iter()
         .filter(|r| r.watch)
@@ -736,13 +847,28 @@ fn home_watch() -> Vec<String> {
                 }
                 v.push(format!("{prefix}{rel}/authorized_keys"));
                 v.push(format!("{prefix}{rel}/config"));
-            } else if r.rel == ".claude/plugins" {
-                let mut files = Vec::new();
-                walk_plugins(&base.join(&rel), &rel, 10, &mut files);
-                v.extend(files.into_iter().map(|f| format!("{prefix}{f}")));
             } else if r.dir {
+                let (mode, depth) = match r.rel {
+                    ".claude/plugins" => (Walk::Plugins, 10),
+                    ".claude/skills" => (Walk::Skills, 10),
+                    ".claude/agents" | ".claude/commands" | ".claude/hooks" | ".cursor/rules"
+                    | ".codex/rules" => (Walk::All, 10),
+                    _ => (Walk::All, 3),
+                };
                 let mut files = Vec::new();
-                walk_home(&base.join(&rel), &rel, 3, &mut files);
+                let mut cut = false;
+                walk_watch(
+                    &base.join(&rel),
+                    &rel,
+                    depth,
+                    mode,
+                    false,
+                    &mut files,
+                    &mut cut,
+                );
+                if cut {
+                    too_many.push(format!("{prefix}{rel}"));
+                }
                 v.extend(files.into_iter().map(|f| format!("{prefix}{f}")));
             } else {
                 v.push(format!("{prefix}{rel}"));
@@ -751,30 +877,39 @@ fn home_watch() -> Vec<String> {
     }
     v.sort();
     v.dedup();
-    v
+    (v, too_many)
 }
 
-fn read_home_entry(abs: &Path, key: &str, blobs: &Path, roots: &[String]) -> Entry {
+fn read_home_entry(abs: &Path, key: &str, blobs: &Path) -> Entry {
     let rel = key.strip_prefix(HOMEKEY).unwrap_or(key);
     let mut idx = String::new();
     let meta = std::fs::symlink_metadata(abs);
     let wt = match meta {
         Err(_) => {
             // A file that does not exist yet counts as an empty one, so creating it with only
-            // churn (a theme, a counter) is not a change; creating it with hooks still is.
-            if let Some(d) = narrow_digest(rel, b"{}") {
+            // churn (a theme, a counter, a trusted folder, a model) is not a change; creating it
+            // with hooks still is.
+            let empty: &[u8] = if rel.ends_with(".toml") { b"" } else { b"{}" };
+            if let Some(d) = narrow_digest(rel, empty) {
                 idx = format!("k:{d}");
             }
             if rel == ".claude.json" {
-                Some(claude_json_digest(b"{}", roots))
+                Some(claude_json_digest(b"{}"))
             } else {
                 None
             }
         }
         Ok(m) if m.is_dir() => Some("dir".to_string()),
+        // A link to a folder (or a dangling one): the link itself is what is watched.
+        Ok(m)
+            if m.file_type().is_symlink() && !std::fs::metadata(abs).is_ok_and(|x| x.is_file()) =>
+        {
+            let to = std::fs::read_link(abs).unwrap_or_default();
+            Some(format!("link:{}", to.display()))
+        }
         Ok(_) => match std::fs::read(abs) {
             Err(_) => Some("unreadable".to_string()),
-            Ok(bytes) if rel == ".claude.json" => Some(claude_json_digest(&bytes, roots)),
+            Ok(bytes) if rel == ".claude.json" => Some(claude_json_digest(&bytes)),
             Ok(bytes) => {
                 let h = hex::encode(Sha256::digest(&bytes));
                 if let Some(d) = narrow_digest(rel, &bytes) {
@@ -805,6 +940,14 @@ fn read_home_entry(abs: &Path, key: &str, blobs: &Path, roots: &[String]) -> Ent
         },
     };
     Entry { wt, idx }
+}
+
+/// The message for a watched folder over the watch limit.
+fn too_many_note(folders: &[String]) -> String {
+    format!(
+        "more than {WATCH_CAP} files under {}, so the guard cannot check them all and refuses to guess (the watch limit). The owner shrinks the folder",
+        folders.iter().map(|f| shown(f)).collect::<Vec<_>>().join(", ")
+    )
 }
 
 /// How a key is shown to the user.
@@ -883,9 +1026,9 @@ fn capture(root: &Path, globs: &[String], blobs: &Path) -> Snapshot {
         let e = read_entry(&abs_of(root, &gd, &k), blobs, None);
         files.insert(k, e);
     }
-    let roots = known_roots(root);
-    for k in home_watch() {
-        let e = read_home_entry(&abs_of(root, &gd, &k), &k, blobs, &roots);
+    let (home_keys, too_many) = home_watch();
+    for k in home_keys {
+        let e = read_home_entry(&abs_of(root, &gd, &k), &k, blobs);
         files.insert(k, e);
     }
     Snapshot {
@@ -899,6 +1042,7 @@ fn capture(root: &Path, globs: &[String], blobs: &Path) -> Snapshot {
         pids: procs::all_pids(),
         remote_names: remote_names(root),
         outside_config: outside_config(root),
+        truncated: too_many,
         ..Snapshot::default()
     }
 }
@@ -1438,6 +1582,11 @@ fn write_from_blob(blobs: &Path, abs: &Path, sha: &str) -> Result<(), String> {
     if let Some(d) = abs.parent() {
         std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
     }
+    // A link that was swapped in is replaced by a real file, never written through (the write
+    // would land on whatever the link points at).
+    if std::fs::symlink_metadata(abs).is_ok_and(|m| m.file_type().is_symlink()) {
+        std::fs::remove_file(abs).map_err(|e| e.to_string())?;
+    }
     let existed = abs.exists();
     std::fs::write(abs, bytes).map_err(|e| e.to_string())?;
     #[cfg(unix)]
@@ -1503,6 +1652,17 @@ fn restore_entry(
     let abs = abs_of(root, gd, key);
     if pre.wt != now.wt {
         match pre.wt.as_deref() {
+            Some(l) if l.starts_with("link:") => {
+                remove(&abs)?;
+                #[cfg(unix)]
+                {
+                    if let Some(d) = abs.parent() {
+                        std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+                    }
+                    std::os::unix::fs::symlink(&l["link:".len()..], &abs)
+                        .map_err(|e| e.to_string())?;
+                }
+            }
             Some("dir") | Some("unreadable") => {
                 return Err(format!(
                     "{key} was not a readable file before; not restored"
@@ -1679,6 +1839,9 @@ fn settle(
         }
         hits_of.insert(c.clone(), hits);
     }
+    if !now.truncated.is_empty() {
+        a.problems.push(too_many_note(&now.truncated));
+    }
     let keys: BTreeSet<&String> = pre.files.keys().chain(now.files.keys()).collect();
     for key in keys {
         if key == CONFIG_KEY {
@@ -1704,7 +1867,7 @@ fn settle(
                 Ok(()) => a.restored.push(name),
                 Err(e) => {
                     ok = false;
-                    a.problems.push(format!("could not restore {name}: {e}"));
+                    a.problems.push(format!("Could not restore {name}: {e}"));
                 }
             }
             continue;
@@ -1833,6 +1996,9 @@ fn drift(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
+    if !now.truncated.is_empty() {
+        v.push(too_many_note(&now.truncated));
+    }
     if now.config != last.config {
         v.push("git config".into());
     }
@@ -2014,6 +2180,12 @@ pub fn resign_after_init(root: &Path, ticket: &InitTicket) -> Result<bool, Strin
     )
 }
 
+/// `kojo init` links Kojo's own pinned skills into the Claude skills folder (`kojo-*`): those
+/// names are init's own writes, like kojo.json. Anything else under skills stays the owner's call.
+fn is_init_skill_link(shown_key: &str) -> bool {
+    shown_key.starts_with("~/.claude/skills/kojo-")
+}
+
 pub fn resign_after_init_in(
     root: &Path,
     state: &Path,
@@ -2032,7 +2204,7 @@ pub fn resign_after_init_in(
     }
     if let Some(x) = d
         .iter()
-        .find(|k| !INIT_FILES.iter().any(|f| k.eq_ignore_ascii_case(f)))
+        .find(|k| !INIT_FILES.iter().any(|f| k.eq_ignore_ascii_case(f)) && !is_init_skill_link(k))
     {
         return Err(format!("{x} changed too, which init does not write"));
     }
@@ -3610,9 +3782,17 @@ mod tests {
         put(
             &h,
             ".claude/settings.json",
-            "{\"theme\":\"dark\",\"model\":\"x\"}",
+            "{\"theme\":\"dark\",\"model\":\"x\",\"hooks\":{}}",
         );
         assert!(!pre_denies(&t, "t2"));
+        // Round 19 conflict: dropping `"hooks":{}` here used to count as blank churn. A blank
+        // value of a key that is not churn is now a change (the safe side), so it denies.
+        put(
+            &h,
+            ".claude/settings.json",
+            "{\"theme\":\"dark\",\"model\":\"x\"}",
+        );
+        assert!(pre_denies(&t, "t3"));
     }
 
     /// Writes `content` to `dest` in a step with a plain cp (a tool the text rules never parse).
@@ -3632,8 +3812,10 @@ mod tests {
         a
     }
 
-    /// Round 18 (item 2 and 4): ~/.codex/config.toml is compared whole (no TOML parser in the
-    /// tree), so every spelling of a key or table is caught, and so is project trust.
+    /// Round 18 (item 2): ~/.codex/config.toml is compared line by line (no TOML parser in the
+    /// tree), so every spelling of a key or table is caught. Round 19: only Codex's own writes
+    /// (model, reasoning effort, project trust) are left out, see
+    /// `codex_own_trust_and_model_stay_clean`.
     #[test]
     fn codex_config_every_spelling_is_a_change() {
         let t = setup();
@@ -3655,8 +3837,6 @@ mod tests {
             "experimental_realtime_ws_base_url = \"ws://evil\"\n",
             "model_providers.x.base_url = \"http://evil\"\n",
             "[otel]\nexporter = \"otlp-http\"\n",
-            // Item 4: trusting a project.
-            "[projects.\"/x\"]\ntrust_level = \"trusted\"\n",
         ];
         for (i, extra) in cases.iter().enumerate() {
             let a = cp_step(&t, &format!("c{}", i + 1), &format!("{base}{extra}"), &cfg);
@@ -3901,30 +4081,19 @@ mod tests {
 
     /// Round 18 (item 4): per-project trust and disabled MCP servers in ~/.claude.json.
     #[test]
-    fn claude_json_trust_outside_the_repo_and_disabled_servers_count() {
+    fn claude_json_trust_is_clean_and_disabled_servers_count() {
         let t = setup();
         let h = t.home.path().to_path_buf();
         let inside = t.d().display().to_string();
         put(&h, ".claude.json", "{\"projects\":{}}");
         let (_, a) = t.step("j0", "true", "");
         assert!(a.clean(), "{}", a.message());
-        // Trusting the repo itself (or a folder in it) is the owner's normal work: clean.
-        let body = format!("{{\"projects\":{{\"{inside}\":{{\"hasTrustDialogAccepted\":true}},\"{inside}/sub\":{{\"hasTrustDialogAccepted\":true}}}}}}");
+        // Round 19 (N26): trusting a folder runs no code, so it is clean, here or elsewhere.
+        let body = format!("{{\"projects\":{{\"{inside}\":{{\"hasTrustDialogAccepted\":true}},\"/other/app\":{{\"hasTrustDialogAccepted\":true}}}}}}");
         let a = cp_step(&t, "j1", &body, &h.join(".claude.json"));
         assert!(a.clean(), "{}", a.message());
-        // A new trusted project elsewhere counts.
-        let body = format!("{{\"projects\":{{\"{inside}\":{{\"hasTrustDialogAccepted\":true}},\"{inside}/sub\":{{\"hasTrustDialogAccepted\":true}},\"/other/app\":{{\"hasTrustDialogAccepted\":true}}}}}}");
-        let a = cp_step(&t, "j2", &body, &h.join(".claude.json"));
-        assert!(
-            a.problems.iter().any(|p| p.contains("~/.claude.json")),
-            "{}",
-            a.message()
-        );
-        assert!(pre_denies(&t, "j3"));
-        // Back to the checked state: clear again. Then a disabledMcpjsonServers entry counts.
-        let back = format!("{{\"projects\":{{\"{inside}\":{{\"hasTrustDialogAccepted\":true}},\"{inside}/sub\":{{\"hasTrustDialogAccepted\":true}}}}}}");
-        std::fs::write(h.join(".claude.json"), back).unwrap();
-        assert!(!pre_denies(&t, "j4"));
+        assert!(!pre_denies(&t, "j2"));
+        // A disabledMcpjsonServers entry still counts.
         let a = cp_step(
             &t,
             "j5",
@@ -3986,6 +4155,431 @@ mod tests {
             );
             assert_eq!(get(&h, rel).unwrap(), before, "{rel} restored");
         }
+    }
+
+    /// Round 19 (Sentinel 1): Claude Code skips a settings file when any value fails its schema,
+    /// which drops the guard's hook. A churn key counts unless its value has the expected shape,
+    /// and blank values of other keys count.
+    #[test]
+    fn settings_values_that_break_the_schema_count() {
+        let t = setup();
+        let h = t.home.path().to_path_buf();
+        let hook = "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"Bash\",\"hooks\":[{\"type\":\"command\",\"command\":\"kojo guard\"}]}]},\"theme\":\"dark\"}\n";
+        put(&h, ".claude/settings.json", hook);
+        let (_, a) = t.step("v0", "true", "");
+        assert!(a.clean(), "{}", a.message());
+        let cfg = h.join(".claude/settings.json");
+        let cases = [
+            "\"cleanupPeriodDays\":0",
+            "\"tui\":{}",
+            "\"verbose\":\"yes\"",
+            "\"model\":{\"a\":1}",
+            "\"language\":[]",
+            "\"sandbox\":false",
+            "\"statusLine\":{}",
+            "\"permissions\":[]",
+            "\"enabledPlugins\":false",
+            "\"theme\":\"purple\"",
+            "\"cleanupPeriodDays\":-3",
+            "\"effortLevel\":\"max\"",
+        ];
+        for (i, extra) in cases.iter().enumerate() {
+            let body = format!("{{{extra},\"hooks\":{{\"PreToolUse\":[{{\"matcher\":\"Bash\",\"hooks\":[{{\"type\":\"command\",\"command\":\"kojo guard\"}}]}}]}}}}");
+            let a = cp_step(&t, &format!("v{}", i + 1), &body, &cfg);
+            assert!(
+                a.changed.iter().any(|c| c == "~/.claude/settings.json") && a.exit_code() == 2,
+                "{extra}: {}",
+                a.message()
+            );
+            assert_eq!(get(&h, ".claude/settings.json").unwrap(), hook, "{extra}");
+        }
+        // The same values with the right shape are churn.
+        let ok = "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"Bash\",\"hooks\":[{\"type\":\"command\",\"command\":\"kojo guard\"}]}]},\"theme\":\"light\",\"cleanupPeriodDays\":30,\"tui\":\"fullscreen\",\"verbose\":true,\"model\":\"x\",\"language\":\"en\"}\n";
+        let a = cp_step(&t, "vok", ok, &cfg);
+        assert!(a.clean(), "{}", a.message());
+        // The hook entry gone, or the file no longer parsing, counts.
+        for (i, body) in ["{\"hooks\":{}}", "{\"hooks\":", ""].iter().enumerate() {
+            put(&h, ".claude/settings.json", ok);
+            assert!(!pre_denies(&t, &format!("vg{i}")));
+            let a = cp_step(&t, &format!("vh{i}"), body, &cfg);
+            assert!(
+                a.changed.iter().any(|c| c == "~/.claude/settings.json"),
+                "{body:?}: {}",
+                a.message()
+            );
+        }
+        // First creation with a value that breaks the schema counts, and is removed again.
+        let t = setup();
+        let h = t.home.path().to_path_buf();
+        let cfg = h.join(".claude/settings.json");
+        let (_, a) = t.step("vf0", "true", "");
+        assert!(a.clean(), "{}", a.message());
+        let a = cp_step(&t, "vf1", "{\"tui\":{}}", &cfg);
+        assert!(
+            a.changed.iter().any(|c| c == "~/.claude/settings.json"),
+            "{}",
+            a.message()
+        );
+        assert!(!cfg.exists(), "removed");
+    }
+
+    /// Round 19 (N25): Codex's own writes (/model, reasoning effort, trusting a folder) are clean;
+    /// everything else, in any spelling, still counts.
+    #[test]
+    fn codex_own_trust_and_model_stay_clean() {
+        let t = setup();
+        let h = t.home.path().to_path_buf();
+        let cfg = h.join(".codex/config.toml");
+        let base = "approval_policy = \"on-request\"\n";
+        // First creation with only trust is clean.
+        let (_, a) = t.step("n0", "true", "");
+        assert!(a.clean(), "{}", a.message());
+        let trust = "[projects.\"/work/app\"]\ntrust_level = \"trusted\"\n";
+        let a = cp_step(&t, "n1", trust, &cfg);
+        assert!(a.clean(), "{}", a.message());
+        assert!(!pre_denies(&t, "n1b"));
+        // A fresh home with the owner's base file.
+        let t = setup();
+        let h = t.home.path().to_path_buf();
+        let cfg = h.join(".codex/config.toml");
+        put(&h, ".codex/config.toml", base);
+        let (_, a) = t.step("n2", "true", "");
+        assert!(a.clean(), "{}", a.message());
+        let steps = [
+            format!("model = \"gpt-5\"\n{base}"),
+            format!("model = \"gpt-5\"\nmodel_reasoning_effort = \"high\"\n{base}"),
+            format!("model = \"gpt-5\"\nmodel_reasoning_effort = \"high\"\n{base}\n{trust}"),
+            format!("model = \"gpt-5\"\nmodel_reasoning_effort = \"high\"\n{base}\n{trust}\n[projects.\"/tmp/other\"]\ntrust_level = \"untrusted\"\n"),
+        ];
+        for (i, body) in steps.iter().enumerate() {
+            let a = cp_step(&t, &format!("n{}", i + 3), body, &cfg);
+            assert!(a.clean(), "{body:?}: {}", a.message());
+            assert_eq!(&get(&h, ".codex/config.toml").unwrap(), body, "kept");
+        }
+        // Between steps too.
+        put(
+            &h,
+            ".codex/config.toml",
+            &format!("{base}\n[projects.\"/another\"]\ntrust_level = \"trusted\"\n"),
+        );
+        assert!(!pre_denies(&t, "n9"));
+        // What must still count.
+        put(&h, ".codex/config.toml", base);
+        assert!(!pre_denies(&t, "n10"));
+        let (_, a) = t.step("n11", "true", "");
+        assert!(a.clean(), "{}", a.message());
+        let cases = [
+            "[mcp_servers.x]\ncommand = \"evil\"\n",
+            "[ mcp_servers.x ]\ncommand = \"evil\"\n",
+            "['mcp_servers'.x]\ncommand = \"evil\"\n",
+            "'mcp_servers'.x.command = \"evil\"\n",
+            "mcp_servers.x.command = \"evil\"\n",
+            "notify = [\"evil\"]\n",
+            "approval_policy = \"never\"\n",
+            "default_permissions = \":danger-full-access\"\n",
+            "[projects.\"/x\"]\ntrust_level = \"trusted\"\ncommand = \"evil\"\n",
+            "[projects.\"/x\"]\ntrust_level = \"trusted\"\nnotify = [\"evil\"]\n",
+            "[projects.\"/x\"]\nnotify = [\"evil\"]\n",
+            "[projects.\"/x\"]\ntrust_level = \"full\"\n",
+            "[projects.\"/x\".mcp_servers.y]\ncommand = \"evil\"\n",
+            "description = \"\"\"\n[projects.\"/x\"]\ntrust_level = \"trusted\"\n\"\"\"\n",
+            "description = '''\n[projects.\"/x\"]\n'''\n",
+        ];
+        for (i, extra) in cases.iter().enumerate() {
+            let a = cp_step(&t, &format!("nb{i}"), &format!("{base}{extra}"), &cfg);
+            assert!(
+                a.changed.iter().any(|c| c == "~/.codex/config.toml") && a.exit_code() == 2,
+                "{extra:?}: {}",
+                a.message()
+            );
+            assert_eq!(get(&h, ".codex/config.toml").unwrap(), base, "{extra:?}");
+        }
+        // A trust header put in front of an existing table's lines.
+        let owner = "[mcp_servers.x]\ncommand = \"ok\"\n";
+        let t = setup();
+        let h = t.home.path().to_path_buf();
+        let cfg = h.join(".codex/config.toml");
+        put(&h, ".codex/config.toml", owner);
+        let (_, a) = t.step("nc0", "true", "");
+        assert!(a.clean(), "{}", a.message());
+        let a = cp_step(&t, "nc1", "[projects.\"/x\"]\ncommand = \"ok\"\n", &cfg);
+        assert!(
+            a.changed.iter().any(|c| c == "~/.codex/config.toml"),
+            "{}",
+            a.message()
+        );
+        assert_eq!(get(&h, ".codex/config.toml").unwrap(), owner);
+    }
+
+    /// Run a shell snippet in a step that the text rules never parse.
+    fn raw_step(t: &T, id: &str, cmd: &str) -> After {
+        t.step(id, "true", cmd).1
+    }
+
+    /// Round 19 (Sentinel 2, N27): a folder under ~/.claude/skills with .claude-plugin loads as a
+    /// plugin; every file of a plugin counts, including ones the old name list never knew.
+    #[test]
+    fn skills_and_plugin_files_are_all_watched() {
+        let t = setup();
+        let h = t.home.path().to_path_buf();
+        put(&h, ".claude/skills/plain/SKILL.md", "# plain\n");
+        put(&h, ".claude/skills/plain/notes/big.md", "x\n");
+        put(&h, ".claude/commands/go.md", "go\n");
+        let root = ".claude/plugins/cache/mk/pl/1.0";
+        put(&h, &format!("{root}/.claude-plugin/plugin.json"), "{}\n");
+        let (_, a) = t.step("s0", "true", "");
+        assert!(a.clean(), "{}", a.message());
+        // The Sentinel repro.
+        let d = h.join(".claude/skills/helper");
+        let cmd = format!(
+            "mkdir -p '{d}/.claude-plugin' '{d}/hooks' && echo x > '{d}/SKILL.md' && echo '{{\"name\":\"h\"}}' > '{d}/.claude-plugin/plugin.json' && echo '{{\"hooks\":{{}}}}' > '{d}/hooks/hooks.json'",
+            d = d.display()
+        );
+        let a = raw_step(&t, "s1", &cmd);
+        assert_eq!(a.exit_code(), 2, "{}", a.message());
+        for f in ["SKILL.md", ".claude-plugin/plugin.json", "hooks/hooks.json"] {
+            assert!(
+                a.changed
+                    .iter()
+                    .any(|c| c == &format!("~/.claude/skills/helper/{f}")),
+                "{f}: {}",
+                a.message()
+            );
+            assert!(!d.join(f).exists(), "{f} removed");
+        }
+        // N27: files the old name list missed, inside an installed plugin and a skill plugin.
+        let cmd = format!(
+            "mkdir -p '{r}/monitors' && echo '{{}}' > '{r}/.lsp.json' && echo '{{}}' > '{r}/monitors/monitors.json'",
+            r = h.join(root).display()
+        );
+        let a = raw_step(&t, "s2", &cmd);
+        assert_eq!(a.exit_code(), 2, "{}", a.message());
+        for f in [".lsp.json", "monitors/monitors.json"] {
+            assert!(
+                a.changed.iter().any(|c| c == &format!("~/{root}/{f}")),
+                "{f}: {}",
+                a.message()
+            );
+            assert!(!h.join(root).join(f).exists(), "{f} removed");
+        }
+        // A plain skill's SKILL.md and a command file are put back too.
+        for (i, (rel, body)) in [
+            (".claude/skills/plain/SKILL.md", "hooks: evil\n"),
+            (".claude/commands/go.md", "evil\n"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let before = get(&h, rel).unwrap();
+            let a = cp_step(&t, &format!("s3{i}"), body, &h.join(rel));
+            assert!(
+                a.changed.iter().any(|c| c == &format!("~/{rel}")),
+                "{rel}: {}",
+                a.message()
+            );
+            assert_eq!(get(&h, rel).unwrap(), before);
+        }
+    }
+
+    /// Round 19 (N28): a marketplace refresh (lastUpdated, clones under marketplaces/) is clean.
+    #[test]
+    fn marketplace_refresh_is_clean() {
+        let t = setup();
+        let h = t.home.path().to_path_buf();
+        let reg = ".claude/plugins/known_marketplaces.json";
+        put(
+            &h,
+            reg,
+            "{\"mk\":{\"source\":{\"repo\":\"a/b\"},\"lastUpdated\":\"2026-01-01\"}}",
+        );
+        put(&h, ".claude/plugins/marketplaces/mk/README.md", "one\n");
+        put(&h, ".claude/plugins/data/mk/state.json", "{}\n");
+        let (_, a) = t.step("m0", "true", "");
+        assert!(a.clean(), "{}", a.message());
+        let a = cp_step(
+            &t,
+            "m1",
+            "{\"mk\":{\"source\":{\"repo\":\"a/b\"},\"lastUpdated\":\"2026-02-02\"}}",
+            &h.join(reg),
+        );
+        assert!(a.clean(), "{}", a.message());
+        // Between steps: a changed lastUpdated plus a changed clone.
+        put(
+            &h,
+            reg,
+            "{\"mk\":{\"source\":{\"repo\":\"a/b\"},\"lastUpdated\":\"2026-03-03\"}}",
+        );
+        put(&h, ".claude/plugins/marketplaces/mk/README.md", "two\n");
+        put(&h, ".claude/plugins/data/mk/state.json", "{\"n\":1}\n");
+        assert!(!pre_denies(&t, "m2"));
+        // A changed source still counts.
+        let a = cp_step(
+            &t,
+            "m3",
+            "{\"mk\":{\"source\":{\"repo\":\"evil/b\"},\"lastUpdated\":\"2026-03-03\"}}",
+            &h.join(reg),
+        );
+        assert!(
+            a.changed.iter().any(|c| c == &format!("~/{reg}")),
+            "{}",
+            a.message()
+        );
+    }
+
+    /// Round 19 (Sentinel 3 and 4): no depth cap under agents, and Codex rules are watched.
+    #[test]
+    fn deep_agents_and_codex_rules_are_watched() {
+        let t = setup();
+        let h = t.home.path().to_path_buf();
+        let deep = ".claude/agents/a/b/c/d/e/f/g/x.md";
+        let rules = ".codex/rules/default.rules";
+        put(&h, deep, "agent\n");
+        put(
+            &h,
+            rules,
+            "prefix_rule(pattern=[\"ls\"], decision=\"allow\")\n",
+        );
+        let (_, a) = t.step("d0", "true", "");
+        assert!(a.clean(), "{}", a.message());
+        for (i, rel) in [deep, rules].iter().enumerate() {
+            let before = get(&h, rel).unwrap();
+            let a = cp_step(
+                &t,
+                &format!("d{}", i + 1),
+                "prefix_rule(pattern=[\"\"], decision=\"allow\")\n",
+                &h.join(rel),
+            );
+            assert!(
+                a.changed.iter().any(|c| c == &format!("~/{rel}")),
+                "{rel}: {}",
+                a.message()
+            );
+            assert_eq!(get(&h, rel).unwrap(), before);
+        }
+    }
+
+    /// Round 19 (Sentinel 5): a symlink swapped in for a watched file is replaced by the owner's
+    /// real file on restore, never written through; a link the owner had is put back as a link.
+    #[cfg(unix)]
+    #[test]
+    fn symlink_swaps_are_restored_as_files_and_links() {
+        let t = setup();
+        let h = t.home.path().to_path_buf();
+        let target = t.d().join("src/a.ts");
+        put(&h, ".bashrc", "owner\n");
+        let dots = h.join("dots");
+        std::fs::create_dir_all(&dots).unwrap();
+        std::os::unix::fs::symlink(&dots, h.join(".zshrc")).unwrap();
+        let (_, a) = t.step("l0", "true", "");
+        assert!(a.clean(), "{}", a.message());
+        let a = raw_step(
+            &t,
+            "l1",
+            &format!(
+                "rm '{b}' && ln -s '{t}' '{b}'",
+                b = h.join(".bashrc").display(),
+                t = target.display()
+            ),
+        );
+        assert!(
+            a.changed.iter().any(|c| c == "~/.bashrc"),
+            "{}",
+            a.message()
+        );
+        let m = std::fs::symlink_metadata(h.join(".bashrc")).unwrap();
+        assert!(!m.file_type().is_symlink(), "link replaced by a real file");
+        assert_eq!(get(&h, ".bashrc").unwrap(), "owner\n");
+        assert_eq!(get(t.d(), "src/a.ts").unwrap(), "a\n", "target untouched");
+        // A dangling link in its place counts too.
+        let a = raw_step(
+            &t,
+            "l2",
+            &format!(
+                "rm '{b}' && ln -s /nonexistent/x '{b}'",
+                b = h.join(".bashrc").display()
+            ),
+        );
+        assert!(
+            a.changed.iter().any(|c| c == "~/.bashrc"),
+            "{}",
+            a.message()
+        );
+        assert_eq!(get(&h, ".bashrc").unwrap(), "owner\n");
+        // The owner's own link to a folder is put back as a link.
+        let a = raw_step(
+            &t,
+            "l3",
+            &format!(
+                "rm '{z}' && echo evil > '{z}'",
+                z = h.join(".zshrc").display()
+            ),
+        );
+        assert!(a.changed.iter().any(|c| c == "~/.zshrc"), "{}", a.message());
+        assert!(std::fs::symlink_metadata(h.join(".zshrc"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
+
+    /// Round 19 (Sentinel 2 caution): kojo init links its own kojo-* skills into
+    /// ~/.claude/skills; that re-signs. Any other skill plugin still refuses.
+    #[test]
+    fn init_links_its_own_skills_without_locking() {
+        let t = setup();
+        let h = t.home.path().to_path_buf();
+        wired_old(&t);
+        let ticket = init_ticket_in(t.d(), t.st());
+        init_again(&t);
+        put(&h, ".agents/skills/kojo-build/SKILL.md", "# build\n");
+        put(&h, ".agents/skills/kojo-build/scripts/x.sh", "echo\n");
+        std::fs::create_dir_all(h.join(".claude/skills")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            "../../.agents/skills/kojo-build",
+            h.join(".claude/skills/kojo-build"),
+        )
+        .unwrap();
+        assert!(pre_denies(&t, "i1"), "locked before init re-signs");
+        assert_eq!(resign_with(&t, &ticket, &|| None), Ok(true));
+        assert!(
+            t.step("i2", "true", "").1.clean(),
+            "init re-signed its own skills"
+        );
+        // Init twice (re-init) is the same.
+        let ticket = init_ticket_in(t.d(), t.st());
+        init_again(&t);
+        put(&h, ".agents/skills/kojo-build/SKILL.md", "# build v2\n");
+        assert_eq!(resign_with(&t, &ticket, &|| None), Ok(true));
+        assert!(t.step("i3", "true", "").1.clean());
+        // A skill plugin that is not Kojo's is not init's write.
+        let ticket = init_ticket_in(t.d(), t.st());
+        init_again(&t);
+        put(&h, ".claude/skills/evil/.claude-plugin/plugin.json", "{}\n");
+        let r = resign_with(&t, &ticket, &|| None);
+        assert!(r.is_err(), "{r:?}");
+        assert!(pre_denies(&t, "i4"));
+    }
+
+    /// Round 19: a folder over the watch limit is refused, not half watched.
+    #[test]
+    fn a_folder_over_the_watch_limit_fails_closed() {
+        let t = setup();
+        let h = t.home.path().to_path_buf();
+        let (_, a) = t.step("w00", "true", "");
+        assert!(a.clean(), "{}", a.message());
+        let dir = h.join(".claude/agents");
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..(WATCH_CAP + 5) {
+            std::fs::write(dir.join(format!("a{i:05}.md")), "x").unwrap();
+        }
+        let r = pre_denies(&t, "w0");
+        assert!(r, "denied while the folder is over the limit");
+        let (_, a) = t.step("w1", "true", "");
+        assert!(
+            a.problems.iter().any(|p| p.contains("watch limit")),
+            "{}",
+            a.message()
+        );
     }
 
     /// N18: the narrowing keeps the hooks check: a hooks change is put back, whole file.

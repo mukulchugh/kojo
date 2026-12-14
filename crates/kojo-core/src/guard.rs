@@ -559,6 +559,8 @@ pub fn home_watch_roots() -> Vec<HomeRoot> {
         r("fish/config.fish", true, false, true, true, START_WHY),
         r("fish/conf.d", true, true, true, true, START_WHY),
         r("fish/functions", true, true, true, true, START_WHY),
+        r("fish/completions", true, true, true, true, START_WHY),
+        r("plasma-workspace/env", true, true, true, true, START_WHY),
         r("systemd/user", true, true, true, true, START_WHY),
         r("systemd/user.control", true, true, true, true, START_WHY),
         r("autostart", true, true, true, true, START_WHY),
@@ -588,6 +590,11 @@ pub fn home_watch_roots() -> Vec<HomeRoot> {
         r(".claude/agents", false, true, true, true, RUNTIME_WHY),
         r(".claude/hooks", false, true, true, true, RUNTIME_WHY),
         r(".claude/plugins", false, true, true, true, RUNTIME_WHY),
+        // A folder under skills with .claude-plugin/plugin.json loads as a plugin (hooks, MCP)
+        // with no trust dialog; commands and rules run or steer the agent the same way.
+        r(".claude/skills", false, true, true, true, RUNTIME_WHY),
+        r(".claude/commands", false, true, true, true, RUNTIME_WHY),
+        r(".codex/rules", false, true, true, true, RUNTIME_WHY),
         r(".codex", false, true, true, false, RUNTIME_WHY),
         r(".codex/config.toml", false, false, true, true, RUNTIME_WHY),
         r(".codex/config.json", false, false, true, true, RUNTIME_WHY),
@@ -598,6 +605,16 @@ pub fn home_watch_roots() -> Vec<HomeRoot> {
     // User units on the systemd path under the data folder (drop-ins run with no symlink).
     v.push(HomeRoot {
         rel: "systemd/user",
+        config: false,
+        data: true,
+        dir: true,
+        protect: true,
+        watch: true,
+        why: START_WHY,
+    });
+    // Fish loads vendor_conf.d from the data folders too.
+    v.push(HomeRoot {
+        rel: "fish/vendor_conf.d",
         config: false,
         data: true,
         dir: true,
@@ -619,6 +636,7 @@ pub fn home_watch_roots() -> Vec<HomeRoot> {
         ".zlogin",
         ".zlogout",
         ".inputrc",
+        ".xsessionrc",
     ] {
         v.push(r(f, false, false, true, true, START_WHY));
     }
@@ -4580,6 +4598,8 @@ mod tests {
 
     #[test]
     fn writers_with_globs_or_variables_ask() {
+        // A HOME or XDG folder under /tmp must not turn the Allow cases into Ask.
+        set_test_dirs(Some(PathBuf::from("/nonexistent/home")), None, None);
         for c in [
             "rm -rf .gith*",
             "rm -rf $PWD/.github",
@@ -4601,6 +4621,7 @@ mod tests {
         ] {
             assert_eq!(permission(ok), Permission::Allow, "{ok}");
         }
+        set_test_dirs(None, None, None);
     }
 
     #[test]

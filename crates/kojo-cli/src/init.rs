@@ -545,6 +545,7 @@ pub fn run(a: InitArgs) -> i32 {
     }
 
     let next = vec![
+        "kojo guard reset --repo .   (from your own terminal, once: starts the guard's record; a wired repo without one refuses every agent step)".to_string(),
         "kojo doctor            (every check prints one FIX line)".to_string(),
         format!(
             "kojo install --harness {} --source <kojo clone>/plugins/kojo-skills   (pinned skills; or in Claude Code: /plugin marketplace add <owner>/kojo, then /plugin install kojo-skills@kojo)",

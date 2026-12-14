@@ -517,7 +517,7 @@ fn run_check(a: CheckArgs) -> i32 {
 fn run_guard_reset(repo: &std::path::Path, all: bool) -> i32 {
     use std::io::IsTerminal;
     if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
-        eprintln!("kojo guard reset: refused. Only the owner runs it, from their own terminal. FIX: review the change, then run it yourself (or rm -rf the state folder)");
+        eprintln!("kojo guard reset: refused. Only the owner runs it, from their own terminal. FIX: review the change, then run it yourself");
         return 2;
     }
     if all {
@@ -541,12 +541,12 @@ fn run_guard_reset(repo: &std::path::Path, all: bool) -> i32 {
     };
     match kojo_core::post_guard::reset_repo(&kojo_core::post_guard::state_root(), &root) {
         Ok(true) => {
-            println!("kojo guard reset: cleared the record for {}. The next step runs and records the state it finds", root.display());
+            println!("kojo guard reset: cleared (or, in a newly wired repo, started) the guard's record for {}. The next step runs and records the state it finds", root.display());
             0
         }
         Ok(false) => {
             println!(
-                "kojo guard reset: no record for {} (nothing to clear)",
+                "kojo guard reset: {} is not a repo kojo manages (no kojo guard hook, kojo.json, record or marker); nothing written",
                 root.display()
             );
             0

@@ -192,7 +192,14 @@ fn repo_with_config(cfg: Option<&Path>) -> tempfile::TempDir {
     }
     commit_all(d.path(), "kojo");
     git(d.path(), &["checkout", "-q", "-b", "kojo/ABC-1-work"]);
+    start_guard(d.path());
     d
+}
+
+/// The owner starts the guard in a newly wired repo (what kojo guard reset --repo . does from
+/// their terminal): a wired repo with no record is refused until then.
+fn start_guard(dir: &Path) {
+    kojo_core::post_guard::reset_repo(state_dir(), dir).unwrap();
 }
 
 fn read_json(p: &Path) -> Value {
@@ -2776,7 +2783,7 @@ fn doctor_warns_when_a_watched_home_folder_is_a_link() {
 }
 
 /// Round 19: the owner's guard reset refuses without a terminal (an agent's pipes), and with one
-/// it clears (here: nothing to clear in a repo no step has run in).
+/// it clears (here: a repo kojo does not manage, so nothing is written).
 #[test]
 fn guard_reset_is_owner_only() {
     let d = repo();

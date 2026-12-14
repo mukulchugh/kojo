@@ -785,6 +785,17 @@ pub fn check(root: &Path) -> Result<String, String> {
     check_pins(root, true)
 }
 
+/// Whether any of the repo's hook files holds a kojo guard entry at all (well formed or not):
+/// such a repo is one kojo manages, whatever the state folder or markers say.
+pub fn wired_any(root: &Path) -> bool {
+    [CLAUDE_SHARED, CLAUDE, CURSOR].iter().any(|file| {
+        read_json(&root.join(file))
+            .ok()
+            .flatten()
+            .is_some_and(|v| file_problems_pins(file, &v, false).0)
+    })
+}
+
 /// Like check, without hashing the pinned binary (the hook command does that on each run): the
 /// guard's per-step check that its hooks are still wired.
 pub fn check_wired(root: &Path) -> Result<String, String> {

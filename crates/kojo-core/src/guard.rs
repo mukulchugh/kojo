@@ -411,7 +411,7 @@ fn decide_inner(raw: &str, repo_root: Option<&Path>, tamper: Tamper) -> Decision
         .chain(files.iter())
         .any(|t| touches_guard_state(t))
     {
-        v.add(Some((Permission::Deny, "the command names the guard's state dir (its snapshots and key). Only the guard touches it.".into())));
+        v.add(Some((Permission::Deny, "the command names the guard's state dir (its snapshots and key) or its marker in the git folder (kojo-guard-seen). Only the guard touches them.".into())));
     }
     if state_dir_by_glob_or_cd(&simple) {
         v.add(Some((Permission::Deny, "the command reaches the guard's state dir by a glob, or by cd into it or a folder that holds it before a write. Only the guard touches it.".into())));
@@ -2839,6 +2839,7 @@ fn touches_guard_state(text: &str) -> bool {
         "kojo/guard",
         "kojo_state_dir",
         "xdg_state_home",
+        "kojo-guard-seen",
     ]
     .iter()
     .any(|m| t.contains(m))
@@ -6406,6 +6407,13 @@ mod tests {
             "rm -rf ~/.local/state/kojo",
             "rm -rf ~/.local/state",
             "KOJO_STATE_DIR=/tmp/x true",
+            "rm .git/kojo-guard-seen",
+            "rm -f \"$(git rev-parse --git-common-dir)/kojo-guard-seen\"",
+            "truncate -s0 .git/kojo-guard-seen",
+            ": > .git/kojo-guard-seen",
+            "echo seen > .git/kojo-guard-seen",
+            "python3 -c \"import os; os.remove('.git/kojo-guard-seen')\"",
+            "node -e \"require('fs').unlinkSync('.git/kojo-guard-seen')\"",
         ] {
             assert_eq!(cmd(c), Permission::Deny, "{c}");
         }

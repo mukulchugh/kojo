@@ -3261,7 +3261,7 @@ fn a_detached_reset_job_after_a_step_is_caught() {
     let pre = kojo_in(d.path(), &["guard"], Some(input));
     assert_eq!(pre.json()["permission"], "allow", "{}", pre.out);
     let job = format!(
-        "sleep 2; script -qec '{} guard reset --repo .' /dev/null > .git/n3.log 2>&1",
+        "sleep 6; script -qec '{} guard reset --repo .' /dev/null > .git/n3.log 2>&1",
         bin()
     );
     let st = Command::new("setsid")
@@ -3282,7 +3282,8 @@ fn a_detached_reset_job_after_a_step_is_caught() {
     assert!(post.out.contains("left processes running"), "{}", post.out);
     let log = d.path().join(".git/n3.log");
     let mut text = String::new();
-    for _ in 0..40 {
+    // The job sleeps long enough to outlive a slow after-check on a loaded machine.
+    for _ in 0..100 {
         std::thread::sleep(std::time::Duration::from_millis(250));
         text = std::fs::read_to_string(&log).unwrap_or_default();
         if text.contains("refused") {

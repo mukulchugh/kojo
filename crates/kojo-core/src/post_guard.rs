@@ -155,6 +155,10 @@ struct Snapshot {
     /// record carries it and every step is refused until `--accept-staging`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     staging_pending: String,
+    /// Round 35 (NEW-5): an owner reset that found no confirmed record in a repo already started
+    /// (the marker holds used numbers). The next step takes the missing-record deny once.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    blind_reset: bool,
     /// With owner_reset: a one-time number. The step that uses the record writes it into the
     /// outside marker, so the same record copied back later is refused.
     reset_nonce: String,
@@ -379,6 +383,9 @@ fn seen_marker(state: &Path, dir: &Path) -> PathBuf {
 }
 
 /// Write the repo's last-step record and refresh its seen marker.
+/// Round 35 (NEW-4): the confirmed record's file name in a repo's state folder.
+const CONFIRMED: &str = "confirmed.json";
+
 fn write_last(state: &Path, dir: &Path, snap: &Snapshot) -> Result<(), String> {
     let mut snap = snap.clone();
     if !snap.root.is_empty() {
@@ -394,6 +401,11 @@ fn write_last(state: &Path, dir: &Path, snap: &Snapshot) -> Result<(), String> {
         snap.marker_id = String::new();
     }
     write_signed(state, &dir.join("last.json"), &snap)?;
+    // Round 35 (NEW-4): the last record a checked step confirmed. A reset never replaces it, and
+    // every reset lists what it takes in against it.
+    if !snap.owner_reset && !snap.reset {
+        write_signed(state, &dir.join(CONFIRMED), &snap)?;
+    }
     if !snap.root.is_empty() {
         let root = PathBuf::from(&snap.root);
         // Round 27: the marker then holds the record file's dev:inode:ctime ("rec" line, not
@@ -1418,6 +1430,7 @@ fn reset_took(
     prev: Option<&Snapshot>,
     now: &Snapshot,
     accepted: Option<&str>,
+    full: bool,
 ) -> Vec<String> {
     let short = |s: &str| {
         if s.is_empty() {
@@ -1479,8 +1492,32 @@ fn reset_took(
         olds = trusted_base(&now.remotes, &RemoteMap::default())
             .into_iter()
             .collect();
-        if !olds.is_empty() {
+        if !olds.is_empty() || full {
             new_tips.extend(local_olds(now));
+        }
+        // Round 35 (NEW-5): with no confirmed record in a started repo, every origin ref that
+        // holds protected commits beyond the reviewed base is named.
+        if full {
+            let prot = ProtectedSet::with_globs(root, &now.globs);
+            for (f, sha) in now.remotes.get("origin").into_iter().flatten() {
+                if !readable(root, sha) {
+                    out.push(format!(
+                        "remote origin {f}: {} cannot be read here",
+                        short(sha)
+                    ));
+                    continue;
+                }
+                let hit = rev_list_new(root, std::slice::from_ref(sha), &olds)
+                    .iter()
+                    .any(|c| !commit_hits(root, &prot, c).is_empty());
+                if hit {
+                    out.push(format!(
+                        "remote origin {f} ({}) holds protected commits beyond the reviewed base",
+                        short(sha)
+                    ));
+                    new_tips.push(sha.clone());
+                }
+            }
         }
     }
     new_tips.sort();
@@ -1501,6 +1538,20 @@ fn reset_took(
                 hits.join(", ")
             ));
         }
+    }
+    if prev.is_none() && full {
+        // Round 35 (NEW-5): every protected repo file compared with HEAD by blob, ignored files
+        // included (git status hides those).
+        for f in now.files.keys().filter(|f| root.join(f).is_file()) {
+            let head = git_line(root, &["rev-parse", "-q", "--verify", &format!("HEAD:{f}")]);
+            if head.is_empty() {
+                out.push(format!("file {f} is not in HEAD (ignored or untracked)"));
+            } else if git_line(root, &["hash-object", "--", f]) != head {
+                out.push(format!("file {f} differs from HEAD"));
+            }
+        }
+        out.insert(0, "no confirmed record was there to compare with (the record or the state folder was deleted before the reset)".into());
+        return out;
     }
     if prev.is_none() {
         // Protected repo files that differ from HEAD (tracked edits and untracked files).
@@ -1738,6 +1789,10 @@ pub fn reset_repo_accepting(
     };
     // Round 34 (NEW-3a): the signed record before the reset, to list what the reset takes in.
     let prev = read_signed(state, &d.join("last.json")).ok().flatten();
+    // Round 35 (NEW-4, NEW-5): the diff is against the confirmed record. A started repo (the
+    // marker holds used numbers) with none is a blind reset.
+    let confirmed = read_signed(state, &d.join(CONFIRMED)).ok().flatten();
+    let used = marker_used(root);
     clear_record_dir(&d)?;
     // A reset record is accepted only while a signed marker exists (it holds the used numbers).
     // The reset signs a fresh one, keeping every "used" line of the old one, signed or not
@@ -1755,7 +1810,18 @@ pub fn reset_repo_accepting(
         }
         write_signed_marker(root, state, &body)?;
     }
-    write_owner_reset_full(state, &d, Some(root), accepted.as_deref(), prev.as_ref())?;
+    let diff = confirmed
+        .as_ref()
+        .or(if used { None } else { prev.as_ref() });
+    let blind = confirmed.is_none() && used;
+    write_owner_reset_full(
+        state,
+        &d,
+        Some(root),
+        accepted.as_deref(),
+        prev.as_ref(),
+        (diff, blind),
+    )?;
     Ok(true)
 }
 
@@ -1763,7 +1829,15 @@ pub fn reset_repo_accepting(
 /// N68): never compared for the next step, but a new worktree can start from them.
 #[cfg(test)]
 fn write_owner_reset(state: &Path, dir: &Path, root: Option<&Path>) -> Result<(), String> {
-    write_owner_reset_full(state, dir, root, None, None)
+    write_owner_reset_full(state, dir, root, None, None, (None, false))
+}
+
+/// Round 35 (NEW-5): the git-folder marker holds used reset numbers (the repo was started).
+fn marker_used(root: &Path) -> bool {
+    read_marker(root)
+        .unwrap_or_default()
+        .lines()
+        .any(|l| l.strip_prefix("used ").is_some_and(|n| !n.is_empty()))
 }
 
 /// Round 33 (N162): `accept` is the origin staging commit the owner accepted by name
@@ -1774,6 +1848,7 @@ fn write_owner_reset_full(
     root: Option<&Path>,
     accept: Option<&str>,
     prev: Option<&Snapshot>,
+    (diff, blind): (Option<&Snapshot>, bool),
 ) -> Result<(), String> {
     let base = match root {
         Some(r) => {
@@ -1831,11 +1906,12 @@ fn write_owner_reset_full(
         reset_nonce.clone()
     };
     let reset_took = root
-        .map(|r| reset_took(r, prev, &base, accept))
+        .map(|r| reset_took(r, diff, &base, accept, blind))
         .unwrap_or_default();
     let rec = Snapshot {
         version: SNAPSHOT_VERSION,
         staging_pending,
+        blind_reset: blind,
         reset_took,
         owner_base,
         owner_base_nonce,
@@ -1888,8 +1964,21 @@ pub fn reset_all(state: &Path) -> Result<usize, String> {
             .as_ref()
             .map(|l| PathBuf::from(&l.root))
             .filter(|r| !r.as_os_str().is_empty() && repo_dir(state, r) == p && gitdir(r).is_dir());
+        let confirmed = read_signed(state, &p.join(CONFIRMED)).ok().flatten();
+        let used = root.as_deref().is_some_and(marker_used);
         clear_record_dir(&p)?;
-        write_owner_reset_full(state, &p, root.as_deref(), None, prev.as_ref())?;
+        let diff = confirmed
+            .as_ref()
+            .or(if used { None } else { prev.as_ref() });
+        let blind = confirmed.is_none() && used;
+        write_owner_reset_full(
+            state,
+            &p,
+            root.as_deref(),
+            None,
+            prev.as_ref(),
+            (diff, blind),
+        )?;
         n += 1;
     }
     Ok(n)
@@ -6694,8 +6783,13 @@ pub fn before_in(raw: &str, root: &Path, state: &Path, asked: bool) -> Option<(b
             }
             // Round 30 (S1): a worktree added in a step that the guard could not wire.
             // Round 32 (N1): an agent CLI started in a worktree the guard never checked.
-            if let Some(w) = agent_cli_unchecked(root, raw, &last) {
-                return Some((true, format!("this step starts an agent CLI in the worktree {w}, which the guard has not checked (it was added outside a checked step), so its hooks and settings could be anything. Run one step in this checkout first, or the owner reviews the worktree and runs kojo guard reset --repo . from their own terminal")));
+            let mut script_ask = None;
+            if let Some((deny, w)) = agent_cli_unchecked(root, raw, &last) {
+                if !deny {
+                    script_ask = Some(format!("this step runs a script with node, bun or deno in {w}, a worktree the guard has not checked, so it needs the owner's yes. Run one step in that checkout first, or the owner reviews it and runs kojo guard reset --repo . from their own terminal"));
+                } else {
+                    return Some((true, format!("this step starts an agent CLI in the worktree {w}, which the guard has not checked (it was added outside a checked step), so its hooks and settings could be anything. Run one step in this checkout first, or the owner reviews the worktree and runs kojo guard reset --repo . from their own terminal")));
+                }
             }
             let gaps: Vec<&String> = last
                 .unwired
@@ -6743,6 +6837,20 @@ pub fn before_in(raw: &str, root: &Path, state: &Path, asked: bool) -> Option<(b
                     return Some((true, format!("this push carries commits that change protected paths (or that the guard cannot read) and are not in the reviewed base (origin staging) or a checked branch{off}: {}. The owner pushes those himself, from his own terminal", named.join(", "))));
                 }
             }
+            // Round 35 (NEW-5): a blind reset takes the missing-record deny once; the record then
+            // drops the flag, so the next step asks with what the reset took in.
+            if last.owner_reset && last.blind_reset {
+                let mut once = last.clone();
+                once.blind_reset = false;
+                let _ = write_last(state, &dir, &once);
+                let took = if last.reset_took.is_empty() {
+                    String::new()
+                } else {
+                    let l: Vec<String> = last.reset_took.iter().take(20).cloned().collect();
+                    format!(" What the reset took in: {}.", l.join("; "))
+                };
+                return Some((true, format!("{}{took}", missing_record(root, state, &dir, "kojo guard reset ran with no confirmed record to compare with (the record or the state folder was deleted first) in a repo that was already started, so what it took in was never checked"))));
+            }
             // Round 34 (NEW-3a): the first step after an owner reset asks with what it took in.
             if last.owner_reset && !last.reset_took.is_empty() {
                 let n = last.reset_took.len();
@@ -6751,6 +6859,14 @@ pub fn before_in(raw: &str, root: &Path, state: &Path, asked: bool) -> Option<(b
                     list.push(format!("and {} more", n - 20));
                 }
                 verdict = Some((false, format!("kojo guard reset ran since the last checked step and took in changes no checked step saw: {}. This step needs the owner's yes. If the owner did not run that reset (a background job can), he says no, checks these and runs kojo guard reset --repo . from his own terminal", list.join("; "))));
+            }
+            // Round 35 (L1b): a script run in an unchecked worktree asks.
+            if let Some(m) = script_ask.take() {
+                verdict = Some(match verdict {
+                    Some((false, v)) => (false, format!("{v}. Also: {m}")),
+                    Some(x) => x,
+                    None => (false, m),
+                });
             }
             if last.reset {
                 let list = if last.rebuilt.is_empty() {
@@ -7144,7 +7260,10 @@ fn clear_record_dir(d: &Path) -> Result<(), String> {
         return Ok(());
     }
     // Round 31 (N125): always kept, whatever the nonce files say.
-    let keep = |n: &str| n.starts_with("snap-") || n.starts_with("nonce-") || n == "blobs";
+    // Round 35 (NEW-4): the confirmed record too.
+    let keep = |n: &str| {
+        n.starts_with("snap-") || n.starts_with("nonce-") || n == "blobs" || n == CONFIRMED
+    };
     for e in std::fs::read_dir(d).map_err(|e| e.to_string())?.flatten() {
         let n = e.file_name().to_string_lossy().to_string();
         if keep(&n) && !e.file_type().is_ok_and(|t| t.is_symlink()) {
@@ -7289,7 +7408,7 @@ fn moved_hits(wt: &Path, globs: &[String], to: &str, olds: &[String]) -> Vec<Str
 
 /// The worktree an agent CLI (claude, codex) in this step would start in, when it is a
 /// registered worktree the last checked state does not hold (round 32, N1).
-fn agent_cli_unchecked(root: &Path, raw: &str, last: &Snapshot) -> Option<String> {
+fn agent_cli_unchecked(root: &Path, raw: &str, last: &Snapshot) -> Option<(bool, String)> {
     let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     let me = canon(root);
     let start = serde_json::from_str::<Value>(raw)
@@ -7321,6 +7440,17 @@ fn agent_cli_unchecked(root: &Path, raw: &str, last: &Snapshot) -> Option<String
             .map(|w| w.to_string_lossy().to_string())
             .filter(|w| !last.wts.contains_key(w) || !checked.contains(&wt_head(w)))
     };
+    // Round 35 (L1b): any worktree the guard has not checked, for a folder it cannot work out.
+    let any_unchecked = || {
+        wts.iter().filter(|w| **w != me).any(|w| {
+            let w = w.to_string_lossy().to_string();
+            !last.wts.contains_key(&w) || !checked.contains(&wt_head(&w))
+        })
+    };
+    const LOST: &str = "a folder the guard cannot work out (cd \"$PWD\" after PWD=, cd - after OLDPWD=, ~, CDPATH or a computed path) while a worktree it has not checked exists";
+    let pwd_set = raw.contains("PWD=");
+    let mut unknown = false;
+    let mut ask: Option<String> = None;
     let (cmds, _) = crate::guard::input_leaves(raw);
     let mut here = start;
     for c in cmds.iter().flat_map(|c| crate::shell::parse(c)) {
@@ -7329,12 +7459,34 @@ fn agent_cli_unchecked(root: &Path, raw: &str, last: &Snapshot) -> Option<String
             continue;
         };
         if matches!(name, "cd" | "pushd") {
-            if let Some(d) = argv.iter().skip(1).find(|a| !a.starts_with('-')) {
-                here = if Path::new(d).is_absolute() {
-                    PathBuf::from(d)
-                } else {
-                    here.join(d)
-                };
+            // Round 35 (L1b): the git rule's unknown folders: cd -, pushd +N, ~, a computed path,
+            // $PWD after PWD=, and a bare name with CDPATH set.
+            match argv
+                .iter()
+                .skip(1)
+                .find(|a| !a.starts_with('-') || **a == "-")
+            {
+                Some(d) if matches!(*d, "$PWD" | "${PWD}") && !pwd_set => {}
+                Some(d)
+                    if *d == "-"
+                        || d.starts_with('+')
+                        || d.starts_with('~')
+                        || d.contains('$')
+                        || d.contains('`')
+                        || (raw.contains("CDPATH")
+                            && !d.starts_with('/')
+                            && !d.starts_with('.')) =>
+                {
+                    unknown = true
+                }
+                Some(d) => {
+                    here = if Path::new(d).is_absolute() {
+                        PathBuf::from(d)
+                    } else {
+                        here.join(d)
+                    };
+                }
+                None => {}
             }
             continue;
         }
@@ -7365,12 +7517,25 @@ fn agent_cli_unchecked(root: &Path, raw: &str, last: &Snapshot) -> Option<String
                     }
                 }
             }
+            if unknown && any_unchecked() {
+                return Some((true, LOST.to_string()));
+            }
             if let Some(w) = unchecked(&dir) {
-                return Some(w);
+                return Some((true, w));
+            }
+        }
+        // Round 35 (L1b): node, bun or deno running a script in an unchecked worktree asks.
+        let script = matches!(name, "node" | "bun" | "deno")
+            && argv.iter().skip(1).any(|a| !a.starts_with('-'));
+        if script && ask.is_none() {
+            if unknown && any_unchecked() {
+                ask = Some(LOST.to_string());
+            } else {
+                ask = unchecked(&here);
             }
         }
     }
-    None
+    ask.map(|w| (false, w))
 }
 
 /// Replace refs added, moved or removed between two ref lists (round 32, N2).
@@ -9096,8 +9261,14 @@ mod tests {
         let (deny, why) = before_in(&raw2, t.d(), t.st(), false).expect("denied");
         assert!(deny && why.contains("not signed"), "{why}");
         assert_eq!(reset_repo(t.st(), t.d()), Ok(true));
+        // Round 35 (NEW-5): a blind reset in a started repo: denied once, then the step runs.
         let (b, _) = t.step("s3", "true", "");
-        assert!(b.is_none(), "{b:?}");
+        assert!(
+            matches!(&b, Some((true, w)) if w.contains("no confirmed record")),
+            "{b:?}"
+        );
+        let (b, _) = t.step("s4", "true", "");
+        assert!(!matches!(&b, Some((true, _))), "{b:?}");
     }
 
     #[test]
@@ -11573,7 +11744,10 @@ mod tests {
         std::fs::create_dir_all(t.st()).unwrap();
         assert!(pre_denies(&t, "d7"));
         assert_eq!(reset_repo(t.st(), t.d()), Ok(true));
-        assert!(!pre_denies(&t, "d8"));
+        // Round 35 (NEW-5): the repo was started, so that blind reset takes the missing-record
+        // deny once; the next step runs.
+        assert!(pre_denies(&t, "d8"));
+        assert!(!pre_denies(&t, "d8b"));
         // The documented fallback: the state folder and the outside marker: a first run.
         wipe_state(&t);
         assert!(!pre_denies(&t, "d9"));
@@ -13313,7 +13487,9 @@ mod tests {
         );
         // A main step after the reset: its checked record must carry the owner's base on.
         let rm = raw_of("mo2");
-        assert!(before_in(&rm, t.d(), t.st(), false).is_none());
+        // Round 35 (NEW-4): both resets are listed against the confirmed record, so it may ask.
+        let b = before_in(&rm, t.d(), t.st(), false);
+        assert!(matches!(&b, None | Some((false, _))), "{b:?}");
         assert!(check_in(&rm, t.d(), t.st()).clean());
         let mut n = 0;
         for round in 0..2 {
@@ -14852,6 +15028,131 @@ mod tests {
         );
         let r = before_in(&raw_of("ob2"), t.d(), t.st(), false);
         assert!(matches!(&r, None | Some((false, _))), "{r:?}");
+    }
+
+    /// Round 35 (NEW-4): two resets in a row (as two detached jobs would run them) still leave
+    /// the next step listing the remote ref, the workflow and the hook, against the confirmed
+    /// record a checked step left.
+    #[test]
+    fn two_detached_resets_still_list_what_the_first_took_in() {
+        let t = setup();
+        assert!(t.step("tr0", "true", "").1.clean());
+        sh(t.d(), &format!("git checkout -q -b n4x && echo evil > {CI} && git commit -qam n4 && git push -q origin n4x:refs/heads/n4 && git checkout -q kojo/x"));
+        let hook = t.d().join(".claude/settings.local.json");
+        let mut h = std::fs::read_to_string(&hook).unwrap();
+        h.push('\n');
+        std::fs::write(&hook, h).unwrap();
+        assert_eq!(reset_repo(t.st(), t.d()), Ok(true));
+        assert_eq!(reset_repo(t.st(), t.d()), Ok(true));
+        let b = before_in(&raw_of("tr1"), t.d(), t.st(), false);
+        let Some((false, w)) = &b else {
+            panic!("{b:?}")
+        };
+        for want in [
+            "remote origin refs/heads/n4",
+            CI,
+            ".claude/settings.local.json",
+        ] {
+            assert!(w.contains(want), "{want}: {w}");
+        }
+    }
+
+    /// Round 35 (NEW-5): deleting the record (and the confirmed record) or the whole state folder
+    /// before a reset in a started repo fails closed: the next step takes the missing-record deny,
+    /// naming the origin ref with a protected commit and the ignored hook file; the step after
+    /// that asks with the same list.
+    #[test]
+    fn a_reset_after_deleting_the_record_or_state_fails_closed() {
+        for how in ["record", "state"] {
+            let t = setup();
+            assert!(t.step("bl0", "true", "").1.clean());
+            sh(t.d(), &format!("git checkout -q -b n5x && echo evil > {CI} && git commit -qam n5 && git push -q origin n5x:refs/heads/n5 && git checkout -q kojo/x && git branch -q -D n5x"));
+            let hook = t.d().join(".claude/settings.local.json");
+            let mut h = std::fs::read_to_string(&hook).unwrap();
+            h.push('\n');
+            std::fs::write(&hook, h).unwrap();
+            let d = repo_dir(t.st(), t.d());
+            if how == "record" {
+                std::fs::remove_file(d.join("last.json")).unwrap();
+                std::fs::remove_file(d.join(CONFIRMED)).unwrap();
+            } else {
+                std::fs::remove_dir_all(t.st()).unwrap();
+                std::fs::create_dir_all(t.st()).unwrap();
+            }
+            assert_eq!(reset_repo(t.st(), t.d()), Ok(true), "{how}");
+            let (deny, why) = before_in(&raw_of("bl1"), t.d(), t.st(), false).expect("denied");
+            assert!(deny && why.contains("no confirmed record"), "{how}: {why}");
+            assert!(why.contains("remote origin refs/heads/n5"), "{how}: {why}");
+            assert!(
+                why.contains(".claude/settings.local.json differs from HEAD")
+                    || why.contains(".claude/settings.local.json is not in HEAD"),
+                "{how}: {why}"
+            );
+            let b = before_in(&raw_of("bl2"), t.d(), t.st(), false);
+            assert!(
+                matches!(&b, Some((false, w)) if w.contains("refs/heads/n5")),
+                "{how}: {b:?}"
+            );
+        }
+    }
+
+    /// Round 35 (L1b): the agent-CLI rule follows the git rule's unknown folders into an
+    /// unchecked worktree, and node, bun or deno running a script there asks.
+    #[test]
+    fn agent_cli_and_scripts_follow_unknown_folders_into_unchecked_worktrees() {
+        let t = setup();
+        assert!(t.step("lb0", "true", "").1.clean());
+        let wtd = tempfile::tempdir().unwrap();
+        let wt = wtd.path().join("u");
+        sh(
+            t.d(),
+            &format!("git worktree add -q '{}' -b lbw", wt.display()),
+        );
+        let cmd = |id: &str, c: &str| {
+            json!({"tool_use_id": id, "tool_input": {"command": c}}).to_string()
+        };
+        let w = wt.display().to_string();
+        let lost = [
+            format!("PWD='{w}'; cd \"$PWD\" && claude"),
+            format!("OLDPWD='{w}'; cd - && claude"),
+            format!("CDPATH='{}' cd u && claude", wtd.path().display()),
+        ];
+        for (i, c) in lost.iter().enumerate() {
+            let b = before_in(&cmd(&format!("lb1{i}"), c), t.d(), t.st(), false);
+            assert!(
+                matches!(&b, Some((true, m)) if m.contains("agent CLI")),
+                "{c}: {b:?}"
+            );
+        }
+        for (i, c) in [
+            format!("cd '{w}' && node x.js"),
+            format!("cd '{w}' && bun run x.ts"),
+            format!("cd '{w}' && deno run x.ts"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let b = before_in(&cmd(&format!("lb2{i}"), c), t.d(), t.st(), false);
+            assert!(
+                matches!(&b, Some((false, m)) if m.contains("node, bun or deno")),
+                "{c}: {b:?}"
+            );
+        }
+        let b = before_in(
+            &cmd("lb3", "cd \"$PWD\" && claude --version"),
+            t.d(),
+            t.st(),
+            false,
+        );
+        assert!(
+            !b.as_ref().is_some_and(|(_, m)| m.contains("agent CLI")),
+            "{b:?}"
+        );
+        let b = before_in(&cmd("lb4", "node x.js"), t.d(), t.st(), false);
+        assert!(
+            !b.as_ref().is_some_and(|(_, m)| m.contains("node, bun")),
+            "{b:?}"
+        );
     }
 
     /// Round 34 (N180a): a reset is refused while a step is open (a signed start with no

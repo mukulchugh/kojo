@@ -352,7 +352,9 @@ fn current_uid() -> u32 {
 
 /// Problems with one runtime file: an edited or unpinned guard command, a matcher that misses a
 /// tool, a missing step, or a pin that no longer matches. (wired at all, problems)
-fn file_problems(file: &str, v: &Value) -> (bool, Vec<String>) {
+/// `pins`: also hash the pinned binary (slow for a large binary). The hook command checks the
+/// hash itself on every run, so a per-step wiring check can leave it out.
+fn file_problems_pins(file: &str, v: &Value, pins: bool) -> (bool, Vec<String>) {
     let (pre_events, post_events) = events(file);
     let mut problems = Vec::new();
     let mut any = false;
@@ -371,7 +373,7 @@ fn file_problems(file: &str, v: &Value) -> (bool, Vec<String>) {
                     Some((_, exe, sha)) => {
                         if file != CURSOR && !matcher_covers(m.as_deref()) {
                             problems.push(format!("{file} {ev} matcher {:?} does not cover all of {}", m.unwrap_or_default(), TOOLS.join(", ")));
-                        } else if let Some(p) = pin_problem(&exe, &sha) {
+                        } else if let Some(p) = pins.then(|| pin_problem(&exe, &sha)).flatten() {
                             problems.push(p);
                         } else {
                             found = true;
@@ -780,13 +782,23 @@ pub fn verify_wiring(
 /// Ok(summary) when at least one runtime file runs both pinned steps for every tool and no file
 /// has a broken guard entry; Err(why) otherwise.
 pub fn check(root: &Path) -> Result<String, String> {
+    check_pins(root, true)
+}
+
+/// Like check, without hashing the pinned binary (the hook command does that on each run): the
+/// guard's per-step check that its hooks are still wired.
+pub fn check_wired(root: &Path) -> Result<String, String> {
+    check_pins(root, false)
+}
+
+fn check_pins(root: &Path, pins: bool) -> Result<String, String> {
     let mut good = Vec::new();
     let mut problems = Vec::new();
     for file in [CLAUDE_SHARED, CLAUDE, CURSOR] {
         let Some(v) = read_json(&root.join(file))? else {
             continue;
         };
-        let (any, p) = file_problems(file, &v);
+        let (any, p) = file_problems_pins(file, &v, pins);
         if any && p.is_empty() {
             good.push(file);
         }

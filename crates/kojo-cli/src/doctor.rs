@@ -406,6 +406,16 @@ fn checks(root: &Path) -> Vec<Check> {
             "fine if these are your own links (the guard keeps a link that was there when the state was last checked, and undoes a new or re-pointed one); otherwise remove the link and run kojo guard reset --repo . from your terminal",
         ));
     }
+    if let Some((n, bytes, q)) = kojo_core::post_guard::quarantine_summary() {
+        c.push(ok(
+            "quarantine",
+            format!(
+                "the guard's quarantine holds {n} file(s), {} KB, at {} (copies taken before a restore; review them, then rm -rf that folder)",
+                bytes.div_ceil(1024),
+                q.display()
+            ),
+        ));
+    }
     let missing = kojo_core::routines::missing(root);
     if missing.is_empty() {
         c.push(ok(

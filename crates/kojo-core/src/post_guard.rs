@@ -15834,6 +15834,12 @@ mod tests {
         write_last(t.st(), &dir, &last).unwrap();
         let (deny, why) = before_in(&raw_of("pl4"), t.d(), t.st(), false).expect("refused");
         assert!(deny && why.contains("a different list"), "{why}");
+        // A reset never drops the marker line, even with this checkout's records gone.
+        std::fs::remove_file(dir.join("last.json")).unwrap();
+        std::fs::remove_file(dir.join(CONFIRMED)).unwrap();
+        assert_eq!(reset_repo(t.st(), t.d()), Ok(true));
+        assert!(pushed_lines(&read_marker(t.d()).unwrap()).contains(&c));
+        assert!(union_step_pushed(t.d(), t.st(), &[]).contains(&c));
     }
 
     /// Round 37 (N221, N223): a worktree with a marker but no record refuses an accept from the

@@ -13213,6 +13213,17 @@ mod tests {
             let push = json!({"tool_use_id": "sd2", "tool_input": {"command": "git push origin HEAD:kojo/evil"}}).to_string();
             let (deny, why) = before_in(&push, t.d(), t.st(), false).expect("push");
             assert!(deny && why.contains("this push carries"), "{how}: {why}");
+            // Round 34 (N193): with origin unreachable the record's base is used, and said.
+            let rp = remote_path(&t);
+            let off = format!("{rp}.off");
+            std::fs::rename(&rp, &off).unwrap();
+            let got = before_in(&push, t.d(), t.st(), false);
+            std::fs::rename(&off, &rp).unwrap();
+            let (deny, why) = got.expect("push offline");
+            assert!(
+                deny && why.contains("origin is unreachable"),
+                "{how}: {why}"
+            );
             let (deny, why) = before_in(&raw_of("sd3"), t.d(), t.st(), false).expect("ask");
             assert!(!deny && why.contains(&evil[..12]), "{how}: {why}");
         }
@@ -14854,6 +14865,13 @@ mod tests {
         assert!(before_in(&raw, t.d(), t.st(), false).is_none());
         let e = reset_repo(t.st(), t.d()).unwrap_err();
         assert!(e.contains("rs1"), "{e}");
+        // With the step's nonce gone, the open signed start alone still refuses.
+        let nf = repo_dir(t.st(), t.d()).join("nonce-rs1");
+        let keep = std::fs::read(&nf).unwrap();
+        std::fs::remove_file(&nf).unwrap();
+        let e = reset_repo(t.st(), t.d()).unwrap_err();
+        assert!(e.contains("still open"), "{e}");
+        std::fs::write(&nf, keep).unwrap();
         let _ = check_in(&raw, t.d(), t.st());
         assert_eq!(reset_repo(t.st(), t.d()), Ok(true));
         assert!(t.step("rs2", "true", "").1.clean());

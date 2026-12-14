@@ -213,3 +213,5 @@ kojo init  ->  kojo init --baseline  ->  kojo doctor  ->  kojo try  ->  kojo ins
 - **No merge path.** The edge has no merge call, never moves a work item to `merged`, and `allowAutoMerge` is the constant `false`.
 - **Any tool plugs in** through a slot's `command` (JSON stdin and stdout) or HTTPS `webhook`; no TS code names a vendor.
 - **Tests:** `npm test` runs unit suites plus an E2E suite against the real `target/release/kojo`.
+
+Round 34: an owner reset is compared with the previous signed record and the next step asks with what it took in; a plain reset never moves the reviewed staging base past protected commits (only `--accept-staging` does), and a reset is refused while any step is open or any step's agent is alive.

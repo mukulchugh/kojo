@@ -193,3 +193,12 @@ Desk -> Spec -> Maker -> Critic (+ Sentinel on flags) -> Witness -> Merge packet
 | [`stations/`](stations/) | 11 station cards (`desk`, `spec`, `maker`, `critic`, `sentinel`, `witness`, `recorder`, `foreman`, `inquiry`, `watch`, `scribe`) |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | How changes to this factory configuration are proposed, reviewed, and merged |
 | [`examples/sample-app/`](examples/sample-app/README.md) | sample-org wiring (`your-org/sample-app`, Linear team `KEY`, decisions log) |
+
+## Round 34 changes
+
+- **Reset take-in check (NEW-3a).** The first step after any `kojo guard reset` compares the new record with the previous signed one and asks the owner, listing every ref move, each protected commit by sha and author, and each changed file. A remote-tracking ref moved to the accepted staging is not listed.
+- **Detached jobs (NEW-3b).** The leftover scan finds same-user processes started during the step window by start time, whatever their folder, session or variables, including orphans taken by a subreaper. A per-step cgroup is used where it is writable; otherwise the start-time scan is the fallback.
+- **Reset refusals (N180a).** A reset is refused while a signed step start under 30 minutes old has no after-check, while a step's agent is alive (by start time), or while the last checked step's agent is alive.
+- **Staging (N162, N180b/c, N182, N190).** Only `--accept-staging <sha>` moves the reviewed base past protected commits. A plain reset keeps the old base and marks the move pending, and every step is refused with the exact `--accept-staging` command. A staging push made during a step is held, remembered as a step's, and cannot be accepted. `owner_base` is the sha that was verified.
+- **Text check (L1, L2, N163, N184, N195).** Agent CLIs are refused in a worktree whose HEAD is not a checked tip. `GIT_DIR=`, `--git-dir`, `CDPATH=.. cd` and `pushd` into another checkout are unknown folders. `~` with HOME shadowed (read, for, printf -v, mapfile, readarray) is unresolved. `P=-1; kill $P` is denied; `kill -HUP $(cat app.pid)` asks.
+- **Wrappers and messages (N181, N193, N194).** A hook wrapper counts only when its kojo child runs this binary and its shell holds the hook's check head. A blocked push says when origin is unreachable. The record and marker are read once more on a mismatch.

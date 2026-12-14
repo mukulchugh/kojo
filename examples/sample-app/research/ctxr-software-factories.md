@@ -99,4 +99,4 @@
 ctxr contact sheets made 100% visual coverage possible, but sheet labels break past one hour (filenames are right) and sheets are too small to read slide text, so key frames still need full-size reads.
 Fix to ask for later (needs the Owner's yes): correct the hour label and add a per-video OCR text file.
 
-Sources: ctxr corpus on the Grok box (29 videos: README, LEARNINGS, transcripts, 85 contact sheets, 56 full-res frames); `/workspace/factory-config/guardrails.md` (G1 to G6); `ctxr-software-factories-manifest.md`. the Owner's Mac not touched. Pulse, Slack, PostHog, Langfuse and trigger.dev not used: this pass covered a local video corpus only.
+Sources: ctxr corpus on the agent machine (29 videos: README, LEARNINGS, transcripts, 85 contact sheets, 56 full-res frames); the factory guardrails doc, G1 to G6 (kept outside this repo); `ctxr-software-factories-manifest.md`. the Owner's Mac not touched. Pulse, Slack, PostHog, Langfuse and trigger.dev not used: this pass covered a local video corpus only.

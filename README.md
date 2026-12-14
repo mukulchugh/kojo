@@ -28,7 +28,7 @@ Or in Claude Code, from the marketplace: `/plugin marketplace add <owner>/kojo`,
 
 `tracker none` in kojo.json is the default PR-only mode: no tracker, cards are PRs, and the guard and doctor work the same.
 
-**If an owner action locks the agent.** A merge of a CI change, a push of a branch that edits CI, `git config --global` or a hand edit of kojo.json denies the agent's next step. After reviewing the change, run `rm -rf ~/.local/state/kojo/guard` from your own terminal (or `rm -rf "$KOJO_STATE_DIR"` if you set that variable, or `rm -rf "$XDG_STATE_HOME/kojo/guard"` if you set XDG_STATE_HOME instead). The next step runs and the record is rebuilt from HEAD. Re-running `kojo init` from your terminal is re-signed for you, unless something else changed first, an agent job is still running, or the hook files no longer wire the guard exactly as init writes them.
+**If an owner action locks the agent.** A merge of a CI change, a push of a branch that edits CI, `git config --global` or a hand edit of kojo.json denies the agent's next step; so does a change to a watched home file (agent settings, MCP config, shell startup files, `~/.ssh`) that was not put back. After reviewing the change, run `rm -rf ~/.local/state/kojo/guard` from your own terminal (or `rm -rf "$KOJO_STATE_DIR"` if you set that variable, or `rm -rf "$XDG_STATE_HOME/kojo/guard"` if you set XDG_STATE_HOME instead). The next step runs and the record is rebuilt from HEAD. Re-running `kojo init` from your terminal is re-signed for you, unless something else changed first, an agent job is still running, or the hook files no longer wire the guard exactly as init writes them.
 
 ---
 

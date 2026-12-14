@@ -1,7 +1,7 @@
 # ctxr-software-factories: coverage manifest
 
 **Result:** 100% covered. Every file hash-checked, every README and LEARNINGS read, every contact sheet looked at.
-**Where:** the local Grok box corpus. the Owner's Mac was not touched in this pass.
+**Where:** a local corpus on the agent machine. the Owner's Mac was not touched in this pass.
 **Date:** 11 Dec 2026 (IST).
 
 ## Stats
@@ -68,4 +68,4 @@ Columns: files = all files in the folder (README, LEARNINGS, transcripts, info, 
 - Sheet labels past one hour are wrong in Pocock, Boundary 1 and Tan (a frame at 1h00m10s shows "00:10"). Frame filenames are right; all citations use filenames.
 - Friedman frame `0017_08m00s.jpg` is a blank screen; his risk-axes claim is cited from the transcript.
 
-Sources: ctxr corpus on the Grok box (local path omitted), SHA-256 list, contact sheets in `/workspace/ctxr-contact-sheets/`, sheet script `/workspace/ctxr-coverage/sheets.py`, digest `/workspace/ctxr-coverage/digest_tldr_takeaways.md`.
+Sources: the ctxr corpus on the agent machine (local paths omitted), its SHA-256 list, contact sheets, the sheet script and the digest (all kept outside this repo).

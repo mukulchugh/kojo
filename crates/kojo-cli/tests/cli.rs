@@ -2639,7 +2639,15 @@ fn round14_small_fixes() {
 /// false null-to-path diff.
 #[test]
 fn round15_init_rerun_has_no_decisions_index_diff() {
-    let d = repo_with_config(None);
+    // repo() already has docs/decisions, which hides the stub path: remove it first, so init
+    // itself writes the stub and has to record it.
+    let d = repo();
+    git(d.path(), &["rm", "-rq", "docs/decisions"]);
+    git(d.path(), &["commit", "-q", "-m", "no decisions folder"]);
+    let r = kojo(d.path(), &["init", "--non-interactive", "--team", "ABC"]);
+    assert_eq!(r.code, 0, "{}", r.out);
+    commit_all(d.path(), "kojo");
+    git(d.path(), &["checkout", "-q", "-b", "kojo/ABC-1-work"]);
     let cfg = read_json(&d.path().join("kojo.json"));
     assert!(cfg["docs"]["decisionsIndex"].is_string(), "{}", cfg["docs"]);
     let r = kojo(

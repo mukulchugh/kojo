@@ -35,6 +35,10 @@ enum GuardAction {
         /// Clear every repo's record in the state folder.
         #[arg(long)]
         all: bool,
+        /// Also accept origin staging at this commit as the reviewed base for every checkout of
+        /// the repo. Prints the protected commits it holds first. Owner only.
+        #[arg(long, value_name = "SHA", conflicts_with = "all")]
+        accept_staging: Option<String>,
     },
 }
 
@@ -522,8 +526,14 @@ fn run_check(a: CheckArgs) -> i32 {
     emit(&r, a.json)
 }
 
-fn run_guard_reset(repo: &std::path::Path, all: bool) -> i32 {
+fn run_guard_reset(repo: &std::path::Path, all: bool, accept: Option<&str>) -> i32 {
     use std::io::IsTerminal;
+    // Round 33 (N160): setsid, nohup and script keep the agent's variables.
+    let agent = kojo_core::post_guard::agent_env_here();
+    if !agent.is_empty() {
+        eprintln!("kojo guard reset: refused. It runs with an agent's variables ({}), so an agent started it (even through setsid, nohup or script). FIX: run kojo guard reset --repo . from your own terminal", agent.join(", "));
+        return 2;
+    }
     if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
         eprintln!("kojo guard reset: refused. Only the owner runs it, from their own terminal. FIX: review the change, then run it yourself");
         return 2;
@@ -547,7 +557,25 @@ fn run_guard_reset(repo: &std::path::Path, all: bool) -> i32 {
         );
         return 1;
     };
-    match kojo_core::post_guard::reset_repo(&kojo_core::post_guard::state_root(), &root) {
+    let state = kojo_core::post_guard::state_root();
+    if let Some(sha) = accept {
+        match kojo_core::post_guard::staging_to_accept(&state, &root, sha) {
+            Ok(list) if list.is_empty() => {
+                println!("kojo guard reset --accept-staging: origin staging at {sha} holds no protected commits beyond the last recorded base")
+            }
+            Ok(list) => {
+                println!("kojo guard reset --accept-staging: origin staging at {sha} holds these protected commits beyond the last recorded base:");
+                for l in list {
+                    println!("  {l}");
+                }
+            }
+            Err(e) => {
+                eprintln!("kojo guard reset --accept-staging: {e}");
+                return 1;
+            }
+        }
+    }
+    match kojo_core::post_guard::reset_repo_accepting(&state, &root, accept) {
         Ok(true) => {
             println!("kojo guard reset: cleared (or, in a newly wired repo, started) the guard's record for {}. The next step runs and records the state it finds", root.display());
             0
@@ -970,9 +998,14 @@ fn main() {
             r.code()
         }
         Cmd::Guard {
-            action: Some(GuardAction::Reset { repo, all }),
+            action:
+                Some(GuardAction::Reset {
+                    repo,
+                    all,
+                    accept_staging,
+                }),
             ..
-        } => run_guard_reset(&repo, all),
+        } => run_guard_reset(&repo, all, accept_staging.as_deref()),
         Cmd::Guard {
             verify,
             post,

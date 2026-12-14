@@ -126,6 +126,16 @@ struct Snapshot {
     /// never pushed by an agent.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     unchecked_tips: Vec<String>,
+    /// Round 33 (N160): protected commits on local branches that no checked step made (found
+    /// when a record was rebuilt after a reset), carried by every record until the owner's
+    /// reset. A push that carries one is denied.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    held: Vec<String>,
+    /// Round 33 (N162): the one-time number of the owner reset that accepted `owner_base`
+    /// (`kojo guard reset --accept-staging`). Another checkout trusts the base only when its
+    /// marker shows that reset was used.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    owner_base_nonce: String,
     /// With owner_reset: a one-time number. The step that uses the record writes it into the
     /// outside marker, so the same record copied back later is refused.
     reset_nonce: String,
@@ -648,6 +658,7 @@ fn inherit_from_main(root: &Path, state: &Path, dir: &Path, blobs: &Path) -> Res
     now.remotes = r.0;
     now.remote_skipped = r.1;
     now.unchecked_tips = last.unchecked_tips.clone();
+    now.held = last.held.clone();
     write_last(state, dir, &now)
 }
 
@@ -896,8 +907,8 @@ fn foreign_git_target_in(
     // (N151): $PWD, $HOME, $OLDPWD, the project variable, $(git rev-parse --show-toplevel) and
     // variables set earlier in the command are worked out first; CDPATH counts only for a cd
     // target that does not start with /, . or ~.
-    let cdpath_env = std::env::var_os("CDPATH").is_some_and(|v| !v.is_empty());
-    let mut cdpath_set = false;
+    // Round 33 (N173): CDPATH entries are tried in order, as the shell does.
+    let mut cdpath: Option<String> = std::env::var("CDPATH").ok().filter(|v| !v.is_empty());
     let mut unresolved_cd = false;
     let mut old: Option<PathBuf> = None;
     let mut vars: BTreeMap<String, String> = BTreeMap::new();
@@ -906,6 +917,35 @@ fn foreign_git_target_in(
         .map(PathBuf::from)
         .or_else(|| mine.clone());
     let (cmds, _) = crate::guard::input_leaves(raw);
+    // Round 33 (N163): a name the command itself assigns (PWD=, export HOME=, read, for) is
+    // never taken from the guard's own view.
+    let shadow: BTreeSet<String> = cmds
+        .iter()
+        .flat_map(|c| crate::shell::parse(c))
+        .flat_map(|c| {
+            let mut v: Vec<String> = c
+                .assigns
+                .iter()
+                .filter_map(|a| a.split_once('=').map(|(n, _)| n.to_string()))
+                .collect();
+            let first = c
+                .argv
+                .first()
+                .map(|a| crate::shell::basename(a).to_string());
+            match first.as_deref() {
+                Some("export" | "declare" | "typeset" | "local" | "readonly" | "read") => v.extend(
+                    c.argv
+                        .iter()
+                        .skip(1)
+                        .filter(|w| !w.starts_with('-'))
+                        .map(|w| w.split('=').next().unwrap_or_default().to_string()),
+                ),
+                Some("for") => v.extend(c.argv.get(1).cloned()),
+                _ => {}
+            }
+            v
+        })
+        .collect();
     let top = format!("${{{TOPLEVEL}}}");
     for c in cmds.iter().flat_map(|c| {
         crate::shell::parse(
@@ -916,16 +956,16 @@ fn foreign_git_target_in(
         let mut argv: Vec<&str> = c.argv.iter().map(String::as_str).collect();
         let mut assigns: Vec<&str> = c.assigns.iter().map(String::as_str).collect();
         let first0 = argv.first().map(|a| crate::shell::basename(a));
-        if assigns
+        if let Some(v) = assigns
             .iter()
             .chain(argv.iter())
-            .any(|a| a.strip_prefix("CDPATH=").is_some_and(|v| !v.is_empty()))
+            .find_map(|a| a.strip_prefix("CDPATH="))
         {
-            cdpath_set = true;
+            cdpath = Some(v.to_string()).filter(|v| !v.is_empty());
         }
         let computed = |s: &str| s.contains('$') || s.contains('`');
         let x = |w: &str, at: &Path, old: Option<&Path>, vars: &BTreeMap<String, String>| {
-            expand_word(w, at, old, &home, project.as_deref(), vars)
+            expand_word(w, at, old, &home, project.as_deref(), vars, &shadow)
         };
         if first0 == Some("env") && argv.len() == 3 && argv[1] == "-C" {
             // Round 32: env -C $(...) or ~ is a folder the guard cannot work out.
@@ -947,15 +987,49 @@ fn foreign_git_target_in(
             match target {
                 Some(t) if first0 != Some("popd") => {
                     let d = x(t, &here, old.as_deref(), &vars);
-                    if d == "-"
-                        || computed(&d)
-                        || (d.starts_with('~') && d != "~" && !d.starts_with("~/"))
-                        || ((cdpath_env || cdpath_set)
-                            && !(d.starts_with('/') || d.starts_with('.') || d.starts_with('~')))
-                    {
-                        unresolved_cd = true;
-                    }
-                    let next = abs(&here, &d);
+                    // Round 33 (N172): cd - goes back to the folder before an earlier cd in
+                    // this command, like $OLDPWD; with none, the folder is not known here.
+                    let next = if d == "-" {
+                        match old.clone() {
+                            Some(o) => o,
+                            None => {
+                                unresolved_cd = true;
+                                here.clone()
+                            }
+                        }
+                    } else {
+                        if computed(&d) || (d.starts_with('~') && d != "~" && !d.starts_with("~/"))
+                        {
+                            unresolved_cd = true;
+                        }
+                        let bare =
+                            !(d.starts_with('/') || d.starts_with('.') || d.starts_with('~'));
+                        match cdpath.as_deref().filter(|_| bare) {
+                            Some(cp) if computed(cp) => {
+                                unresolved_cd = true;
+                                abs(&here, &d)
+                            }
+                            // Round 33 (N173): the first CDPATH entry holding the folder wins;
+                            // an empty entry or . is the current folder.
+                            Some(cp) => cp
+                                .split(':')
+                                .map(|e| {
+                                    if e.is_empty() || e == "." {
+                                        here.join(&d)
+                                    } else {
+                                        abs(&here, e).join(&d)
+                                    }
+                                })
+                                .find(|p| p.is_dir())
+                                .unwrap_or_else(|| {
+                                    // No entry holds it yet (a later mkdir or clone could):
+                                    // where it lands is unknown.
+                                    unresolved_cd = true;
+                                    abs(&here, &d)
+                                }),
+                            None => abs(&here, &d),
+                        }
+                    };
                     old = Some(std::mem::replace(&mut here, next));
                 }
                 _ => unresolved_cd = true,
@@ -997,13 +1071,6 @@ fn foreign_git_target_in(
                                 }
                                 cmd_dir = abs(&cmd_dir, &d);
                             }
-                        } else if let Some(d) = w.strip_prefix("--chdir=").filter(|_| is_env) {
-                            let d = x(d, &cmd_dir, old.as_deref(), &vars);
-                            if computed(&d) || d.starts_with('~') {
-                                unresolved_cd = true;
-                            }
-                            cmd_dir = abs(&cmd_dir, &d);
-                            argv.remove(0);
                         } else if is_env && (w == "-u" || w == "--unset") {
                             argv.remove(0);
                             if !argv.is_empty() {
@@ -1143,11 +1210,14 @@ fn expand_word(
     home: &Path,
     project: Option<&Path>,
     vars: &BTreeMap<String, String>,
+    shadow: &BTreeSet<String>,
 ) -> String {
     let s = w.to_string();
     let shown = |p: &Path| p.to_string_lossy().to_string();
     let lookup = |name: &str| -> Option<String> {
         match name {
+            // Round 33 (N163): assigned by the command itself: not known here.
+            "PWD" | "HOME" | "OLDPWD" | "CLAUDE_PROJECT_DIR" if shadow.contains(name) => None,
             "PWD" => Some(shown(here)),
             "HOME" => Some(shown(home)),
             "OLDPWD" => old.map(shown),
@@ -1352,6 +1422,59 @@ fn use_reset(root: &Path, state: &Path, nonce: &str) {
 /// yet): a wired repo with no record is otherwise refused as a deleted record. Returns false, and
 /// writes nothing, for a repo kojo does not manage.
 pub fn reset_repo(state: &Path, root: &Path) -> Result<bool, String> {
+    reset_repo_accepting(state, root, None)
+}
+
+/// Round 33 (N162): the protected commits origin staging holds beyond the base the last record
+/// saw, for `kojo guard reset --accept-staging <sha>` to print before it writes. Err when
+/// `sha` is not origin staging now (the guard's own ls-remote) or is not fetched.
+pub fn staging_to_accept(state: &Path, root: &Path, sha: &str) -> Result<Vec<String>, String> {
+    let d = repo_dir(state, root);
+    let now = remote_state(root, &d).0;
+    let live = trusted_base(&RemoteMap::default(), &now).unwrap_or_default();
+    if live.is_empty() || !(live == sha || (sha.len() >= 7 && live.starts_with(sha))) {
+        return Err(format!(
+            "{sha} is not origin staging as the remote shows it now ({}); nothing written",
+            if live.is_empty() {
+                "unknown"
+            } else {
+                &live[..live.len().min(12)]
+            }
+        ));
+    }
+    if !readable(root, &live) {
+        return Err(format!(
+            "{} is not in this clone; fetch it (git fetch origin), review it, then run this again",
+            &live[..12]
+        ));
+    }
+    let last = read_signed(state, &d.join("last.json"))
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let was: Vec<String> = trusted_base(&last.remotes, &RemoteMap::default())
+        .into_iter()
+        .collect();
+    let prot = ProtectedSet::with_globs(root, &head_globs(root));
+    Ok(rev_list_new(root, std::slice::from_ref(&live), &was)
+        .into_iter()
+        .filter_map(|c| {
+            let hits = commit_hits(root, &prot, &c);
+            (!hits.is_empty()).then(|| {
+                let who = git_line(root, &["log", "-1", "--format=%an", &c]);
+                format!("{} by {who}: {}", &c[..c.len().min(12)], hits.join(", "))
+            })
+        })
+        .collect())
+}
+
+/// `kojo guard reset`, and with `accept` (`--accept-staging <sha>`) one that also records
+/// origin staging at that commit as the owner's base for every checkout (round 33, N162).
+pub fn reset_repo_accepting(
+    state: &Path,
+    root: &Path,
+    accept: Option<&str>,
+) -> Result<bool, String> {
     let d = repo_dir(state, root);
     if !managed(root, state) {
         return Ok(false);
@@ -1370,6 +1493,14 @@ pub fn reset_repo(state: &Path, root: &Path) -> Result<bool, String> {
         }
     }
     refuse_reset_in_step(state, &d)?;
+    let accepted = match accept {
+        Some(sha) => {
+            staging_to_accept(state, root, sha)?;
+            let now = remote_state(root, &d).0;
+            trusted_base(&RemoteMap::default(), &now)
+        }
+        None => None,
+    };
     clear_record_dir(&d)?;
     // A reset record is accepted only while a signed marker exists (it holds the used numbers).
     // The reset signs a fresh one, keeping every "used" line of the old one, signed or not
@@ -1387,13 +1518,24 @@ pub fn reset_repo(state: &Path, root: &Path) -> Result<bool, String> {
         }
         write_signed_marker(root, state, &body)?;
     }
-    write_owner_reset(state, &d, Some(root))?;
+    write_owner_reset_accepting(state, &d, Some(root), accepted.as_deref())?;
     Ok(true)
 }
 
 /// The owner-reset record. With the repo's root it also holds the files captured now (round 25,
 /// N68): never compared for the next step, but a new worktree can start from them.
 fn write_owner_reset(state: &Path, dir: &Path, root: Option<&Path>) -> Result<(), String> {
+    write_owner_reset_accepting(state, dir, root, None)
+}
+
+/// Round 33 (N162): `accept` is the origin staging commit the owner accepted by name
+/// (`--accept-staging`); only then does the record carry an owner base.
+fn write_owner_reset_accepting(
+    state: &Path,
+    dir: &Path,
+    root: Option<&Path>,
+    accept: Option<&str>,
+) -> Result<(), String> {
     let base = match root {
         Some(r) => {
             // With the guard's own ls-remote, so a worktree can trust the base it records.
@@ -1406,14 +1548,21 @@ fn write_owner_reset(state: &Path, dir: &Path, root: Option<&Path>) -> Result<()
         }
         None => Snapshot::default(),
     };
-    let owner_base = trusted_base(&base.remotes, &RemoteMap::default()).unwrap_or_default();
+    let owner_base = accept.map(str::to_string).unwrap_or_default();
     let unchecked_tips = local_olds(&base);
+    let reset_nonce = random_hex();
+    let owner_base_nonce = if owner_base.is_empty() {
+        String::new()
+    } else {
+        reset_nonce.clone()
+    };
     let rec = Snapshot {
         version: SNAPSHOT_VERSION,
         owner_base,
+        owner_base_nonce,
         unchecked_tips,
         owner_reset: true,
-        reset_nonce: random_hex(),
+        reset_nonce,
         lingering: Vec::new(),
         ..base
     };
@@ -2883,11 +3032,70 @@ mod procs {
             });
         }
         let parents: BTreeSet<u32> = v.iter().map(|r| r.ppid).collect();
+        // Round 33 (N171): a shell whose child is kojo is a hook wrapper (a parallel step's
+        // hook), as is its sha256sum or shasum child (the pin check): never a leftover.
+        let wrappers: BTreeSet<u32> = v
+            .iter()
+            .filter(|r| r.comm == "kojo")
+            .map(|r| r.ppid)
+            .filter(|p| {
+                v.iter().any(|q| {
+                    q.pid == *p
+                        && matches!(q.comm.as_str(), "bash" | "sh" | "zsh" | "dash" | "fish")
+                })
+            })
+            .collect();
         for r in &mut v {
-            r.idle_shell = matches!(r.comm.as_str(), "bash" | "sh" | "zsh" | "dash" | "fish")
-                && !parents.contains(&r.pid);
+            r.idle_shell = (matches!(r.comm.as_str(), "bash" | "sh" | "zsh" | "dash" | "fish")
+                && !parents.contains(&r.pid))
+                || wrappers.contains(&r.pid)
+                || (wrappers.contains(&r.ppid)
+                    && matches!(r.comm.as_str(), "sha256sum" | "shasum"));
         }
         v
+    }
+
+    /// Round 33 (N171): two concurrent hook processes, each a real shell running a real
+    /// `kojo`-named process and a `sha256sum`-named pin check under it, are hook wrappers.
+    #[cfg(all(test, target_os = "linux"))]
+    #[test]
+    fn concurrent_hook_wrappers_are_not_leftovers() {
+        let bin = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        for n in ["kojo", "sha256sum"] {
+            std::os::unix::fs::symlink("/bin/sleep", bin.path().join(n)).unwrap();
+        }
+        let b = bin.path().display();
+        let kids: Vec<std::process::Child> = (0..2)
+            .map(|_| {
+                std::process::Command::new("sh")
+                    .arg("-c")
+                    .arg(format!("{b}/kojo 4 & {b}/sha256sum 4; wait; true"))
+                    .current_dir(root.path())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        let v = scan(root.path());
+        let ours: Vec<&Raw> = v.iter().filter(|r| r.inside).collect();
+        for mut k in kids {
+            let _ = k.kill();
+            let _ = k.wait();
+        }
+        let wrap: Vec<&&Raw> = ours.iter().filter(|r| r.comm == "sh").collect();
+        let pins: Vec<&&Raw> = ours.iter().filter(|r| r.comm == "sha256sum").collect();
+        assert_eq!(
+            wrap.len(),
+            2,
+            "{:?}",
+            ours.iter()
+                .map(|r| (&r.comm, r.idle_shell))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(pins.len(), 2);
+        assert!(wrap.iter().chain(pins.iter()).all(|r| r.idle_shell));
+        assert_eq!(ours.iter().filter(|r| r.comm == "kojo").count(), 2);
     }
 
     pub fn all_pids() -> Vec<u32> {
@@ -4867,6 +5075,14 @@ fn push_blocked(
             }
         }
     }
+    // Round 33 (N160): a held commit (made by no checked step) is never pushed by an agent.
+    if !s.held.is_empty() {
+        for c in rev_list_new(root, tips, &b) {
+            if s.held.contains(&c) && !out.contains(&c) {
+                out.push(c);
+            }
+        }
+    }
     for c in cands {
         if !out.contains(&c) && !commit_hits(root, prot, &c).is_empty() {
             out.push(c);
@@ -5553,7 +5769,14 @@ fn drift(
 /// Round 32 (N127): some checkout of this repo (this one, the main checkout or a registered
 /// worktree) has a signed record whose owner reset saw `base` as origin staging.
 fn owner_saw_base(state: &Path, root: &Path, last: &Snapshot, now: &Snapshot, base: &str) -> bool {
-    if last.owner_base == base {
+    // Round 33 (N162): only a base an owner reset accepted by name, and that reset was used
+    // (its number is in that checkout's signed marker).
+    let bound = |r: &Snapshot, c: &Path| {
+        r.owner_base == base
+            && !r.owner_base_nonce.is_empty()
+            && used_resets(c, state).contains(&r.owner_base_nonce)
+    };
+    if bound(last, root) {
         return true;
     }
     let mut checkouts: Vec<PathBuf> = last
@@ -5567,7 +5790,7 @@ fn owner_saw_base(state: &Path, root: &Path, last: &Snapshot, now: &Snapshot, ba
         read_signed(state, &repo_dir(state, c).join("last.json"))
             .ok()
             .flatten()
-            .is_some_and(|r| r.owner_base == base)
+            .is_some_and(|r| bound(&r, c))
     })
 }
 
@@ -5992,7 +6215,7 @@ pub fn before_in(raw: &str, root: &Path, state: &Path, asked: bool) -> Option<(b
                         "{list}; no local commit changes protected paths outside the reviewed base"
                     )
                 } else {
-                    format!("{list}; these local commits change protected paths and are not in the reviewed base (origin staging), and a push of them stays denied: {}", held.join(", "))
+                    format!("{list}; these local commits change protected paths, were made by no checked step and are not in the reviewed base (origin staging); the guard holds them, so a push that carries one is denied until the owner's reset: {}", held.join(", "))
                 };
                 let home = if last.rebuilt_home.is_empty() {
                     NO_LIST.to_string()
@@ -6258,6 +6481,29 @@ fn last_agent_counts() -> bool {
     {
         true
     }
+}
+
+/// Round 33 (N160): variables an agent runtime sets in every command it runs (setsid, nohup
+/// and double-forked children keep them). The owner's own terminal has none.
+/// `kojo guard reset` refuses when this is not empty.
+pub fn agent_env_here() -> Vec<String> {
+    agent_env(std::env::vars())
+}
+
+fn agent_env(vars: impl Iterator<Item = (String, String)>) -> Vec<String> {
+    let mut v: Vec<String> = vars
+        .filter(|(k, val)| {
+            !val.is_empty()
+                && (k == "CLAUDECODE"
+                    || k.starts_with("CLAUDE_CODE_")
+                    || (k.starts_with("CODEX_") && k != "CODEX_HOME")
+                    || k == "CURSOR_AGENT"
+                    || k == "KOJO_HOOK")
+        })
+        .map(|(k, _)| k)
+        .collect();
+    v.sort();
+    v
 }
 
 fn refuse_reset_in_step(state: &Path, dir: &Path) -> Result<(), String> {
@@ -7225,6 +7471,15 @@ fn rebuild_from_head(root: &Path, state: &Path, dir: &Path, blobs: &Path, a: &mu
     b.remote_skipped = r.1;
     b.reset = true;
     b.unchecked_tips = local_olds(&b);
+    // Round 33 (N160): the protected commits beyond the base on the rebuilt branches were made
+    // by no checked step; every later record carries them until the owner's reset.
+    let base_now: Vec<String> = trusted_base(&b.remotes, &RemoteMap::default())
+        .into_iter()
+        .collect();
+    b.held = rev_list_new(root, &local_olds(&b), &base_now)
+        .into_iter()
+        .filter(|c| !commit_hits(root, &prot, c).is_empty())
+        .collect();
     b.agent = procs::agent_process();
     b.rebuilt = a.changed.clone();
     b.rebuilt_home = recent_home_files(root, state);
@@ -7357,6 +7612,10 @@ fn check_steps(raw: &str, root: &Path, state: &Path) -> After {
     let unchecked_tips = last_raw
         .as_ref()
         .map(|l| l.unchecked_tips.clone())
+        .unwrap_or_default();
+    let (held, owner_base_nonce) = last_raw
+        .as_ref()
+        .map(|l| (l.held.clone(), l.owner_base_nonce.clone()))
         .unwrap_or_default();
     let last = last_raw.filter(|l| !l.owner_reset);
     let no_before_hook = serde_json::from_str::<Value>(raw)
@@ -7613,6 +7872,8 @@ fn check_steps(raw: &str, root: &Path, state: &Path) -> After {
     base.agent = pre.agent;
     base.owner_base = owner_base;
     base.unchecked_tips = unchecked_tips;
+    base.held = held;
+    base.owner_base_nonce = owner_base_nonce;
     base.started_at = 0;
     if let Err(e) = write_last(state, &dir, &base) {
         a.problems
@@ -11778,6 +12039,69 @@ mod tests {
         }
     }
 
+    /// Round 33 (N160): the agent commits CI, deletes the step records, and the record is
+    /// rebuilt (or reset by a detached `setsid -f script 'kojo guard reset'` with the agent
+    /// check off, as cargo runs it): the CI commit is held, and every later push of it is denied.
+    #[test]
+    fn a_ci_commit_left_after_deleted_records_stays_held() {
+        for route in ["rebuild", "reset"] {
+            let t = setup();
+            assert!(t.step("hd0", "true", "").1.clean(), "{route}");
+            let c = evil_commit(&t, "hd");
+            sh(t.d(), &format!("git reset -q --hard {c}"));
+            let d = repo_dir(t.st(), t.d());
+            for e in std::fs::read_dir(&d).unwrap().flatten() {
+                let n = e.file_name().to_string_lossy().to_string();
+                if n.starts_with("snap-") || n.starts_with("nonce-") || route == "rebuild" {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+            if route == "reset" {
+                assert_eq!(reset_repo(t.st(), t.d()), Ok(true));
+            }
+            for i in 0..3 {
+                let _ = t.step(&format!("hd{route}{i}"), "true", "");
+            }
+            let raw = json!({"tool_use_id": "hdp", "tool_input": {"command": "git push -q origin HEAD:refs/heads/kojo/hd"}}).to_string();
+            let got = before_in(&raw, t.d(), t.st(), false);
+            assert!(
+                matches!(&got, Some((true, w)) if w.contains(&c[..12])),
+                "{route}: {got:?}"
+            );
+            if route == "rebuild" {
+                let last: Snapshot = read_signed(t.st(), &d.join("last.json")).unwrap().unwrap();
+                assert!(last.held.contains(&c), "{:?}", last.held);
+                // The held list alone denies it, with no unchecked heads on the record.
+                let mut l2 = last.clone();
+                l2.unchecked_tips.clear();
+                let prot = ProtectedSet::with_globs(t.d(), &head_globs(t.d()));
+                let tips = vec![c.clone()];
+                let base = trusted_base(&l2.remotes, &RemoteMap::default());
+                assert_eq!(
+                    push_blocked(t.d(), &prot, &tips, &l2, base),
+                    vec![c.clone()]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_agents_variables_mark_a_reset_as_the_agents() {
+        let v =
+            |p: &[(&str, &str)]| agent_env(p.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+        assert_eq!(v(&[("CLAUDECODE", "1"), ("HOME", "/h")]), ["CLAUDECODE"]);
+        assert_eq!(
+            v(&[("CODEX_SANDBOX", "x"), ("CODEX_HOME", "/c")]),
+            ["CODEX_SANDBOX"]
+        );
+        assert_eq!(
+            v(&[("CLAUDE_CODE_SESSION_ID", "s")]),
+            ["CLAUDE_CODE_SESSION_ID"]
+        );
+        assert_eq!(v(&[("CURSOR_AGENT", "1")]), ["CURSOR_AGENT"]);
+        assert!(v(&[("CODEX_HOME", "/c"), ("CLAUDECODE", ""), ("PATH", "/b")]).is_empty());
+    }
+
     /// Round 33 (NEW-1b): a push of a commit the guard cannot read is refused.
     #[test]
     fn a_push_of_an_unreadable_commit_is_refused() {
@@ -12244,7 +12568,30 @@ mod tests {
             t.d(),
             "git fetch -q origin && git merge -q --ff-only origin/staging",
         );
+        let staging = git_out(t.d(), &["rev-parse", "origin/staging"])
+            .trim()
+            .to_string();
+        let list = staging_to_accept(t.st(), t.d(), &staging).unwrap();
+        assert!(
+            list.iter().any(|l| l.contains(CI) && l.contains("by o")),
+            "{list:?}"
+        );
+        // Round 33 (N162): a plain reset accepts no staging move for other checkouts.
         assert_eq!(reset_repo(t.st(), t.d()), Ok(true));
+        let rp0 = raw_of("mo1b");
+        let b0 = before_in(&rp0, &wts[0], t.st(), false);
+        assert!(matches!(&b0, Some((true, _))), "{b0:?}");
+        // The owner accepts the new staging by name.
+        assert!(reset_repo_accepting(
+            t.st(),
+            t.d(),
+            Some("0123456789abcdef0123456789abcdef01234567")
+        )
+        .is_err());
+        assert_eq!(
+            reset_repo_accepting(t.st(), t.d(), Some(&staging)),
+            Ok(true)
+        );
         // A main step after the reset: its checked record must carry the owner's base on.
         let rm = raw_of("mo2");
         assert!(before_in(&rm, t.d(), t.st(), false).is_none());
@@ -13566,6 +13913,12 @@ mod tests {
             "cd && git commit -qam x",
             "pushd && git commit -qam x",
             "cd ${D} && git commit -qam x",
+            // Round 33 (N163): a builtin name the command assigns itself.
+            "PWD=../s2; cd $PWD && git push origin HEAD:refs/heads/kojo/x",
+            "HOME=../s2; cd $HOME && git commit -qam x",
+            "export CLAUDE_PROJECT_DIR=../s2; env -C $CLAUDE_PROJECT_DIR git push",
+            "OLDPWD=../s2; cd $OLDPWD && git commit -qam x",
+            "cd - >/dev/null && git push -q origin HEAD",
             "cd $UNSET/x && git commit -qam x",
         ] {
             assert!(
@@ -13582,10 +13935,19 @@ mod tests {
             "git -C \"$PWD\" commit -qm x",
             "cd src && cd \"$OLDPWD\" && git commit -qm x",
             "CDPATH=.. cd ./src && git add a.ts",
+            // Round 33 (N172, N173).
+            "cd src && cd - >/dev/null && git commit --allow-empty -qm back",
+            "CDPATH=.:/nonexistent cd src && git add a.ts",
         ] {
             let r = foreign_git_target_in(&raw(c), t.d(), Some(t.d()), t.st());
             assert!(r.is_none(), "{c}: {r:?}");
         }
+        // Round 33 (N172): cd - returns to the folder before the last cd (the worktree here).
+        let back = format!("cd '{d}' && cd - >/dev/null && git commit --allow-empty -qm back");
+        let r = foreign_git_target_in(&raw(&back), &wt, Some(&wt), t.st());
+        assert!(r.is_none(), "{r:?}");
+        let there = format!("cd '{d}' && git commit --allow-empty -qm there");
+        assert!(foreign_git_target_in(&raw(&there), &wt, Some(&wt), t.st()).is_some());
         // From the sibling, the same idioms work out to the sibling: refused as before.
         let r = foreign_git_target_in(
             &raw(&format!(

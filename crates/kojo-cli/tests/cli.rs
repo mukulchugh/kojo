@@ -2859,7 +2859,33 @@ fn guard_reset_is_owner_only() {
     let d = repo();
     let r = kojo(d.path(), &["guard", "reset", "--repo", "."]);
     assert_eq!(r.code, 2, "{}{}", r.out, r.err);
-    assert!(r.err.contains("Only the owner"), "{}", r.err);
+    assert!(
+        r.err.contains("Only the owner") || r.err.contains("agent's variables"),
+        "{}",
+        r.err
+    );
+    // Round 33 (N160, N162): an agent's variables refuse it first, with --accept-staging too.
+    for extra in [&[][..], &["--accept-staging", "0123456789abcdef"][..]] {
+        let mut c = Command::new(bin());
+        c.args(["guard", "reset", "--repo", "."])
+            .args(extra)
+            .current_dir(d.path())
+            .env("HOME", test_home())
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_DATA_HOME")
+            .env("KOJO_STATE_DIR", state_dir());
+        for (k, _) in std::env::vars_os() {
+            if session_var(&k.to_string_lossy()) {
+                c.env_remove(k);
+            }
+        }
+        c.env("CLAUDECODE", "1");
+        assert_isolated(&c);
+        let o = c.output().unwrap();
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(2), "{err}");
+        assert!(err.contains("agent's variables (CLAUDECODE"), "{err}");
+    }
     // The hook forms keep working next to the subcommand.
     let r = kojo(d.path(), &["guard", "--verify"]);
     assert!(r.out.contains("kojo-guard:"), "{}{}", r.out, r.err);
@@ -2884,6 +2910,15 @@ fn guard_reset_is_owner_only() {
         .stdin(Stdio::inherit())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    for (k, _) in std::env::vars() {
+        if k == "CLAUDECODE"
+            || k == "CURSOR_AGENT"
+            || k.starts_with("CLAUDE_CODE_")
+            || (k.starts_with("CODEX_") && k != "CODEX_HOME")
+        {
+            c.env_remove(k);
+        }
+    }
     assert_isolated(&c);
     let o = c.output().unwrap();
     let out = String::from_utf8_lossy(&o.stdout);

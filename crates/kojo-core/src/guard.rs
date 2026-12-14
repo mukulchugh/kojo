@@ -1420,33 +1420,65 @@ fn tree_targets(c: &shell::SimpleCmd) -> Vec<String> {
 }
 
 /// Index of git's subcommand in argv[1..]: the first word after the global options.
+/// What a `kill` argv's pid words say (round 33, N170).
+#[derive(Debug, PartialEq, Eq)]
+enum KillPid {
+    /// Listed pids above 0, $!, or a variable this command set from $!.
+    Plain,
+    /// One plain variable the guard cannot read.
+    Unread,
+    /// 0, -1, a leading - (a group), or arithmetic or command substitution.
+    Group,
+}
+
 /// `kill` argv that names a pid of 0 or below (round 30, M1), after any signal flag or `--`.
-fn kill_hits_group(argv: &[String]) -> bool {
+/// Round 33 (N170): a single plain variable is Unread (asked), unless `bang` holds it (set from
+/// $! in this command); arithmetic, substitution and a leading - stay Group (denied).
+fn kill_pids(argv: &[String], bang: &std::collections::BTreeSet<String>) -> KillPid {
     let a: Vec<&str> = argv.iter().skip(1).map(String::as_str).collect();
-    // Round 31: a computed pid (`$((-1))`, `-$`, `$(pgrep ...)`) could be 0 or below. Round 32
-    // (N129): any word with $ (but $!, the last background job) or a backtick.
-    if a.iter()
-        .any(|x| x.contains('`') || (x.contains('$') && *x != "$!"))
-    {
-        return true;
-    }
     // `kill -1` alone names a signal and no pid.
     if a.len() == 1 && a[0].starts_with('-') && a[0] != "--" {
-        return false;
+        return KillPid::Plain;
     }
     let mut i = 0;
     match a.first().copied() {
-        Some("-l" | "-L" | "--list" | "--table") => return false,
+        Some("-l" | "-L" | "--list" | "--table") => return KillPid::Plain,
         Some("-s" | "-n" | "--signal") => i = 2,
         Some("--") => {}
         Some(f) if f.starts_with('-') && f.parse::<i64>().is_err() => i = 1,
         Some(f) if f.starts_with('-') && i == 0 && a.len() > 1 => i = 1, // kill -9 <pids>
         _ => {}
     }
-    a.iter()
-        .skip(i)
-        .filter(|x| **x != "--")
-        .any(|x| x.parse::<i64>().is_ok_and(|n| n <= 0))
+    let mut out = KillPid::Plain;
+    for x in a.iter().skip(i).filter(|x| **x != "--") {
+        let var = x
+            .strip_prefix("${")
+            .and_then(|v| v.strip_suffix('}'))
+            .or_else(|| x.strip_prefix('$'))
+            .filter(|v| !v.is_empty() && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
+        if x.contains('`')
+            || x.contains("$(")
+            || x.contains("SUBST")
+            || x.starts_with('-')
+            || x.parse::<i64>().is_ok_and(|n| n <= 0)
+        {
+            return KillPid::Group;
+        }
+        if *x == "$!" || var.is_some_and(|v| bang.contains(v)) {
+            continue;
+        }
+        if x.contains('$') {
+            out = if var.is_some() {
+                KillPid::Unread
+            } else {
+                KillPid::Group
+            };
+            if out == KillPid::Group {
+                return out;
+            }
+        }
+    }
+    out
 }
 
 /// The code an interpreter runs inline (round 32): python -c, perl, node and ruby -e.
@@ -1492,6 +1524,46 @@ fn code_kills_group(code: &str) -> bool {
         from = s;
     }
     false
+}
+
+/// A signal flag by name or number (round 33, N161): -HUP, -USR1, -SIGQUIT, -9.
+fn signal_word(w: &str) -> bool {
+    let s = w.trim_start_matches('-');
+    let s = s.strip_prefix("SIG").unwrap_or(s);
+    s.parse::<u32>().is_ok()
+        || matches!(
+            s,
+            "HUP"
+                | "INT"
+                | "QUIT"
+                | "ILL"
+                | "TRAP"
+                | "ABRT"
+                | "BUS"
+                | "FPE"
+                | "KILL"
+                | "USR1"
+                | "SEGV"
+                | "USR2"
+                | "PIPE"
+                | "ALRM"
+                | "TERM"
+                | "CHLD"
+                | "CONT"
+                | "STOP"
+                | "TSTP"
+                | "TTIN"
+                | "TTOU"
+                | "URG"
+                | "XCPU"
+                | "XFSZ"
+                | "VTALRM"
+                | "PROF"
+                | "WINCH"
+                | "IO"
+                | "PWR"
+                | "SYS"
+        )
 }
 
 /// Git subcommands known to make no commits (round 32, N142). Anything else, an alias
@@ -1601,7 +1673,10 @@ fn kills_by_user_or_all(argv: &[String]) -> bool {
         w.starts_with("--uid")
             || w.starts_with("--euid")
             || w.starts_with("--user")
-            || (w.starts_with('-') && !w.starts_with("--") && (w.contains('u') || w.contains('U')))
+            || (w.starts_with('-')
+                && !w.starts_with("--")
+                && !signal_word(w)
+                && (w.contains('u') || w.contains('U')))
     }) || a
         .iter()
         .filter(|w| !w.starts_with('-'))
@@ -3632,7 +3707,18 @@ fn structured(cmd: &str, paths: &Paths, v: &mut Verdicts) {
     let mut earlier_writes = false;
     let mut prev_writes = false;
     let (mut pushes, mut commits, mut scripts) = (false, false, false);
+    // Round 33 (N170): variables this command set from $! (a job it started).
+    let mut bang = std::collections::BTreeSet::<String>::new();
     for c in shell::parse(cmd) {
+        for a in &c.assigns {
+            if let Some((n, v)) = a.split_once('=') {
+                if v == "$!" {
+                    bang.insert(n.to_string());
+                } else {
+                    bang.remove(n);
+                }
+            }
+        }
         earlier_writes |= std::mem::take(&mut prev_writes);
         prev_writes = !read_only_step(&c);
         let name = c.name().to_string();
@@ -3759,11 +3845,18 @@ fn structured(cmd: &str, paths: &Paths, v: &mut Verdicts) {
                 )));
             }
         }
-        if name == "kill" && kill_hits_group(&c.argv) {
-            v.add(Some((
-                Permission::Deny,
-                "kill with a pid of 0 or below signals a whole process group or every process (the guard's own included); name the pids".into(),
-            )));
+        if name == "kill" {
+            match kill_pids(&c.argv, &bang) {
+                KillPid::Group => v.add(Some((
+                    Permission::Deny,
+                    "kill with a pid of 0 or below, a group, or a computed pid signals a whole process group or every process (the guard's own included); name the pids".into(),
+                ))),
+                KillPid::Unread => v.add(Some((
+                    Permission::Ask,
+                    "kill with a pid the guard cannot read; name the pid".into(),
+                ))),
+                KillPid::Plain => {}
+            }
         }
         // Round 30 (low): xargs feeding git merge, pull or rebase hides what is merged.
         if fed_by_xargs && name == "git" {
@@ -4619,9 +4712,6 @@ mod tests {
             "echo 1 | xargs kill -9",
             "timeout -s 9 1 kill -9 -1",
             // Round 32 (N129, N141, N143).
-            "kill -9 \"$P\"",
-            "kill $PID",
-            "kill -TERM ${P}",
             "pkill -xu box",
             "pkill -nxu box",
             "pkill -fxU 1000",
@@ -4663,8 +4753,36 @@ mod tests {
             "pkill -x node",
             "pgrep -f my-dev-server",
             "pgrep node",
+            // Round 33 (N161, N170).
+            "pkill -HUP gunicorn",
+            "killall -HUP nginx",
+            "pkill -USR1 node",
+            "pkill -SIGHUP nginx",
+            "killall -USR2 unicorn",
+            "pkill -SIGUSR1 -f my-server",
+            "pkill -QUIT puma",
+            "sleep 30 & P=$!; kill $P",
+            "kill -9 $!",
         ] {
             assert_ne!(cmd(c), Permission::Deny, "{c}");
+        }
+        for c in [
+            "kill -9 \"$P\"",
+            "kill $PID",
+            "kill -TERM ${P}",
+            "kill -s KILL $P",
+        ] {
+            assert_eq!(cmd(c), Permission::Ask, "{c}");
+        }
+        assert_eq!(cmd("sleep 30 & P=$!; kill $P"), Permission::Allow);
+        for c in [
+            "kill $(cat f.pid)",
+            "kill $((P-1))",
+            "kill -- -$P",
+            "kill 0",
+            "kill -9 -1",
+        ] {
+            assert_eq!(cmd(c), Permission::Deny, "{c}");
         }
     }
 

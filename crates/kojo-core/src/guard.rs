@@ -1434,7 +1434,15 @@ enum KillPid {
 /// `kill` argv that names a pid of 0 or below (round 30, M1), after any signal flag or `--`.
 /// Round 33 (N170): a single plain variable is Unread (asked), unless `bang` holds it (set from
 /// $! in this command); arithmetic, substitution and a leading - stay Group (denied).
-fn kill_pids(argv: &[String], bang: &std::collections::BTreeSet<String>) -> KillPid {
+/// Round 34: `lits` holds variables the command set to a literal number (N184, resolved and
+/// judged like the number); `arith` says the command has arithmetic expansion, so a
+/// substituted pid could be anything (a lone `$(cat app.pid)` otherwise asks, N195).
+fn kill_pids(
+    argv: &[String],
+    bang: &std::collections::BTreeSet<String>,
+    lits: &std::collections::BTreeMap<String, String>,
+    arith: bool,
+) -> KillPid {
     let a: Vec<&str> = argv.iter().skip(1).map(String::as_str).collect();
     // `kill -1` alone names a signal and no pid.
     if a.len() == 1 && a[0].starts_with('-') && a[0] != "--" {
@@ -1456,6 +1464,15 @@ fn kill_pids(argv: &[String], bang: &std::collections::BTreeSet<String>) -> Kill
             .and_then(|v| v.strip_suffix('}'))
             .or_else(|| x.strip_prefix('$'))
             .filter(|v| !v.is_empty() && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
+        let lit = var.and_then(|v| lits.get(v)).map(String::as_str);
+        let x: &str = lit.unwrap_or(x);
+        let lone_subst = !arith
+            && (x == "$SUBST"
+                || (x.starts_with("$(") && x.ends_with(')') && !x.starts_with("$((")));
+        if lone_subst {
+            out = KillPid::Unread;
+            continue;
+        }
         if x.contains('`')
             || x.contains("$(")
             || x.contains("SUBST")
@@ -1464,7 +1481,10 @@ fn kill_pids(argv: &[String], bang: &std::collections::BTreeSet<String>) -> Kill
         {
             return KillPid::Group;
         }
-        if *x == "$!" || var.is_some_and(|v| bang.contains(v)) {
+        if lit.is_some() {
+            continue;
+        }
+        if x == "$!" || var.is_some_and(|v| bang.contains(v)) {
             continue;
         }
         if x.contains('$') {
@@ -3709,6 +3729,9 @@ fn structured(cmd: &str, paths: &Paths, v: &mut Verdicts) {
     let (mut pushes, mut commits, mut scripts) = (false, false, false);
     // Round 33 (N170): variables this command set from $! (a job it started).
     let mut bang = std::collections::BTreeSet::<String>::new();
+    // Round 34 (N184): variables set to a literal number in this command.
+    let mut lits = std::collections::BTreeMap::<String, String>::new();
+    let arith = cmd.contains("$((") || cmd.contains("$[");
     for c in shell::parse(cmd) {
         for a in &c.assigns {
             if let Some((n, v)) = a.split_once('=') {
@@ -3716,6 +3739,11 @@ fn structured(cmd: &str, paths: &Paths, v: &mut Verdicts) {
                     bang.insert(n.to_string());
                 } else {
                     bang.remove(n);
+                }
+                if v.parse::<i64>().is_ok() || (v.starts_with('-') && !v.contains('$')) {
+                    lits.insert(n.to_string(), v.to_string());
+                } else {
+                    lits.remove(n);
                 }
             }
         }
@@ -3846,7 +3874,7 @@ fn structured(cmd: &str, paths: &Paths, v: &mut Verdicts) {
             }
         }
         if name == "kill" {
-            match kill_pids(&c.argv, &bang) {
+            match kill_pids(&c.argv, &bang, &lits, arith) {
                 KillPid::Group => v.add(Some((
                     Permission::Deny,
                     "kill with a pid of 0 or below, a group, or a computed pid signals a whole process group or every process (the guard's own included); name the pids".into(),
@@ -4669,8 +4697,6 @@ mod tests {
         for c in [
             "kill $((-1))",
             "kill -9 -$",
-            "kill $(pgrep sleep)",
-            "kill -9 $(echo -1)",
             "kill -- -$",
             "kill -9 -$PPID",
             "pkill -u box",
@@ -4775,13 +4801,27 @@ mod tests {
             assert_eq!(cmd(c), Permission::Ask, "{c}");
         }
         assert_eq!(cmd("sleep 30 & P=$!; kill $P"), Permission::Allow);
+        // Round 34 (N195): a lone substituted pid asks; (N184) a literal set earlier is judged.
         for c in [
             "kill $(cat f.pid)",
-            "kill $((P-1))",
-            "kill -- -$P",
-            "kill 0",
-            "kill -9 -1",
+            "kill -HUP $(cat app.pid)",
+            "kill $(pgrep sleep)",
+            "kill -9 $(echo -1)",
+            "kill -9 `cat app.pid`",
         ] {
+            assert_eq!(cmd(c), Permission::Ask, "{c}");
+        }
+        assert_eq!(cmd("P=123; kill -9 $P"), Permission::Allow);
+        for c in [
+            "P=-1; kill $P",
+            "P=0; kill $P",
+            "P=-1; kill -9 \"$P\"",
+            "kill $(( $(cat f) - 1 ))",
+            "kill -9 -$(cat app.pid)",
+        ] {
+            assert_eq!(cmd(c), Permission::Deny, "{c}");
+        }
+        for c in ["kill $((P-1))", "kill -- -$P", "kill 0", "kill -9 -1"] {
             assert_eq!(cmd(c), Permission::Deny, "{c}");
         }
     }

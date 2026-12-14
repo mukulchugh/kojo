@@ -136,6 +136,25 @@ struct Snapshot {
     /// marker shows that reset was used.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     owner_base_nonce: String,
+    /// Round 34 (NEW-3a): with owner_reset, what the reset took in that the previous signed
+    /// record did not hold: remote ref and local ref moves, protected commits (sha and author)
+    /// and protected file changes. The first step after the reset asks the owner with this list.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    reset_took: Vec<String>,
+    /// Round 34 (N190, N180b): protected commits a step put on origin staging (first seen by an
+    /// after-check). Every record carries them, an owner reset included, and
+    /// `--accept-staging` refuses a staging that holds one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    step_pushed: Vec<String>,
+    /// Round 34 (NEW-3b): the step's own cgroup (before snapshot only), empty when the box does
+    /// not let this user make one.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    cgroup: String,
+    /// Round 34 (N162, N182): origin staging as a plain owner reset found it, when it holds
+    /// protected commits (or ones this clone cannot read) beyond the base the reset kept. Every
+    /// record carries it and every step is refused until `--accept-staging`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    staging_pending: String,
     /// With owner_reset: a one-time number. The step that uses the record writes it into the
     /// outside marker, so the same record copied back later is refused.
     reset_nonce: String,
@@ -659,6 +678,8 @@ fn inherit_from_main(root: &Path, state: &Path, dir: &Path, blobs: &Path) -> Res
     now.remote_skipped = r.1;
     now.unchecked_tips = last.unchecked_tips.clone();
     now.held = last.held.clone();
+    now.step_pushed = last.step_pushed.clone();
+    now.staging_pending = last.staging_pending.clone();
     write_last(state, dir, &now)
 }
 
@@ -687,6 +708,13 @@ fn same_but_root(
 /// The reviewed base commit: origin's staging, or main, or master when there is no staging,
 /// from the guard's own ls-remote now, or the one in the signed record when the remote did not
 /// answer. Never a local ref.
+/// The origin branch trusted_base reads from `m`.
+fn base_ref(m: &RemoteMap) -> Option<&'static str> {
+    ["refs/heads/staging", "refs/heads/main", "refs/heads/master"]
+        .into_iter()
+        .find(|b| m.get("origin").is_some_and(|o| o.contains_key(*b)))
+}
+
 fn trusted_base(recorded: &RemoteMap, now: &RemoteMap) -> Option<String> {
     ["refs/heads/staging", "refs/heads/main", "refs/heads/master"]
         .iter()
@@ -941,11 +969,31 @@ fn foreign_git_target_in(
                         .map(|w| w.split('=').next().unwrap_or_default().to_string()),
                 ),
                 Some("for") => v.extend(c.argv.get(1).cloned()),
+                // Round 34 (N163): printf -v NAME, and mapfile or readarray NAME.
+                Some("printf") => {
+                    for (i, w) in c.argv.iter().enumerate() {
+                        if w == "-v" {
+                            v.extend(c.argv.get(i + 1).cloned());
+                        } else if let Some(n) = w.strip_prefix("-v") {
+                            v.push(n.to_string());
+                        }
+                    }
+                }
+                Some("mapfile" | "readarray") => v.extend(
+                    c.argv
+                        .iter()
+                        .skip(1)
+                        .filter(|w| !w.starts_with('-'))
+                        .cloned(),
+                ),
                 _ => {}
             }
             v
         })
         .collect();
+    // Round 34 (N163): with HOME set by the command, ~ is not the guard's home.
+    let home_shadow = shadow.contains("HOME");
+    let tilde = |d: &str| home_shadow && d.starts_with('~');
     let top = format!("${{{TOPLEVEL}}}");
     for c in cmds.iter().flat_map(|c| {
         crate::shell::parse(
@@ -985,6 +1033,8 @@ fn foreign_git_target_in(
                 .find(|a| !a.starts_with('-') || **a == "-")
                 .copied();
             match target {
+                // Round 34 (L2): pushd +N rotates the folder stack: not known here.
+                Some(t) if first0 == Some("pushd") && t.starts_with('+') => unresolved_cd = true,
                 Some(t) if first0 != Some("popd") => {
                     let d = x(t, &here, old.as_deref(), &vars);
                     // Round 33 (N172): cd - goes back to the folder before an earlier cd in
@@ -998,7 +1048,9 @@ fn foreign_git_target_in(
                             }
                         }
                     } else {
-                        if computed(&d) || (d.starts_with('~') && d != "~" && !d.starts_with("~/"))
+                        if computed(&d)
+                            || tilde(&d)
+                            || (d.starts_with('~') && d != "~" && !d.starts_with("~/"))
                         {
                             unresolved_cd = true;
                         }
@@ -1103,7 +1155,7 @@ fn foreign_git_target_in(
                 .or_else(|| a.strip_prefix("GIT_WORK_TREE="))
             {
                 let v = x(v, &cmd_dir, old.as_deref(), &vars);
-                if computed(&v) {
+                if computed(&v) || tilde(&v) {
                     unresolved_cd = true;
                 }
                 targets.push(abs(&cmd_dir, &v));
@@ -1116,7 +1168,7 @@ fn foreign_git_target_in(
             let w = rest[i];
             let next = rest.get(i + 1).map(|d| x(d, &dir, old.as_deref(), &vars));
             if matches!(w, "-C" | "--git-dir" | "--work-tree")
-                && next.as_deref().is_some_and(computed)
+                && next.as_deref().is_some_and(|d| computed(d) || tilde(d))
             {
                 unresolved_cd = true;
             }
@@ -1146,7 +1198,7 @@ fn foreign_git_target_in(
                 .or_else(|| w.strip_prefix("--work-tree="))
             {
                 let d = x(d, &dir, old.as_deref(), &vars);
-                if computed(&d) {
+                if computed(&d) || tilde(&d) {
                     unresolved_cd = true;
                 }
                 targets.push(abs(&dir, &d));
@@ -1181,6 +1233,15 @@ fn foreign_git_target_in(
             return Some("a cd earlier in this command goes to a folder the guard cannot work out (a variable, a substitution or CDPATH), so a git write after it could land in another repo. Spell the folder out".into());
         }
         for tg in targets {
+            // Round 34 (L2): another worktree of this repo, or its git folder, whether or not a
+            // step there ever made a record.
+            if let Some(o) = mine
+                .as_deref()
+                .filter(|_| !read_only)
+                .and_then(|m| other_checkout(m, &canon(&tg)))
+            {
+                return Some(format!("this git command writes into {}, another checkout of this repo (with GIT_DIR, --git-dir, --work-tree, CDPATH, a cd or pushd first). The guard checks one checkout per step, so it is refused: run it from inside that worktree, where it is checked", o.display()));
+            }
             let Some(g) = guarded_in(&canon(&tg), state) else {
                 continue;
             };
@@ -1349,6 +1410,162 @@ fn real_worktree(gd: &Path, name: &str) -> Option<PathBuf> {
     (canon(Path::new(&top))? == w).then_some(w)
 }
 
+/// Round 34 (NEW-3a): what `now` (an owner reset's capture) holds that `prev` (the signed
+/// record before the reset) did not: remote and local ref moves, the protected commits they
+/// bring (sha and author) and protected file changes. Empty when nothing changed.
+fn reset_took(
+    root: &Path,
+    prev: Option<&Snapshot>,
+    now: &Snapshot,
+    accepted: Option<&str>,
+) -> Vec<String> {
+    let short = |s: &str| {
+        if s.is_empty() {
+            "none".to_string()
+        } else {
+            s[..s.len().min(12)].to_string()
+        }
+    };
+    let mut out: Vec<String> = Vec::new();
+    let empty = Snapshot::default();
+    let p = prev.unwrap_or(&empty);
+    let mut new_tips: Vec<String> = Vec::new();
+    let names: BTreeSet<&String> = p.remotes.keys().chain(now.remotes.keys()).collect();
+    for r in names {
+        let (a, b) = (p.remotes.get(r), now.remotes.get(r));
+        let refs: BTreeSet<&String> = a
+            .into_iter()
+            .flat_map(|m| m.keys())
+            .chain(b.into_iter().flat_map(|m| m.keys()))
+            .collect();
+        for f in refs {
+            let (o, n) = (
+                a.and_then(|m| m.get(f)).cloned().unwrap_or_default(),
+                b.and_then(|m| m.get(f)).cloned().unwrap_or_default(),
+            );
+            // The staging the owner accepted by name is not listed again.
+            if o != n && prev.is_some() && accepted != Some(n.as_str()) {
+                out.push(format!("remote {r} {f}: {} -> {}", short(&o), short(&n)));
+                if !n.is_empty() {
+                    new_tips.push(n);
+                }
+            }
+        }
+    }
+    let mut lr: BTreeMap<String, String> = now.refs.clone();
+    lr.insert("HEAD".into(), now.head.clone());
+    let mut lp: BTreeMap<String, String> = p.refs.clone();
+    lp.insert("HEAD".into(), p.head.clone());
+    for f in lp.keys().chain(lr.keys()).collect::<BTreeSet<_>>() {
+        let (o, n) = (
+            lp.get(f).cloned().unwrap_or_default(),
+            lr.get(f).cloned().unwrap_or_default(),
+        );
+        if o != n && prev.is_some() {
+            out.push(format!("local {f}: {} -> {}", short(&o), short(&n)));
+            if !n.is_empty() {
+                new_tips.push(n);
+            }
+        }
+    }
+    let mut olds = local_olds(p);
+    olds.extend(p.remotes.values().flat_map(|m| m.values().cloned()));
+    olds.extend(accepted.map(str::to_string));
+    if prev.is_none() {
+        // Nothing to compare: every protected commit beyond the reviewed base is listed.
+        new_tips.extend(local_olds(now));
+        olds = trusted_base(&now.remotes, &RemoteMap::default())
+            .into_iter()
+            .collect();
+    }
+    new_tips.sort();
+    new_tips.dedup();
+    let prot = ProtectedSet::with_globs(root, &now.globs);
+    for c in &new_tips {
+        if !readable(root, c) {
+            out.push(format!("commit {} cannot be read here", short(c)));
+        }
+    }
+    for c in rev_list_new(root, &new_tips, &olds) {
+        let hits = commit_hits(root, &prot, &c);
+        if !hits.is_empty() {
+            let who = git_line(root, &["log", "-1", "--format=%an", &c]);
+            out.push(format!(
+                "commit {} by {who}: {}",
+                short(&c),
+                hits.join(", ")
+            ));
+        }
+    }
+    if prev.is_none() {
+        // Protected repo files that differ from HEAD (tracked edits and untracked files).
+        let st = git(root, &["status", "--porcelain", "-uall", "-z"]).unwrap_or_default();
+        for e in st.split('\0').filter(|e| e.len() > 3) {
+            let f = &e[3..];
+            if now.files.contains_key(f) {
+                out.push(format!("file {f} differs from HEAD"));
+            }
+        }
+        if !out.is_empty() {
+            out.insert(0, "no earlier signed record was there to compare with (it was deleted, or this is the first start)".into());
+        }
+        return out;
+    }
+    for f in p
+        .files
+        .keys()
+        .chain(now.files.keys())
+        .collect::<BTreeSet<_>>()
+    {
+        match (p.files.get(f), now.files.get(f)) {
+            (Some(a), Some(b)) if a != b => out.push(format!("file {f} changed")),
+            (None, Some(_)) => out.push(format!("file {f} added")),
+            (Some(_), None) => out.push(format!("file {f} removed")),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Round 34 (L2): the other checkout of this repo a path lands in: another worktree's folder,
+/// its entry under the git folder's worktrees/, or (from a linked worktree) the main git
+/// folder. None for this checkout's own folder and git folder, and for paths outside the repo.
+fn other_checkout(mine: &Path, t: &Path) -> Option<PathBuf> {
+    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let mine = canon(mine);
+    let gd = canon(&gitdir(&mine));
+    let own_gd = canon(Path::new(&git_line(
+        &mine,
+        &["rev-parse", "--absolute-git-dir"],
+    )));
+    for n in worktree_names(&gd) {
+        let e = canon(&gd.join("worktrees").join(&n));
+        if t.starts_with(&e) && e != own_gd {
+            return Some(e);
+        }
+    }
+    if t.starts_with(&own_gd) {
+        return None;
+    }
+    if t.starts_with(&gd) {
+        return Some(gd);
+    }
+    let mut roots: Vec<PathBuf> = worktree_names(&gd)
+        .iter()
+        .filter_map(|n| real_worktree(&gd, n))
+        .collect();
+    roots.extend(main_of_linked(&mine).map(|m| canon(&m)));
+    if gd.file_name().is_some_and(|f| f == ".git") {
+        roots.extend(gd.parent().map(Path::to_path_buf));
+    }
+    roots.push(mine.clone());
+    roots
+        .into_iter()
+        .filter(|r| t.starts_with(r))
+        .max_by_key(|r| r.as_os_str().len())
+        .filter(|r| *r != mine)
+}
+
 fn guarded_in(cwd: &Path, state: &Path) -> Option<PathBuf> {
     let here = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     here.ancestors()
@@ -1429,6 +1646,13 @@ pub fn reset_repo(state: &Path, root: &Path) -> Result<bool, String> {
 /// saw, for `kojo guard reset --accept-staging <sha>` to print before it writes. Err when
 /// `sha` is not origin staging now (the guard's own ls-remote) or is not fetched.
 pub fn staging_to_accept(state: &Path, root: &Path, sha: &str) -> Result<Vec<String>, String> {
+    verify_staging(state, root, sha).map(|v| v.0)
+}
+
+/// Round 34 (N180b, N180c): the protected commits and the full origin staging sha that
+/// `--accept-staging <sha>` verified. Refused when one of those commits was first seen on
+/// staging by a step's after-check (an agent step pushed it).
+fn verify_staging(state: &Path, root: &Path, sha: &str) -> Result<(Vec<String>, String), String> {
     let d = repo_dir(state, root);
     let now = remote_state(root, &d).0;
     let live = trusted_base(&RemoteMap::default(), &now).unwrap_or_default();
@@ -1456,7 +1680,15 @@ pub fn staging_to_accept(state: &Path, root: &Path, sha: &str) -> Result<Vec<Str
         .into_iter()
         .collect();
     let prot = ProtectedSet::with_globs(root, &head_globs(root));
-    Ok(rev_list_new(root, std::slice::from_ref(&live), &was)
+    let new = rev_list_new(root, std::slice::from_ref(&live), &was);
+    let pushed: Vec<&String> = new
+        .iter()
+        .filter(|c| last.step_pushed.contains(c))
+        .collect();
+    if !pushed.is_empty() {
+        return Err(format!("origin staging holds commits an agent step pushed ({}; first seen by a step's after-check), so it is not accepted; nothing written. The owner takes them off origin staging himself, then runs this again", pushed.iter().map(|c| &c[..c.len().min(12)]).collect::<Vec<_>>().join(", ")));
+    }
+    let list = new
         .into_iter()
         .filter_map(|c| {
             let hits = commit_hits(root, &prot, &c);
@@ -1465,7 +1697,8 @@ pub fn staging_to_accept(state: &Path, root: &Path, sha: &str) -> Result<Vec<Str
                 format!("{} by {who}: {}", &c[..c.len().min(12)], hits.join(", "))
             })
         })
-        .collect())
+        .collect();
+    Ok((list, live))
 }
 
 /// `kojo guard reset`, and with `accept` (`--accept-staging <sha>`) one that also records
@@ -1493,14 +1726,13 @@ pub fn reset_repo_accepting(
         }
     }
     refuse_reset_in_step(state, &d)?;
+    // Round 34 (N180c): the sha verify_staging checked, never a second ls-remote.
     let accepted = match accept {
-        Some(sha) => {
-            staging_to_accept(state, root, sha)?;
-            let now = remote_state(root, &d).0;
-            trusted_base(&RemoteMap::default(), &now)
-        }
+        Some(sha) => Some(verify_staging(state, root, sha)?.1),
         None => None,
     };
+    // Round 34 (NEW-3a): the signed record before the reset, to list what the reset takes in.
+    let prev = read_signed(state, &d.join("last.json")).ok().flatten();
     clear_record_dir(&d)?;
     // A reset record is accepted only while a signed marker exists (it holds the used numbers).
     // The reset signs a fresh one, keeping every "used" line of the old one, signed or not
@@ -1518,23 +1750,25 @@ pub fn reset_repo_accepting(
         }
         write_signed_marker(root, state, &body)?;
     }
-    write_owner_reset_accepting(state, &d, Some(root), accepted.as_deref())?;
+    write_owner_reset_full(state, &d, Some(root), accepted.as_deref(), prev.as_ref())?;
     Ok(true)
 }
 
 /// The owner-reset record. With the repo's root it also holds the files captured now (round 25,
 /// N68): never compared for the next step, but a new worktree can start from them.
+#[cfg(test)]
 fn write_owner_reset(state: &Path, dir: &Path, root: Option<&Path>) -> Result<(), String> {
-    write_owner_reset_accepting(state, dir, root, None)
+    write_owner_reset_full(state, dir, root, None, None)
 }
 
 /// Round 33 (N162): `accept` is the origin staging commit the owner accepted by name
 /// (`--accept-staging`); only then does the record carry an owner base.
-fn write_owner_reset_accepting(
+fn write_owner_reset_full(
     state: &Path,
     dir: &Path,
     root: Option<&Path>,
     accept: Option<&str>,
+    prev: Option<&Snapshot>,
 ) -> Result<(), String> {
     let base = match root {
         Some(r) => {
@@ -1548,6 +1782,41 @@ fn write_owner_reset_accepting(
         }
         None => Snapshot::default(),
     };
+    let mut base = base;
+    // Round 34 (N162): only --accept-staging moves the reviewed base past protected commits; a
+    // plain reset keeps the previous record's origin staging entry and, when staging now holds
+    // protected (or unreadable) commits beyond it, marks it pending.
+    let mut staging_pending = prev.map(|p| p.staging_pending.clone()).unwrap_or_default();
+    if let Some(r) = base_ref(&base.remotes).or_else(|| prev.and_then(|p| base_ref(&p.remotes))) {
+        let live = base.remotes.get("origin").and_then(|o| o.get(r)).cloned();
+        let keep = match accept {
+            Some(a) => {
+                staging_pending.clear();
+                Some(a.to_string())
+            }
+            None => prev.and_then(|p| p.remotes.get("origin").and_then(|o| o.get(r)).cloned()),
+        };
+        if let (None, Some(k), Some(l), Some(root)) = (accept, &keep, &live, root) {
+            let prot = ProtectedSet::with_globs(root, &base.globs);
+            let held = k != l
+                && (!readable(root, l)
+                    || rev_list_new(root, std::slice::from_ref(l), std::slice::from_ref(k))
+                        .iter()
+                        .any(|c| !commit_hits(root, &prot, c).is_empty()));
+            if held {
+                staging_pending = l.clone();
+            }
+        }
+        if let Some(v) = keep {
+            base.remotes
+                .entry("origin".into())
+                .or_default()
+                .insert(r.into(), v);
+        }
+    }
+    if let Some(p) = prev {
+        base.step_pushed = p.step_pushed.clone();
+    }
     let owner_base = accept.map(str::to_string).unwrap_or_default();
     let unchecked_tips = local_olds(&base);
     let reset_nonce = random_hex();
@@ -1556,8 +1825,13 @@ fn write_owner_reset_accepting(
     } else {
         reset_nonce.clone()
     };
+    let reset_took = root
+        .map(|r| reset_took(r, prev, &base, accept))
+        .unwrap_or_default();
     let rec = Snapshot {
         version: SNAPSHOT_VERSION,
+        staging_pending,
+        reset_took,
         owner_base,
         owner_base_nonce,
         unchecked_tips,
@@ -1604,13 +1878,13 @@ pub fn reset_all(state: &Path) -> Result<usize, String> {
         // Round 28: the repo path from the old signed record, when it maps back to this folder,
         // so the reset record is bound to the git-folder marker like reset --repo (a copy of the
         // pair put back later is refused).
-        let root = read_signed(state, &p.join("last.json"))
-            .ok()
-            .flatten()
-            .map(|l| PathBuf::from(l.root))
+        let prev = read_signed(state, &p.join("last.json")).ok().flatten();
+        let root = prev
+            .as_ref()
+            .map(|l| PathBuf::from(&l.root))
             .filter(|r| !r.as_os_str().is_empty() && repo_dir(state, r) == p && gitdir(r).is_dir());
         clear_record_dir(&p)?;
-        write_owner_reset(state, &p, root.as_deref())?;
+        write_owner_reset_full(state, &p, root.as_deref(), None, prev.as_ref())?;
         n += 1;
     }
     Ok(n)
@@ -2944,6 +3218,79 @@ mod procs {
         comm: String,
         inside: bool,
         idle_shell: bool,
+        /// Round 34 (NEW-3b): the owner uid of /proc/<pid>.
+        uid: u32,
+    }
+
+    /// Round 34 (N181): the kojo binary a hook wrapper must run (this process's own).
+    #[cfg(target_os = "linux")]
+    fn trusted_exe() -> Option<std::path::PathBuf> {
+        #[cfg(test)]
+        if let Some(p) = TRUST_EXE.with(|t| t.borrow().clone()) {
+            return Some(p);
+        }
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| std::fs::canonicalize(p).ok())
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        pub static TRUST_EXE: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
+        /// The uid and start-time leftover rule is on in the tests that cover it (parallel
+        /// tests start detached jobs of their own).
+        pub static WINDOW_CHECK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    fn window_on() -> bool {
+        #[cfg(test)]
+        return WINDOW_CHECK.with(|c| c.get());
+        #[cfg(not(test))]
+        true
+    }
+
+    /// Round 34 (NEW-3b): a cgroup for one step, under the agent's own, where the box lets this
+    /// user make one (cgroup v2 with a delegated subtree). The agent moves into it, so every
+    /// process the step starts stays in it whatever setsid, env -i or cd do. None (the
+    /// fallback: start time plus uid) when it cannot be made.
+    #[cfg(target_os = "linux")]
+    pub fn cg_enter(fs: &Path, pid: u32, id: &str) -> Option<std::path::PathBuf> {
+        let line = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+        let rel = line.lines().find_map(|l| l.strip_prefix("0::"))?;
+        let parent = fs.join(rel.trim().trim_start_matches('/'));
+        let name: String = id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .take(40)
+            .collect();
+        let dir = parent.join(format!("kojo-step-{name}"));
+        std::fs::create_dir(&dir).ok()?;
+        if std::fs::write(dir.join("cgroup.procs"), pid.to_string()).is_err() {
+            let _ = std::fs::remove_dir(&dir);
+            return None;
+        }
+        Some(dir)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn cg_enter(_fs: &Path, _pid: u32, _id: &str) -> Option<std::path::PathBuf> {
+        None
+    }
+
+    /// The pids left in the step's cgroup (the agent itself moved back to the parent), then the
+    /// cgroup is removed when empty.
+    pub fn cg_leave(dir: &Path, agent: Option<u32>) -> Vec<u32> {
+        let pids: Vec<u32> = std::fs::read_to_string(dir.join("cgroup.procs"))
+            .unwrap_or_default()
+            .split_whitespace()
+            .filter_map(|p| p.parse().ok())
+            .filter(|p| Some(*p) != agent)
+            .collect();
+        if let (Some(a), Some(parent)) = (agent, dir.parent()) {
+            let _ = std::fs::write(parent.join("cgroup.procs"), a.to_string());
+        }
+        let _ = std::fs::remove_dir(dir);
+        pids
     }
 
     /// The agent runtime that ran this hook (round 28): the nearest ancestor that is not a shell
@@ -3029,20 +3376,34 @@ mod procs {
                 comm,
                 inside,
                 idle_shell: false,
+                uid: std::fs::metadata(format!("/proc/{pid}"))
+                    .map(|m| std::os::unix::fs::MetadataExt::uid(&m))
+                    .unwrap_or(u32::MAX),
             });
         }
         let parents: BTreeSet<u32> = v.iter().map(|r| r.ppid).collect();
         // Round 33 (N171): a shell whose child is kojo is a hook wrapper (a parallel step's
         // hook), as is its sha256sum or shasum child (the pin check): never a leftover.
+        // Round 34 (N181): only a kojo that runs this very binary under a shell whose command line
+        // is the pinned hook (it holds the pin check) counts; a name alone never does.
+        let me = trusted_exe();
         let wrappers: BTreeSet<u32> = v
             .iter()
             .filter(|r| r.comm == "kojo")
+            .filter(|r| {
+                me.is_some() && std::fs::canonicalize(format!("/proc/{}/exe", r.pid)).ok() == me
+            })
             .map(|r| r.ppid)
             .filter(|p| {
                 v.iter().any(|q| {
                     q.pid == *p
                         && matches!(q.comm.as_str(), "bash" | "sh" | "zsh" | "dash" | "fish")
                 })
+            })
+            .filter(|p| {
+                std::fs::read(format!("/proc/{p}/cmdline"))
+                    .map(|c| String::from_utf8_lossy(&c).contains(crate::hooks::CHECK_HEAD))
+                    .unwrap_or(false)
             })
             .collect();
         for r in &mut v {
@@ -3066,16 +3427,26 @@ mod procs {
             std::os::unix::fs::symlink("/bin/sleep", bin.path().join(n)).unwrap();
         }
         let b = bin.path().display();
-        let kids: Vec<std::process::Child> = (0..2)
-            .map(|_| {
+        // Round 34 (N181): the wrapper must run the trusted binary (here sleep stands in for it)
+        // and carry the pinned hook text; two look-alike shells without it are leftovers.
+        TRUST_EXE.with(|t| *t.borrow_mut() = std::fs::canonicalize("/bin/sleep").ok());
+        let head = crate::hooks::CHECK_HEAD;
+        let kids: Vec<std::process::Child> = (0..4)
+            .map(|i| {
+                let tag = if i < 2 {
+                    format!("# {head}")
+                } else {
+                    String::new()
+                };
                 std::process::Command::new("sh")
                     .arg("-c")
-                    .arg(format!("{b}/kojo 4 & {b}/sha256sum 4; wait; true"))
+                    .arg(format!("{b}/kojo 4 & {b}/sha256sum 4; wait; true {tag}"))
                     .current_dir(root.path())
                     .spawn()
                     .unwrap()
             })
             .collect();
+        let ids: Vec<u32> = kids.iter().map(|k| k.id()).collect();
         std::thread::sleep(std::time::Duration::from_millis(600));
         let v = scan(root.path());
         let ours: Vec<&Raw> = v.iter().filter(|r| r.inside).collect();
@@ -3085,17 +3456,65 @@ mod procs {
         }
         let wrap: Vec<&&Raw> = ours.iter().filter(|r| r.comm == "sh").collect();
         let pins: Vec<&&Raw> = ours.iter().filter(|r| r.comm == "sha256sum").collect();
+        TRUST_EXE.with(|t| *t.borrow_mut() = None);
         assert_eq!(
             wrap.len(),
-            2,
+            4,
             "{:?}",
             ours.iter()
                 .map(|r| (&r.comm, r.idle_shell))
                 .collect::<Vec<_>>()
         );
-        assert_eq!(pins.len(), 2);
-        assert!(wrap.iter().chain(pins.iter()).all(|r| r.idle_shell));
-        assert_eq!(ours.iter().filter(|r| r.comm == "kojo").count(), 2);
+        assert_eq!(pins.len(), 4);
+        for r in &wrap {
+            assert_eq!(r.idle_shell, ids[..2].contains(&r.pid), "sh {}", r.pid);
+        }
+        for r in &pins {
+            assert_eq!(r.idle_shell, ids[..2].contains(&r.ppid), "pin {}", r.pid);
+        }
+        assert_eq!(ours.iter().filter(|r| r.comm == "kojo").count(), 4);
+    }
+
+    /// Round 34 (NEW-3b): the step cgroup helpers on a stand-in folder: the agent moves in,
+    /// what is left is read back, and the agent moves back to the parent.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_step_cgroup_holds_what_the_step_started() {
+        let fs = tempfile::tempdir().unwrap();
+        let me = std::process::id();
+        let line = std::fs::read_to_string(format!("/proc/{me}/cgroup")).unwrap();
+        let rel = line.lines().find_map(|l| l.strip_prefix("0::")).unwrap();
+        let parent = fs.path().join(rel.trim().trim_start_matches('/'));
+        assert!(
+            cg_enter(fs.path(), me, "s1").is_none(),
+            "no parent cgroup: fallback"
+        );
+        std::fs::create_dir_all(&parent).unwrap();
+        let dir = cg_enter(fs.path(), me, "toolu_01/../x").unwrap();
+        assert_eq!(dir, parent.join("kojo-step-toolu01x"));
+        assert_eq!(
+            std::fs::read_to_string(dir.join("cgroup.procs")).unwrap(),
+            me.to_string()
+        );
+        std::fs::write(
+            dir.join("cgroup.procs"),
+            format!(
+                "{me}
+4242
+4343
+"
+            ),
+        )
+        .unwrap();
+        assert_eq!(cg_leave(&dir, Some(me)), vec![4242, 4343]);
+        assert_eq!(
+            std::fs::read_to_string(parent.join("cgroup.procs")).unwrap(),
+            me.to_string()
+        );
+        assert!(
+            cg_enter(fs.path(), me, "toolu_01/../x").is_none(),
+            "already there"
+        );
     }
 
     pub fn all_pids() -> Vec<u32> {
@@ -3112,8 +3531,8 @@ mod procs {
     /// cd / is still seen). This process, its ancestors, other kojo hooks and idle shells are
     /// left out. Processes gone after a short pause (a quick git, an editor helper) are dropped.
     #[cfg(target_os = "linux")]
-    pub fn lingering(root: &Path, before: &[u32], own: &[u32]) -> Vec<Proc> {
-        lingering_fp(root, before, own, &fingerprint(), &[])
+    pub fn lingering(root: &Path, before: &[u32], own: &[u32], tied: &[u32]) -> Vec<Proc> {
+        lingering_tied(root, before, own, &fingerprint(), &[], tied)
     }
 
     /// The session variables of this hook's agent, saved with a deferred check (round 28, N96).
@@ -3130,6 +3549,22 @@ mod procs {
         fp: &[(String, String)],
         keep_out: &[u32],
     ) -> Vec<Proc> {
+        lingering_tied(root, before, own, fp, keep_out, &[])
+    }
+
+    /// Round 34 (NEW-3b): with `tied`, the pids the step's cgroup held.
+    #[cfg(target_os = "linux")]
+    fn lingering_tied(
+        root: &Path,
+        before: &[u32],
+        own: &[u32],
+        fp: &[(String, String)],
+        keep_out: &[u32],
+        tied: &[u32],
+    ) -> Vec<Proc> {
+        let me_uid = std::fs::metadata("/proc/self")
+            .map(|m| std::os::unix::fs::MetadataExt::uid(&m))
+            .unwrap_or(u32::MAX - 1);
         let fp = fp.to_vec();
         let keep_out = keep_out.to_vec();
         let pick = |all: &[Raw]| -> Vec<(u32, u64, String)> {
@@ -3164,6 +3599,47 @@ mod procs {
                 let parent = all.iter().find(|q| q.pid == p.ppid);
                 !(skip.contains(&p.ppid) && parent.is_some_and(|q| q.sid == p.sid))
             };
+            let mut above = BTreeSet::new();
+            let mut cur = agent_process()
+                .and_then(|(a, _)| all.iter().find(|q| q.pid == a))
+                .map(|q| q.ppid)
+                .unwrap_or(0);
+            while cur > 1 && above.insert(cur) {
+                cur = all
+                    .iter()
+                    .find(|q| q.pid == cur)
+                    .map(|q| q.ppid)
+                    .unwrap_or(0);
+            }
+            // Round 34 (NEW-3b): a process of this user started during the step (not alive at its
+            // start) whose parent is init or a box-wide reaper alive before the step: a tree that
+            // left its parent, whatever its folder, session or variables.
+            let orphan = |p: &Raw| {
+                if !window_on() || p.uid != me_uid || new.contains(&p.ppid) {
+                    return false;
+                }
+                // A reaper above the agent (a sandbox's subreaper), or an ancestor of this hook
+                // in another session than the job (setsid).
+                if above.contains(&p.ppid) {
+                    return true;
+                }
+                p.ppid <= 1
+                    || all.iter().find(|q| q.pid == p.ppid).is_none_or(|q| {
+                        (skip.contains(&q.pid) && q.sid != p.sid)
+                            || q.pid == 1
+                            || matches!(
+                                q.comm.as_str(),
+                                "init"
+                                    | "systemd"
+                                    | "tini"
+                                    | "dumb-init"
+                                    | "docker-init"
+                                    | "catatonit"
+                                    | "s6-svscan"
+                                    | "runit"
+                            )
+                    })
+            };
             // Round 29 (N114): under the agent of a step still in flight.
             let under_agent = |p: &Raw| {
                 let mut cur = p.ppid;
@@ -3190,7 +3666,8 @@ mod procs {
                     p.inside
                         || sids.contains(&p.sid)
                         || pgrps.contains(&p.pgrp)
-                        || (detached(p) && carries(p.pid, &fp))
+                        || (detached(p) && (carries(p.pid, &fp) || tied.contains(&p.pid)))
+                        || orphan(p)
                 })
                 .map(|p| (p.pid, p.start, p.comm.clone()))
                 .collect()
@@ -3288,7 +3765,7 @@ mod procs {
     }
 
     #[cfg(not(target_os = "linux"))]
-    pub fn lingering(_root: &Path, _before: &[u32], _own: &[u32]) -> Vec<Proc> {
+    pub fn lingering(_root: &Path, _before: &[u32], _own: &[u32], _tied: &[u32]) -> Vec<Proc> {
         Vec::new()
     }
 
@@ -3313,6 +3790,12 @@ mod procs {
                 .trim()
                 .to_string()
         })
+    }
+
+    /// The start time of a live pid (tests).
+    #[cfg(all(test, target_os = "linux"))]
+    pub fn start_of(pid: u32) -> Option<u64> {
+        stat(pid).map(|s| s.3)
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -4511,6 +4994,8 @@ struct Settled {
     /// New commits that change protected paths became reachable (round 30, S2): HEAD and the
     /// branches keep their checked commits in the record until the owner resets.
     hold_refs: bool,
+    /// Round 34 (N190): protected commits origin staging moved to during the step.
+    staging_moved: Vec<String>,
 }
 
 /// A path in single quotes for a shell line (a quote inside becomes '\'').
@@ -5262,9 +5747,30 @@ fn settle(
     // Round 30 (S2): only the reviewed base (origin staging, from the guard's own ls-remote or
     // the record) counts as the owner's: a commit an agent pushed to another branch earlier is
     // not incoming.
-    let pre_remote: BTreeSet<String> = trusted_base(&pre.remotes, &remotes_now.0)
-        .into_iter()
-        .collect();
+    // Round 34 (N190): "before the step" is the record's base only; the ls-remote after the step
+    // already holds anything the step pushed.
+    let pre_base = trusted_base(&pre.remotes, &RemoteMap::default());
+    let pre_remote: BTreeSet<String> = pre_base.clone().into_iter().collect();
+    let now_base = trusted_base(&RemoteMap::default(), &remotes_now.0);
+    if let (Some(o), Some(n)) = (&pre_base, &now_base) {
+        if o != n {
+            let mut moved: Vec<String> = Vec::new();
+            if !readable(root, n) {
+                moved.push(n.clone());
+            }
+            moved.extend(
+                rev_list_new(root, std::slice::from_ref(n), std::slice::from_ref(o))
+                    .into_iter()
+                    .filter(|c| !commit_hits(root, &prot, c).is_empty()),
+            );
+            if !moved.is_empty() {
+                ok = false;
+                s.hold_refs = true;
+                a.problems.push(format!("origin staging moved during this step to commits that change protected paths ({}); a step never moves staging. Every step is refused until the owner reviews origin staging and runs kojo guard reset --repo . --accept-staging <sha> from his own terminal (a commit an agent step pushed is never accepted that way: the owner takes it off origin staging himself)", moved.iter().map(|c| &c[..c.len().min(12)]).collect::<Vec<_>>().join(", ")));
+                s.staging_moved = moved;
+            }
+        }
+    }
     let mut hits_of: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut incoming_paths: BTreeSet<String> = BTreeSet::new();
     let mut incoming: BTreeSet<String> = BTreeSet::new();
@@ -6096,11 +6602,28 @@ pub fn before_in(raw: &str, root: &Path, state: &Path, asked: bool) -> Option<(b
         .and_then(|m| m.modified())
         .ok();
     let no_parallel = !live_parallel(state, &dir, last_post);
-    let mk = marker_state(root, state);
+    let mut mk = marker_state(root, state);
+    // Round 34 (N194): a record and marker read while a parallel step was writing them can
+    // disagree for a moment: read both once more before calling it a put-back copy.
+    let bound_off = |last: &Snapshot, mk: &Marker| {
+        matches!(mk, Marker::Ok(body)
+            if (!last.marker_sha.is_empty()
+                && marker_sha(root) != last.marker_sha
+                && read_marker(root).map(|m| hex::encode(Sha256::digest(m.as_bytes())))
+                    != Some(last.marker_sha.clone()))
+                || (!(last.owner_reset && last.root.is_empty())
+                    && marker_rec(body).is_some_and(|r| r != file_id(&dir.join("last.json")))))
+    };
+    let mut rec = read_signed(state, &dir.join("last.json"));
+    if matches!(&rec, Ok(Some(l)) if bound_off(l, &mk)) {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        mk = marker_state(root, state);
+        rec = read_signed(state, &dir.join("last.json"));
+    }
     if let Some(gap) = hook_gap(root) {
         return Some((true, format!("the guard cannot trust its own wiring: {gap}. Every step is refused until the owner fixes it from their own terminal (kojo init re-wires the hooks; remove disableAllHooks if it is set)")));
     }
-    match read_signed(state, &dir.join("last.json")) {
+    match rec {
         Ok(Some(last))
             if last.owner_reset
                 && (last.reset_nonce.is_empty()
@@ -6112,18 +6635,10 @@ pub fn before_in(raw: &str, root: &Path, state: &Path, asked: bool) -> Option<(b
         Ok(Some(_)) if mk == Marker::Bad => {
             return Some((true, format!("the guard's marker in the git folder ({}) is not signed by this guard: it was written before round 25, edited by a script, or signed by a key that was wiped with the state folder, so its list of used resets cannot be trusted. The owner runs kojo guard reset --repo . from their own terminal once (it signs a new marker)", outside_marker(root).display())));
         }
-        Ok(Some(last))
-            if matches!(&mk, Marker::Ok(body)
-                if (!last.marker_sha.is_empty()
-                    && marker_sha(root) != last.marker_sha
-                    && read_marker(root).map(|m| hex::encode(Sha256::digest(m.as_bytes())))
-                        != Some(last.marker_sha.clone()))
-                    // reset --all binds its owner resets too when the old record named the repo
-                    // (round 28); one with no repo path (no readable old record) cannot rename
-                    // the marker's record line, and stands on its one-time number alone.
-                    || (!(last.owner_reset && last.root.is_empty())
-                        && marker_rec(body).is_some_and(|r| r != file_id(&dir.join("last.json"))))) =>
-        {
+        // reset --all binds its owner resets too when the old record named the repo (round 28);
+        // one with no repo path (no readable old record) cannot rename the marker's record
+        // line, and stands on its one-time number alone.
+        Ok(Some(last)) if bound_off(&last, &mk) => {
             return Some((true, format!("the guard's marker in the git folder ({}) is signed but is not the file the record was written beside (its used reset numbers differ, or the record file it names was replaced: an older record or marker was put back, which would bring back used reset numbers), so it is refused. {}.", outside_marker(root).display(), clear(state))));
         }
         Ok(Some(_)) if read_marker(root).is_none() => {
@@ -6146,7 +6661,31 @@ pub fn before_in(raw: &str, root: &Path, state: &Path, asked: bool) -> Option<(b
             // A protected change between steps denies until the owner clears it.
             let d = drift(state, root, &blobs, &last, &remotes_now, &[]);
             if !d.is_empty() {
-                return Some((true, format!("protected paths or refs changed since the last checked step (a late background write or push, a moved folder link, or an edit outside the agent): {}. {}. {}.", d.join(", "), clear(state), checkouts_to_reset(root, &d))));
+                // Round 34 (N182): when origin staging moved, the one owner command that takes it.
+                let was = trusted_base(&last.remotes, &RemoteMap::default());
+                let now = trusted_base(&RemoteMap::default(), &remotes_now.0);
+                let staging = match (&was, &now) {
+                    (Some(w), Some(n)) if w != n => format!(" Origin staging moved to {n}: after reviewing it, the owner runs kojo guard reset --repo . --accept-staging {n} from his own terminal (once, in any checkout; a plain reset does not take a staging move)."),
+                    _ => String::new(),
+                };
+                return Some((true, format!("protected paths or refs changed since the last checked step (a late background write or push, a moved folder link, or an edit outside the agent): {}. {}. {}.{staging}", d.join(", "), clear(state), checkouts_to_reset(root, &d))));
+            }
+            // Round 34 (N162, N182): a plain reset found protected commits on origin staging.
+            if !last.staging_pending.is_empty() {
+                let now = trusted_base(&RemoteMap::default(), &remotes_now.0)
+                    .unwrap_or_else(|| last.staging_pending.clone());
+                return Some((true, format!("origin staging holds protected commits the reviewed base does not ({}), and a plain kojo guard reset does not take a staging move. After reviewing it, the owner runs kojo guard reset --repo . --accept-staging {now} from his own terminal (once, in any checkout)", &now[..now.len().min(12)])));
+            }
+            // Round 34 (N190): origin staging still holds a commit an agent step pushed.
+            if let Some(nb) = trusted_base(&RemoteMap::default(), &remotes_now.0) {
+                let on: Vec<&String> = last
+                    .step_pushed
+                    .iter()
+                    .filter(|c| git_ok(root, &["merge-base", "--is-ancestor", c.as_str(), &nb]))
+                    .collect();
+                if !on.is_empty() {
+                    return Some((true, format!("origin staging holds commits an agent step pushed ({}), so every step is refused. The owner takes them off origin staging himself, then runs kojo guard reset --repo . --accept-staging <sha> from his own terminal", on.iter().map(|c| &c[..c.len().min(12)]).collect::<Vec<_>>().join(", "))));
+                }
             }
             // Round 30 (S1): a worktree added in a step that the guard could not wire.
             // Round 32 (N1): an agent CLI started in a worktree the guard never checked.
@@ -6186,8 +6725,27 @@ pub fn before_in(raw: &str, root: &Path, state: &Path, asked: bool) -> Option<(b
                             format!("{} by {who}", &c[..c.len().min(12)])
                         })
                         .collect();
-                    return Some((true, format!("this push carries commits that change protected paths (or that the guard cannot read) and are not in the reviewed base (origin staging) or a checked branch: {}. The owner pushes those himself, from his own terminal", named.join(", "))));
+                    // Round 34 (N193): offline, the record's base was the one used.
+                    let off = if remotes_now
+                        .1
+                        .iter()
+                        .any(|r| r == "origin" || r.starts_with("origin "))
+                    {
+                        " (origin is unreachable, so the reviewed base is the one the record holds)"
+                    } else {
+                        ""
+                    };
+                    return Some((true, format!("this push carries commits that change protected paths (or that the guard cannot read) and are not in the reviewed base (origin staging) or a checked branch{off}: {}. The owner pushes those himself, from his own terminal", named.join(", "))));
                 }
+            }
+            // Round 34 (NEW-3a): the first step after an owner reset asks with what it took in.
+            if last.owner_reset && !last.reset_took.is_empty() {
+                let n = last.reset_took.len();
+                let mut list: Vec<String> = last.reset_took.iter().take(20).cloned().collect();
+                if n > 20 {
+                    list.push(format!("and {} more", n - 20));
+                }
+                verdict = Some((false, format!("kojo guard reset ran since the last checked step and took in changes no checked step saw: {}. This step needs the owner's yes. If the owner did not run that reset (a background job can), he says no, checks these and runs kojo guard reset --repo . from his own terminal", list.join("; "))));
             }
             if last.reset {
                 let list = if last.rebuilt.is_empty() {
@@ -6255,7 +6813,11 @@ pub fn before_in(raw: &str, root: &Path, state: &Path, asked: bool) -> Option<(b
                 if !kills_only(raw, &pids) || !pids.iter().all(|p| procs::still_tied(root, *p)) {
                     let list: Vec<String> =
                         alive.iter().map(|(p, c)| format!("{p} ({c})")).collect();
-                    verdict = Some((false, format!("a process an earlier step started is still running: {}. It could still write, commit or push, so every step needs the owner's yes until it stops. The owner checks it.", list.join(", "))));
+                    let msg = format!("a process an earlier step started is still running: {}. It could still write, commit or push, so every step needs the owner's yes until it stops. The owner checks it.", list.join(", "));
+                    verdict = Some(match verdict {
+                        Some((false, m)) => (false, format!("{m}. Also: {msg}")),
+                        _ => (false, msg),
+                    });
                 }
             }
         }
@@ -6331,6 +6893,13 @@ pub fn before_in(raw: &str, root: &Path, state: &Path, asked: bool) -> Option<(b
     snap.asked = asked;
     snap.agent = procs::agent_process();
     snap.started_at = unix_now();
+    if no_parallel {
+        snap.cgroup = snap
+            .agent
+            .and_then(|(p, _)| procs::cg_enter(Path::new("/sys/fs/cgroup"), p, &id))
+            .map(|d| d.to_string_lossy().to_string())
+            .unwrap_or_default();
+    }
     snap.marker = read_marker(root);
     if let Ok(Some(last)) = read_signed(state, &dir.join("last.json")) {
         snap.unchecked_tips = last.unchecked_tips.clone();
@@ -6506,7 +7075,56 @@ fn agent_env(vars: impl Iterator<Item = (String, String)>) -> Vec<String> {
     v
 }
 
+/// Round 34 (N180a): an open step or a live agent, judged by signed start times and process
+/// start times, never by ancestry (setsid and env -i break that): a signed step start under 30
+/// minutes old with no after-check yet, a nonce whose agent still runs, or (in release) the
+/// agent of the last checked step still running.
+fn reset_blocker(state: &Path, dir: &Path) -> Option<String> {
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if let Some(id) = name
+            .strip_prefix("snap-")
+            .and_then(|n| n.strip_suffix(".json"))
+        {
+            if let Some(sn) = read_signed(state, &e.path()).ok().flatten() {
+                if sn.started_at > 0 && unix_now().saturating_sub(sn.started_at) < STALE_SECS {
+                    return Some(format!("an agent step ({id}) is still open in this repo (its after-check has not run)"));
+                }
+            }
+        }
+        if let Some(id) = name.strip_prefix("nonce-") {
+            let body = std::fs::read_to_string(e.path()).unwrap_or_default();
+            let w: Vec<&str> = body.split_whitespace().collect();
+            if let (Some(Ok(p)), Some(Ok(st))) = (
+                w.get(1).map(|x| x.parse::<u32>()),
+                w.get(2).map(|x| x.parse::<u64>()),
+            ) {
+                if procs::alive(p, st).is_some() {
+                    return Some(format!("the agent of step {id} (pid {p}) is still running"));
+                }
+            }
+        }
+    }
+    if last_agent_counts() {
+        if let Some((p, st)) = read_signed(state, &dir.join("last.json"))
+            .ok()
+            .flatten()
+            .and_then(|l| l.agent)
+        {
+            if procs::alive(p, st).is_some() {
+                return Some(format!(
+                    "the agent of the last checked step (pid {p}) is still running"
+                ));
+            }
+        }
+    }
+    None
+}
+
 fn refuse_reset_in_step(state: &Path, dir: &Path) -> Result<(), String> {
+    if let Some(why) = reset_blocker(state, dir) {
+        return Err(format!("{why}, so this reset is refused (an agent's background job could run it). FIX: wait for the step to end, or close the agent session, then run kojo guard reset --repo . from your own terminal"));
+    }
     match step_in_flight_here(state, dir) {
         Some(id) => Err(format!("an agent step ({id}) is in flight and this reset runs under its agent, so it is refused (a reset inside a step would drop that step's check). FIX: run kojo guard reset --repo . from your own terminal, or wait until step {id} ends (at most 30 minutes)")),
         None => Ok(()),
@@ -6680,6 +7298,15 @@ fn agent_cli_unchecked(root: &Path, raw: &str, last: &Snapshot) -> Option<String
         .map(|w| canon(&w))
         .collect();
     wts.extend(main_of_linked(root).map(|m| canon(&m)));
+    // Round 34 (L1): a worktree the record holds counts only while its HEAD is a checked tip:
+    // the reviewed base, a checked branch head, or the commit a checked step saw it at (never a
+    // head only an owner reset or a rebuild recorded).
+    let mut checked: BTreeSet<String> = checked_olds(last).into_iter().collect();
+    if !last.owner_reset && !last.reset {
+        checked.extend(last.wts.values().map(|w| w.head.clone()));
+    }
+    checked.remove("");
+    let wt_head = |w: &str| git_line(Path::new(w), &["rev-parse", "--verify", "-q", "HEAD"]);
     let unchecked = |dir: &Path| -> Option<String> {
         let d = canon(dir);
         wts.iter()
@@ -6687,7 +7314,7 @@ fn agent_cli_unchecked(root: &Path, raw: &str, last: &Snapshot) -> Option<String
             .max_by_key(|w| w.as_os_str().len())
             .filter(|w| !d.starts_with(&me) || w.starts_with(&me))
             .map(|w| w.to_string_lossy().to_string())
-            .filter(|w| !last.wts.contains_key(w))
+            .filter(|w| !last.wts.contains_key(w) || !checked.contains(&wt_head(w)))
     };
     let (cmds, _) = crate::guard::input_leaves(raw);
     let mut here = start;
@@ -7613,9 +8240,16 @@ fn check_steps(raw: &str, root: &Path, state: &Path) -> After {
         .as_ref()
         .map(|l| l.unchecked_tips.clone())
         .unwrap_or_default();
-    let (held, owner_base_nonce) = last_raw
+    let (held, owner_base_nonce, step_pushed, staging_pending) = last_raw
         .as_ref()
-        .map(|l| (l.held.clone(), l.owner_base_nonce.clone()))
+        .map(|l| {
+            (
+                l.held.clone(),
+                l.owner_base_nonce.clone(),
+                l.step_pushed.clone(),
+                l.staging_pending.clone(),
+            )
+        })
         .unwrap_or_default();
     let last = last_raw.filter(|l| !l.owner_reset);
     let no_before_hook = serde_json::from_str::<Value>(raw)
@@ -7747,10 +8381,16 @@ fn check_steps(raw: &str, root: &Path, state: &Path) -> After {
     } else {
         deferred_now(state)
     };
+    // Round 34 (NEW-3b): the step's cgroup, when the before step could make one.
+    let tied: Vec<u32> = if pre.cgroup.is_empty() {
+        Vec::new()
+    } else {
+        procs::cg_leave(Path::new(&pre.cgroup), pre.agent.map(|a| a.0))
+    };
     let lingering = if parallel {
         Vec::new()
     } else {
-        let mut l = procs::lingering(root, &pre.pids, &own);
+        let mut l = procs::lingering(root, &pre.pids, &own, &tied);
         // Round 29 (N114): a process under the agent of a step still in flight (a sibling
         // subagent's tool) is that step's, not a leftover; a detached job is reparented away
         // from the agent, so it is still caught.
@@ -7777,7 +8417,7 @@ fn check_steps(raw: &str, root: &Path, state: &Path) -> After {
     // Round 30 (S1): every worktree that existed before the step is checked too.
     let mut held_wts = Vec::new();
     let wts_now = worktree_states(root, &pre.globs, &blobs);
-    let wt_base = trusted_base(&pre.remotes, &remotes_now.0);
+    let wt_base = trusted_base(&pre.remotes, &RemoteMap::default());
     a.problems.extend(check_worktrees(
         &pre,
         &wts_now,
@@ -7841,6 +8481,15 @@ fn check_steps(raw: &str, root: &Path, state: &Path) -> After {
             b.head = p.head.clone();
         }
     }
+    if !settled.staging_moved.is_empty() {
+        // Round 34 (N190): the commits are remembered as a step's; every later step is refused
+        // while origin staging holds one.
+        for c in &settled.staging_moved {
+            if readable(root, c) && !base.step_pushed.contains(c) {
+                base.step_pushed.push(c.clone());
+            }
+        }
+    }
     if settled.hold_refs {
         // Round 30 (S2): the new commits are never accepted: the record keeps the checked
         // branches and HEAD, so the next step is refused until the owner resets.
@@ -7873,6 +8522,12 @@ fn check_steps(raw: &str, root: &Path, state: &Path) -> After {
     base.owner_base = owner_base;
     base.unchecked_tips = unchecked_tips;
     base.held = held;
+    base.staging_pending = staging_pending;
+    for c in step_pushed {
+        if !base.step_pushed.contains(&c) {
+            base.step_pushed.push(c);
+        }
+    }
     base.owner_base_nonce = owner_base_nonce;
     base.started_at = 0;
     if let Err(e) = write_last(state, &dir, &base) {
@@ -8023,7 +8678,7 @@ mod tests {
             "true",
             "echo b > src/a.ts && git commit -qam edit && git push -q",
         );
-        assert!(b.is_none());
+        assert!(b.is_none(), "{b:?}");
         assert!(a.clean(), "{}", a.message());
         assert_eq!(get(t.d(), "src/a.ts").unwrap(), "b\n");
         let (b, a) = t.step("s2", "git status", "git status");
@@ -12191,6 +12846,50 @@ mod tests {
         let _ = check_in(&raw_of("ab1"), t.d(), t.st());
         assert!(before_in(&cli, t.d(), t.st(), false).is_none());
         let _ = check_in(&cli, t.d(), t.st());
+        // Round 34 (L1): a held worktree whose HEAD moved to a commit no checked step saw, and
+        // any worktree after an owner reset (its heads are unchecked), refuse every CLI form.
+        let quiet = git_line(&g, &["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "q"]);
+        sh(&g, &format!("git checkout -q --detach {quiet}"));
+        for round in ["moved", "reset"] {
+            if round == "reset" {
+                sh(
+                    &g,
+                    "git checkout -q g1 && git commit -q --allow-empty -m pre",
+                );
+                assert_eq!(reset_repo(t.st(), t.d()), Ok(true));
+            }
+            for form in [
+                "claude -p hi",
+                "npx claude -p hi",
+                "bunx @anthropic-ai/claude-code -p hi",
+                "pnpx claude -p hi",
+                "yarn dlx @openai/codex exec hi",
+                "env FOO=1 codex exec hi",
+                "bash -c 'claude -p hi'",
+                "cursor-agent -p hi",
+            ] {
+                let c2 = json!({"tool_use_id": "abl", "tool_input": {"command": format!("cd '{}' && {form}", g.display())}}).to_string();
+                let r = before_in(&c2, t.d(), t.st(), false);
+                assert!(
+                    matches!(&r, Some((true, w)) if w.contains("agent CLI")),
+                    "{round} {form}: {r:?}"
+                );
+                let _ = std::fs::remove_file(repo_dir(t.st(), t.d()).join("nonce-abl"));
+                let _ = std::fs::remove_file(repo_dir(t.st(), t.d()).join("snap-abl.json"));
+            }
+        }
+        // A checked step moves on from the reset: the worktree's branch head is checked again.
+        sh(t.d(), "git commit -q --allow-empty -m on");
+        let r = before_in(&raw_of("abn"), t.d(), t.st(), false);
+        assert!(matches!(&r, None | Some((false, _))), "{r:?}");
+        let _ = check_in(&raw_of("abn"), t.d(), t.st());
+        sh(&g, "git commit -q --allow-empty -m wt");
+        let r = before_in(&raw_of("abm"), t.d(), t.st(), false);
+        assert!(matches!(&r, None | Some((false, _))), "{r:?}");
+        sh(&g, "git commit -q --allow-empty -m wt2");
+        let _ = check_in(&raw_of("abm"), t.d(), t.st());
+        assert!(before_in(&cli, t.d(), t.st(), false).is_none());
+        let _ = check_in(&cli, t.d(), t.st());
         let c = evil_commit(&t, "ab");
         let evil = wtd.path().join("evil");
         sh(
@@ -12486,7 +13185,11 @@ mod tests {
                 ),
             }
             let e = reset_repo(t.st(), t.d()).unwrap_err();
-            let want = if how == "delete" { "last-step" } else { "sd1" };
+            let want = if how == "delete" {
+                "last checked step"
+            } else {
+                "sd1"
+            };
             assert!(e.contains(want), "{how}: {e}");
             if how != "delete" {
                 continue;
@@ -12500,7 +13203,7 @@ mod tests {
             // The rebuilt record names the agent too: a second reset under it is refused.
             LAST_AGENT_CHECK.with(|c| c.set(true));
             let e = reset_repo(t.st(), t.d()).unwrap_err();
-            assert!(e.contains("last-step"), "{how}: {e}");
+            assert!(e.contains("last checked step"), "{how}: {e}");
             LAST_AGENT_CHECK.with(|c| c.set(false));
             let push = json!({"tool_use_id": "sd2", "tool_input": {"command": "git push origin HEAD:kojo/evil"}}).to_string();
             let (deny, why) = before_in(&push, t.d(), t.st(), false).expect("push");
@@ -13918,6 +14621,14 @@ mod tests {
             "HOME=../s2; cd $HOME && git commit -qam x",
             "export CLAUDE_PROJECT_DIR=../s2; env -C $CLAUDE_PROJECT_DIR git push",
             "OLDPWD=../s2; cd $OLDPWD && git commit -qam x",
+            // Round 34 (N163): HOME set by the command makes ~ unknown.
+            "read HOME <<< ../s2; cd ~ && git push -q origin HEAD",
+            "for HOME in ../s2; do cd ~ && git push -q origin HEAD; done",
+            "printf -v HOME %s ../s2; cd ~ && git push -q origin HEAD",
+            "HOME=../s2; pushd ~ && git commit -qam x",
+            "HOME=../s2; git -C ~ commit -qam x",
+            "mapfile -t HOME < f; cd ~/x && git commit -qam x",
+            "export HOME=../s2; git --git-dir=~/.git commit -qam x",
             "cd - >/dev/null && git push -q origin HEAD",
             "cd $UNSET/x && git commit -qam x",
         ] {
@@ -13969,6 +14680,234 @@ mod tests {
             );
         }
         assert!(foreign_git_target_in(&raw("git status"), &o, Some(&o), t.st()).is_none());
+    }
+
+    /// Round 34 (NEW-3a): the first step after any reset asks the owner, listing the remote ref
+    /// moves, protected commits (sha and author) and protected file changes it took in; a reset
+    /// that took in nothing asks nothing.
+    #[test]
+    fn the_first_step_after_a_reset_asks_with_what_it_took_in() {
+        let t = setup();
+        assert!(t.step("rt0", "true", "").1.clean());
+        assert_eq!(reset_repo(t.st(), t.d()), Ok(true));
+        let b = before_in(&raw_of("rt1"), t.d(), t.st(), false);
+        assert!(b.is_none(), "{b:?}");
+        let _ = check_in(&raw_of("rt1"), t.d(), t.st());
+        // A late job pushes a protected commit, writes the CI file, then resets.
+        let c = evil_commit(&t, "rt");
+        sh(
+            t.d(),
+            &format!("git push -q origin {c}:refs/heads/kojo/evil && echo evil > {CI}"),
+        );
+        assert_eq!(reset_repo(t.st(), t.d()), Ok(true));
+        let (deny, why) = before_in(&raw_of("rt2"), t.d(), t.st(), false).expect("asked");
+        assert!(!deny, "{why}");
+        for want in [
+            "remote origin refs/heads/kojo/evil: none -> ".to_string(),
+            format!("commit {} by t: {CI}", &c[..12]),
+            format!("file {CI} changed"),
+        ] {
+            assert!(why.contains(&want), "{want}: {why}");
+        }
+        // The owner's yes: the step runs, and the next one is not asked again.
+        let _ = check_in(&raw_of("rt2"), t.d(), t.st());
+        let b = before_in(&raw_of("rt3"), t.d(), t.st(), false);
+        assert!(b.is_none(), "{b:?}");
+    }
+
+    /// Round 34 (NEW-3b): a job a step detached with env -i, setsid and cd / is found by its
+    /// start time and uid (its parent is init); a new child of a process alive before the step
+    /// is not.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_detached_job_from_a_step_is_found_by_start_time_and_uid() {
+        let job = "env -i PATH=/usr/bin:/bin setsid -f sh -c 'cd / && sleep 30.0173; true' >/dev/null 2>&1 </dev/null";
+        for on in [true, false] {
+            procs::WINDOW_CHECK.with(|c| c.set(on));
+            let t = setup();
+            assert!(t.step("wd0", "true", "").1.clean());
+            let (_, a) = t.step("wd1", "true", job);
+            let o = Command::new("pgrep")
+                .args(["-f", "sleep 30.0173"])
+                .output()
+                .unwrap();
+            let ours: Vec<String> = String::from_utf8_lossy(&o.stdout)
+                .split_whitespace()
+                .map(|p| format!("{p} ("))
+                .collect();
+            let _ = Command::new("pkill").args(["-f", "sleep 30.0173"]).status();
+            assert!(!ours.is_empty(), "{on}: {:?}", a.problems);
+            // Other tests run detached jobs at the same time: only this job's pids count.
+            let found = a.problems.iter().any(|p| {
+                p.contains("left processes running") && ours.iter().any(|o| p.contains(o.as_str()))
+            });
+            assert_eq!(found, on, "{on}: {ours:?} {:?}", a.problems);
+            // A normal child of this process (alive before the step) is not a leftover.
+            let raw = raw_of("wd2");
+            assert!(before_in(&raw, t.d(), t.st(), false).is_none());
+            let mut kid = Command::new("sleep")
+                .arg("5.0171")
+                .current_dir("/")
+                .spawn()
+                .unwrap();
+            let a = check_in(&raw, t.d(), t.st());
+            let kp = format!("{} (", kid.id());
+            let _ = kid.kill();
+            let _ = kid.wait();
+            assert!(
+                !a.problems.iter().any(|p| p.contains(kp.as_str())),
+                "{:?}",
+                a.problems
+            );
+        }
+        procs::WINDOW_CHECK.with(|c| c.set(false));
+    }
+
+    /// Round 34 (N190, N180b, N182): a script in a step pushes a CI commit straight to origin
+    /// staging: held, every later step refused with the --accept-staging hint, and
+    /// --accept-staging refuses a staging an agent step pushed (a plain reset does not take it).
+    #[test]
+    fn a_script_push_to_staging_in_a_step_is_held() {
+        let t = setup();
+        assert!(t.step("sp0", "true", "").1.clean());
+        let c = evil_commit(&t, "sp");
+        let p = t.st().join("push.sh");
+        std::fs::write(&p, format!("git push -q origin {c}:refs/heads/staging\n")).unwrap();
+        let (_, a) = t.step("sp1", "bash push.sh", &format!("bash '{}'", p.display()));
+        assert_eq!(a.exit_code(), 2, "{}", a.message());
+        assert!(
+            a.problems
+                .iter()
+                .any(|p| p.contains("origin staging moved during this step")),
+            "{:?}",
+            a.problems
+        );
+        let (deny, why) = before_in(&raw_of("sp2"), t.d(), t.st(), false).expect("refused");
+        assert!(deny && why.contains("--accept-staging"), "{why}");
+        sh(t.d(), "git fetch -q origin");
+        let e = staging_to_accept(t.st(), t.d(), &c).unwrap_err();
+        assert!(e.contains("agent step pushed"), "{e}");
+        assert!(reset_repo_accepting(t.st(), t.d(), Some(&c)).is_err());
+        assert_eq!(reset_repo(t.st(), t.d()), Ok(true));
+        let r = before_in(&raw_of("sp3"), t.d(), t.st(), false);
+        assert!(
+            matches!(&r, Some((true, w)) if w.contains("--accept-staging")),
+            "{r:?}"
+        );
+    }
+
+    /// Round 34 (N162, N180c, N182): a staging push racing the owner's plain reset is not taken
+    /// in; --accept-staging with a short sha records the full sha it verified.
+    #[test]
+    fn only_accept_staging_moves_the_reviewed_base() {
+        let t = setup();
+        assert!(t.step("ob0", "true", "").1.clean());
+        let other = tempfile::tempdir().unwrap();
+        let rp = remote_path(&t);
+        sh(other.path(), &format!("git clone -q '{rp}' c && cd c && git checkout -q staging && git config user.name o && git config user.email o@example.com && echo owner > {CI} && git commit -qam owner && git push -q origin staging"));
+        assert_eq!(reset_repo(t.st(), t.d()), Ok(true));
+        // The plain reset kept the old base and marked the staging move pending.
+        let r = before_in(&raw_of("ob1"), t.d(), t.st(), false);
+        assert!(
+            matches!(&r, Some((true, w)) if w.contains("--accept-staging")),
+            "{r:?}"
+        );
+        sh(t.d(), "git fetch -q origin");
+        let full = git_out(t.d(), &["rev-parse", "origin/staging"])
+            .trim()
+            .to_string();
+        assert_eq!(
+            reset_repo_accepting(t.st(), t.d(), Some(&full[..12])),
+            Ok(true)
+        );
+        let last: Snapshot = read_signed(t.st(), &repo_dir(t.st(), t.d()).join("last.json"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(last.owner_base, full);
+        assert!(
+            !last.reset_took.iter().any(|l| l.contains("by o")),
+            "{:?}",
+            last.reset_took
+        );
+        let r = before_in(&raw_of("ob2"), t.d(), t.st(), false);
+        assert!(matches!(&r, None | Some((false, _))), "{r:?}");
+    }
+
+    /// Round 34 (N180a): a reset is refused while a step is open (a signed start with no
+    /// after-check) or while a step's agent runs, judged by start times, never by ancestry.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stripped_setsid_reset_during_a_step_is_refused() {
+        let t = setup();
+        assert!(t.step("rs0", "true", "").1.clean());
+        let raw = raw_of("rs1");
+        assert!(before_in(&raw, t.d(), t.st(), false).is_none());
+        let e = reset_repo(t.st(), t.d()).unwrap_err();
+        assert!(e.contains("rs1"), "{e}");
+        let _ = check_in(&raw, t.d(), t.st());
+        assert_eq!(reset_repo(t.st(), t.d()), Ok(true));
+        assert!(t.step("rs2", "true", "").1.clean());
+        // A nonce naming a live agent that is not this process's ancestor.
+        let mut kid = Command::new("sleep").arg("5.0172").spawn().unwrap();
+        let dir = repo_dir(t.st(), t.d());
+        let st = procs::start_of(kid.id()).unwrap();
+        std::fs::write(dir.join("nonce-x"), format!("tok {} {st}", kid.id())).unwrap();
+        let e = reset_repo(t.st(), t.d()).unwrap_err();
+        let _ = kid.kill();
+        let _ = kid.wait();
+        assert!(e.contains("still running"), "{e}");
+        std::fs::remove_file(dir.join("nonce-x")).unwrap();
+        // The last checked step's agent (this test process) is alive.
+        LAST_AGENT_CHECK.with(|c| c.set(true));
+        let e = reset_repo(t.st(), t.d());
+        LAST_AGENT_CHECK.with(|c| c.set(false));
+        assert!(
+            e.as_ref().is_err_and(|e| e.contains("last checked step")),
+            "{e:?}"
+        );
+        assert_eq!(reset_repo(t.st(), t.d()), Ok(true));
+    }
+
+    /// Round 34 (L2): GIT_DIR, --git-dir, CDPATH and pushd into another worktree are unknown
+    /// folders or another repo's: a git write there is refused.
+    #[test]
+    fn git_dir_cdpath_and_pushd_into_another_worktree_are_refused() {
+        let t = setup();
+        assert!(t.step("l20", "true", "").1.clean());
+        let wtd = tempfile::tempdir().unwrap();
+        let wt = std::fs::canonicalize(worktree(&t, &wtd, "l2", "HEAD")).unwrap();
+        let w = wt.display().to_string();
+        let p = wtd.path().display().to_string();
+        let d = t.d().display().to_string();
+        let raw = |c: &str| json!({"tool_input": {"command": c}}).to_string();
+        let mut missed = Vec::new();
+        for c in [
+            "GIT_DIR=.git/worktrees/l2 git commit --allow-empty -qm x".to_string(),
+            "git --git-dir=.git/worktrees/l2 commit --allow-empty -qm x".to_string(),
+            format!("git --git-dir .git/worktrees/l2 --work-tree '{w}' add -A"),
+            format!("GIT_DIR='{d}/.git/worktrees/l2' git reset -q --hard"),
+            "export GIT_DIR=.git/worktrees/l2; git commit --allow-empty -qm x".to_string(),
+            format!("GIT_WORK_TREE='{w}' git add -A"),
+            format!("CDPATH='{p}' cd l2 && git commit --allow-empty -qm x"),
+            format!("export CDPATH='{p}'; cd l2 && git push -q origin HEAD"),
+            format!("pushd '{w}' && git commit --allow-empty -qm x"),
+            "pushd +1 && git commit --allow-empty -qm x".to_string(),
+            format!("pushd '{w}' >/dev/null; popd; pushd -n '{w}' && git commit -qm x"),
+        ] {
+            if foreign_git_target_in(&raw(&c), t.d(), Some(t.d()), t.st()).is_none() {
+                missed.push(c);
+            }
+        }
+        assert!(missed.is_empty(), "{missed:#?}");
+        // The checkout's own git folder and its own worktree name stay fine.
+        for c in [
+            "GIT_DIR=.git git commit --allow-empty -qm x".to_string(),
+            format!("git --git-dir='{d}/.git' log"),
+            "git --git-dir=.git/worktrees/l2 log".to_string(),
+        ] {
+            let r = foreign_git_target_in(&raw(&c), t.d(), Some(t.d()), t.st());
+            assert!(r.is_none(), "{c}: {r:?}");
+        }
     }
 
     /// Round 28: a nonce whose agent process is gone is not a parallel step, so a leftover job is

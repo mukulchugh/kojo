@@ -23,7 +23,7 @@ pub const MATCHER: &str = "Bash|Write|Edit|MultiEdit|NotebookEdit|mcp__kojo__.*"
 const CLAUDE: &str = ".claude/settings.local.json";
 const CLAUDE_SHARED: &str = ".claude/settings.json";
 const CURSOR: &str = ".cursor/hooks.json";
-const CHECK_HEAD: &str = "h=$( (sha256sum '";
+pub(crate) const CHECK_HEAD: &str = "h=$( (sha256sum '";
 const CHECK_MID: &str = "' 2>/dev/null || shasum -a 256 '";
 const CHECK_CUT: &str = "') | cut -c1-64); [ \"$h\" = \"";
 const CHECK_FAIL: &str = "\" ] || { echo 'kojo hook: the kojo binary does not match its pinned sha256, so the guard will not run it. The owner runs kojo init.' >&2; exit 2; }; '";

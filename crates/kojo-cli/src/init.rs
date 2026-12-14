@@ -673,7 +673,7 @@ fn install_routines(root: &Path, choice: Option<&str>, out: &mut Out) {
         Some("none") => out.line("note  routines skipped (--routines none); kojo doctor warns until they are installed"),
         Some(rt) => {
             let cfg = config::load(root).ok().map(|c| c.raw);
-            match kojo_core::routines::install(root, rt, cfg.as_ref()) {
+            match kojo_core::routines::install(root, rt, cfg.as_ref(), false) {
                 Ok(p) => out.line(format!(
                     "ROUTINES wrote {} file(s) under {}/{rt}/ (files only; nothing is scheduled or pushed)",
                     p.len(),

@@ -818,12 +818,13 @@ fn gate_ready_from_snapshot() {
     write(d.path(), "snap.json", &snap.to_string());
     let verdict = |gate: &str, status: &str, on: &str| {
         serde_json::json!({"gate": gate, "sha": on, "status": status, "exitCode": 0,
-            "actor": {"station": gate, "session": format!("s-{gate}")}})
+            "actor": {"station": gate, "session": format!("s-{gate}"), "modelFamily": format!("fam-{gate}")}})
     };
     let write_v = |name: &str, v: Vec<Value>| write(d.path(), name, &Value::Array(v).to_string());
     write_v(
         "v.json",
         vec![
+            verdict("maker", "pass", &sha),
             verdict("critic", "pass", &sha),
             verdict("witness", "pass", &sha),
         ],
@@ -862,6 +863,7 @@ fn gate_ready_from_snapshot() {
     write_v(
         "v3.json",
         vec![
+            verdict("maker", "pass", &sha),
             verdict("critic", "pass", &sha),
             verdict("witness", "pass", &sha),
             verdict("sentinel", "pass", &sha),
@@ -948,7 +950,7 @@ fn gate_ready_blocks_pass_then_fail_and_ignores_actor_claims() {
     write(d.path(), "snap.json", &snap.to_string());
     let verdict = |gate: &str, station: &str, status: &str| {
         serde_json::json!({"gate": gate, "sha": sha, "status": status, "exitCode": 0,
-            "actor": {"station": station, "session": format!("s-{gate}-{status}")}})
+            "actor": {"station": station, "session": format!("s-{gate}-{status}"), "modelFamily": format!("fam-{station}")}})
     };
     let ready = |name: &str, v: Vec<Value>| {
         write(d.path(), name, &Value::Array(v).to_string());
@@ -970,6 +972,7 @@ fn gate_ready_blocks_pass_then_fail_and_ignores_actor_claims() {
     };
     let good = || {
         vec![
+            verdict("maker", "maker", "pass"),
             verdict("critic", "critic", "pass"),
             verdict("witness", "witness", "pass"),
         ]
@@ -1590,7 +1593,7 @@ fn gate_ready_needs_matching_station_and_distinct_sessions() {
     write(d.path(), "snap.json", &snap.to_string());
     let verdict = |gate: &str, station: &str, session: &str| {
         serde_json::json!({"gate": gate, "sha": sha, "status": "pass", "exitCode": 0,
-            "actor": {"station": station, "session": session}})
+            "actor": {"station": station, "session": session, "modelFamily": format!("fam-{station}")}})
     };
     let ready = |name: &str, v: Vec<Value>| {
         write(d.path(), name, &Value::Array(v).to_string());
@@ -1613,6 +1616,7 @@ fn gate_ready_needs_matching_station_and_distinct_sessions() {
     let r = ready(
         "ok.json",
         vec![
+            verdict("maker", "maker", "s0"),
             verdict("critic", "critic", "s1"),
             verdict("witness", "witness", "s2"),
         ],

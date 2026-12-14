@@ -842,6 +842,13 @@ fn vendor_check(
             let fam = maker
                 .and_then(|m| m.actor.model_family.as_deref())
                 .map(str::to_ascii_lowercase);
+            if fam.is_none() && !reviewers.is_empty() {
+                // Separation cannot be shown without the writer's family: fail, never pass quietly.
+                why.push((
+                    "the Maker's model family is not recorded, so vendor separation cannot be checked".into(),
+                    "the Maker verdict must carry actor.modelFamily, or the owner declares review.vendorSeparation \"waived\" with a reason in kojo.json".into(),
+                ));
+            }
             if let Some(fam) = fam {
                 for v in &reviewers {
                     if v.actor
@@ -1878,6 +1885,21 @@ mod vendor_tests {
             },
             fixes: vec![],
         }
+    }
+
+    #[test]
+    fn required_fails_when_the_makers_family_is_missing() {
+        let mut m = v("maker", "m1", "alpha");
+        m.actor.model_family = None;
+        let vs = [m, v("critic", "c1", "beta")];
+        let (why, _) = vendor_check(&VendorRule::Required, &vs, "abc");
+        assert_eq!(why.len(), 1, "{why:?}");
+        assert!(why[0].0.contains("family is not recorded"), "{why:?}");
+        // No Maker verdict at all is the same.
+        let (why, _) = vendor_check(&VendorRule::Required, &[v("critic", "c1", "beta")], "abc");
+        assert_eq!(why.len(), 1, "{why:?}");
+        // Nothing reviewed yet: nothing to separate.
+        assert!(vendor_check(&VendorRule::Required, &[], "abc").0.is_empty());
     }
 
     #[test]

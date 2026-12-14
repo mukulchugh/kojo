@@ -212,9 +212,30 @@ pub fn print(runtime: &str, cfg: Option<&Value>) -> Result<String, String> {
 }
 
 /// Writes the forms under <root>/.kojo/routines/<runtime>/. Returns the written paths.
-pub fn install(root: &Path, runtime: &str, cfg: Option<&Value>) -> Result<Vec<PathBuf>, String> {
+/// A file that exists and differs from the rendered form was edited by hand: it is kept unless
+/// `force` (nothing is written when any file would be overwritten).
+pub fn install(
+    root: &Path,
+    runtime: &str,
+    cfg: Option<&Value>,
+    force: bool,
+) -> Result<Vec<PathBuf>, String> {
     let files = render(runtime, cfg)?;
     let dir = root.join(DIR).join(runtime);
+    if !force {
+        let edited: Vec<String> = files
+            .iter()
+            .filter(|(n, c)| std::fs::read_to_string(dir.join(n)).is_ok_and(|old| old != *c))
+            .map(|(n, _)| format!("{DIR}/{runtime}/{n}"))
+            .collect();
+        if !edited.is_empty() {
+            return Err(format!(
+                "{} differ from what kojo would write (edited by hand?): {}. Nothing was changed. FIX: keep them, or rerun with --force to overwrite",
+                edited.len(),
+                edited.join(", ")
+            ));
+        }
+    }
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let mut out = Vec::new();
     for (n, c) in files {
@@ -363,14 +384,39 @@ mod tests {
     }
 
     #[test]
+    fn install_keeps_hand_edits_unless_forced() {
+        let d = tempfile::tempdir().unwrap();
+        let f = install(d.path(), "cron", Some(&cfg()), false)
+            .unwrap()
+            .remove(0);
+        // Same content again is fine (idempotent).
+        install(d.path(), "cron", Some(&cfg()), false).unwrap();
+        let mine = format!(
+            "{}\n# my own schedule\n",
+            std::fs::read_to_string(&f).unwrap()
+        );
+        std::fs::write(&f, &mine).unwrap();
+        let e = install(d.path(), "cron", Some(&cfg()), false).unwrap_err();
+        assert!(
+            e.contains("--force") && e.contains("Nothing was changed"),
+            "{e}"
+        );
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), mine, "hand edit kept");
+        install(d.path(), "cron", Some(&cfg()), true).unwrap();
+        assert!(!std::fs::read_to_string(&f)
+            .unwrap()
+            .contains("my own schedule"));
+    }
+
+    #[test]
     fn install_writes_files_and_missing_tracks_them() {
         let d = tempfile::tempdir().unwrap();
         assert_eq!(missing(d.path()).len(), 6);
-        let written = install(d.path(), "cron", Some(&cfg())).unwrap();
+        let written = install(d.path(), "cron", Some(&cfg()), false).unwrap();
         assert_eq!(written.len(), 1);
         assert!(missing(d.path()).is_empty());
         // GitHub Actions forms land under .kojo, never in .github/workflows.
-        install(d.path(), "github-actions", None).unwrap();
+        install(d.path(), "github-actions", None, false).unwrap();
         assert!(!d.path().join(".github").exists());
     }
 }

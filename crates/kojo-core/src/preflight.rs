@@ -278,7 +278,7 @@ fn slot_reach(
             false,
             format!("{what}: none configured"),
             Some(format!(
-                "kojo init --{} <kind>   (or keep none if this station can work without it)",
+                "edit kojo.json: set adapters.{}.kind to the kind you use (or keep none if this station can work without it), then run kojo config",
                 slot.name()
             )),
         );
@@ -411,7 +411,7 @@ pub fn station(
                         can: false,
                         detail: "preview: none configured".into(),
                         fix: Some(
-                            "kojo init --preview <kind> --preview-url <url with {pr} or {sha}>"
+                            "edit kojo.json: set adapters.preview.kind (for example url-template) and preview.urlPattern to a URL with {pr} or {sha}, then run kojo config"
                                 .into(),
                         ),
                     }
@@ -458,7 +458,7 @@ pub fn station(
                     .filter(|p| root.join(p.trim_end_matches('/')).exists())
                     .collect();
                 if paths.is_empty() {
-                    Reach { what, required, can: false, detail: format!("ci: vcs {} has no hosted CI", ad.vcs.kind), fix: Some("kojo init --vcs <host> for hosted checks, or run the gates locally (kojo check)".into()) }
+                    Reach { what, required, can: false, detail: format!("ci: vcs {} has no hosted CI", ad.vcs.kind), fix: Some("edit kojo.json: set adapters.vcs.kind to your host (for example github) for hosted checks, or run the gates locally (kojo check)".into()) }
                 } else if present.is_empty() {
                     Reach {
                         what,

@@ -150,6 +150,9 @@ enum RoutinesWhat {
         runtime: String,
         #[arg(long)]
         repo_root: Option<PathBuf>,
+        /// Overwrite a form that was edited by hand (without it, such a file stops the install).
+        #[arg(long)]
+        force: bool,
     },
 }
 
@@ -735,10 +738,14 @@ fn run_routines(what: RoutinesWhat) -> i32 {
                 }
             }
         }
-        RoutinesWhat::Install { runtime, repo_root } => {
+        RoutinesWhat::Install {
+            runtime,
+            repo_root,
+            force,
+        } => {
             let root = resolve_root(repo_root.as_deref());
             let cfg = cfg_value(&root);
-            match routines::install(&root, &runtime, cfg.as_ref()) {
+            match routines::install(&root, &runtime, cfg.as_ref(), force) {
                 Ok(paths) => {
                     for p in &paths {
                         println!("WROTE {}", p.strip_prefix(&root).unwrap_or(p).display());

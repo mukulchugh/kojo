@@ -318,7 +318,7 @@ fn checks(root: &Path) -> Vec<Check> {
                     "adapter",
                     format!("{id}: {} not detected on this machine", a.kind),
                     format!(
-                        "install {} or pick the runtime you use: kojo init --runtime <kind>",
+                        "install {} or edit kojo.json: set adapters.runtime.kind to the runtime you use",
                         s.label
                     ),
                 )

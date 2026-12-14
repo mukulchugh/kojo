@@ -66,11 +66,25 @@ fn card_status(root: &Path, card: &str) -> Result<Value, String> {
     );
     let lower = key.to_ascii_lowercase();
     let mut branches = Vec::new();
+    let heads: Vec<String> = kojo_core::git::git_line(
+        root,
+        &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
+    )
+    .lines()
+    .map(String::from)
+    .collect();
+    let is_head = |n: &str| heads.iter().any(|h| h == n);
     for r in refs
         .lines()
         .filter(|r| r.to_ascii_lowercase().contains(&lower))
     {
         let sha = kojo_core::git::git_line(root, &["rev-parse", r]);
+        // A remote ref whose local branch has the same head says nothing new: list it once.
+        if let Some((_, name)) = r.split_once('/').filter(|_| !is_head(r)) {
+            if is_head(name) && kojo_core::git::git_line(root, &["rev-parse", name]) == sha {
+                continue;
+            }
+        }
         let subject = kojo_core::git::git_line(root, &["log", "-1", "--format=%s", r]);
         let when = kojo_core::git::git_line(root, &["log", "-1", "--format=%cI", r]);
         let counts = kojo_core::git::git_line(
@@ -346,6 +360,46 @@ mod tests {
         assert!(e.contains("bytes"), "{e}");
         let ok = "z".repeat(HANDOFF_FIELD_MAX);
         assert!(handoff(&json!({"card": "ABC-1", "station": "maker", "what_happened": ok, "why": "s", "evidence": "e", "next": "n"})).is_ok());
+    }
+
+    #[test]
+    fn card_status_lists_a_branch_once_when_local_and_remote_match() {
+        let up = tempfile::tempdir().unwrap();
+        let g = |d: &Path, a: &[&str]| {
+            let o = kojo_core::git::command(Some(d))
+                .args(a)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@example.com")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@example.com")
+                .output()
+                .unwrap();
+            assert!(
+                o.status.success(),
+                "{a:?}: {}",
+                String::from_utf8_lossy(&o.stderr)
+            );
+        };
+        g(up.path(), &["init", "-q", "-b", "main"]);
+        g(up.path(), &["commit", "-q", "--allow-empty", "-m", "one"]);
+        g(up.path(), &["branch", "kojo/ABC-1-work"]);
+        let w = tempfile::tempdir().unwrap();
+        g(w.path(), &["clone", "-q", up.path().to_str().unwrap(), "."]);
+        g(w.path(), &["checkout", "-q", "kojo/ABC-1-work"]);
+        let v = card_status(w.path(), "ABC-1").unwrap();
+        let names: Vec<&str> = v["branches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["ref"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["kojo/ABC-1-work"], "{v}");
+        // A remote branch that has moved past the local one is still shown.
+        g(up.path(), &["checkout", "-q", "kojo/ABC-1-work"]);
+        g(up.path(), &["commit", "-q", "--allow-empty", "-m", "two"]);
+        g(w.path(), &["fetch", "-q", "origin"]);
+        let v = card_status(w.path(), "ABC-1").unwrap();
+        assert_eq!(v["branches"].as_array().unwrap().len(), 2, "{v}");
     }
 
     #[test]

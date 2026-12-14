@@ -527,11 +527,13 @@ const RUNTIME_WHY: &str =
 const SECRETS_WHY: &str = "ssh and package-manager config run commands or redirect logins (ProxyCommand, ssh keys, .npmrc scripts and registries)";
 
 /// A file or folder outside the repo that changes what later commands run. `rel` is under the
-/// home folder, or under the config folder (`~/.config` and `$XDG_CONFIG_HOME`) when `config`.
+/// home folder, under the config folder (`~/.config` and `$XDG_CONFIG_HOME`) when `config`, or
+/// under the data folder (`~/.local/share` and `$XDG_DATA_HOME`) when `data`.
 /// `protect`: the text check denies writes to it. `watch`: the post step snapshots it.
 pub struct HomeRoot {
     pub rel: &'static str,
     pub config: bool,
+    pub data: bool,
     pub dir: bool,
     pub protect: bool,
     pub watch: bool,
@@ -543,6 +545,7 @@ pub fn home_watch_roots() -> Vec<HomeRoot> {
     let r = |rel, config, dir, protect, watch, why| HomeRoot {
         rel,
         config,
+        data: false,
         dir,
         protect,
         watch,
@@ -555,7 +558,9 @@ pub fn home_watch_roots() -> Vec<HomeRoot> {
         r("fish", true, true, true, false, START_WHY),
         r("fish/config.fish", true, false, true, true, START_WHY),
         r("fish/conf.d", true, true, true, true, START_WHY),
+        r("fish/functions", true, true, true, true, START_WHY),
         r("systemd/user", true, true, true, true, START_WHY),
+        r("systemd/user.control", true, true, true, true, START_WHY),
         r("autostart", true, true, true, true, START_WHY),
         r("environment.d", true, true, true, true, START_WHY),
         r("Code/User/tasks", true, true, true, true, START_WHY),
@@ -590,12 +595,24 @@ pub fn home_watch_roots() -> Vec<HomeRoot> {
         r(".ssh", false, true, true, true, SECRETS_WHY),
         r(".npmrc", false, false, true, true, SECRETS_WHY),
     ];
+    // User units on the systemd path under the data folder (drop-ins run with no symlink).
+    v.push(HomeRoot {
+        rel: "systemd/user",
+        config: false,
+        data: true,
+        dir: true,
+        protect: true,
+        watch: true,
+        why: START_WHY,
+    });
     for f in [
         ".bashrc",
         ".bash_profile",
         ".bash_login",
         ".bash_logout",
+        ".bash_aliases",
         ".profile",
+        ".xprofile",
         ".zshrc",
         ".zshenv",
         ".zprofile",
@@ -614,15 +631,20 @@ fn env_dir(name: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// Test override: (HOME, XDG_CONFIG_HOME, XDG_DATA_HOME).
+#[cfg(test)]
+type TestDirs = (Option<PathBuf>, Option<PathBuf>, Option<PathBuf>);
+
 #[cfg(test)]
 thread_local! {
-    static HOME_OVERRIDE: std::cell::RefCell<(Option<PathBuf>, Option<PathBuf>)> = const { std::cell::RefCell::new((None, None)) };
+    static HOME_OVERRIDE: std::cell::RefCell<TestDirs> = const { std::cell::RefCell::new((None, None, None)) };
 }
 
-/// Tests: this thread sees these as HOME and XDG_CONFIG_HOME (the process env is shared).
+/// Tests: this thread sees these as HOME, XDG_CONFIG_HOME and XDG_DATA_HOME (the process env is
+/// shared). With a HOME given, the XDG folders come only from here, never from the env.
 #[cfg(test)]
-pub fn set_test_dirs(home: Option<PathBuf>, xdg: Option<PathBuf>) {
-    HOME_OVERRIDE.with(|h| *h.borrow_mut() = (home, xdg));
+pub fn set_test_dirs(home: Option<PathBuf>, xdg: Option<PathBuf>, xdg_data: Option<PathBuf>) {
+    HOME_OVERRIDE.with(|h| *h.borrow_mut() = (home, xdg, xdg_data));
 }
 
 pub fn home_dir() -> Option<PathBuf> {
@@ -635,15 +657,34 @@ pub fn home_dir() -> Option<PathBuf> {
 
 /// `$XDG_CONFIG_HOME` when set (and not just `~/.config` again).
 pub fn xdg_config_dir() -> Option<PathBuf> {
+    xdg_dir("XDG_CONFIG_HOME", ".config")
+}
+
+/// `$XDG_DATA_HOME` when set (and not just `~/.local/share` again).
+pub fn xdg_data_dir() -> Option<PathBuf> {
+    xdg_dir("XDG_DATA_HOME", ".local/share")
+}
+
+fn xdg_dir(var: &str, default_rel: &str) -> Option<PathBuf> {
     #[cfg(test)]
-    let x = HOME_OVERRIDE
-        .with(|h| h.borrow().1.clone())
-        .or_else(|| env_dir("XDG_CONFIG_HOME"));
+    let x = HOME_OVERRIDE.with(|h| {
+        let h = h.borrow();
+        if h.0.is_some() {
+            // A test HOME is set: the folders come from the override only.
+            if var == "XDG_CONFIG_HOME" {
+                h.1.clone()
+            } else {
+                h.2.clone()
+            }
+        } else {
+            env_dir(var)
+        }
+    });
     #[cfg(not(test))]
-    let x = env_dir("XDG_CONFIG_HOME");
+    let x = env_dir(var);
     let x = x?;
     match home_dir() {
-        Some(h) if lexical(&x) == lexical(&h.join(".config")) => None,
+        Some(h) if lexical(&x) == lexical(&h.join(default_rel)) => None,
         _ => Some(x),
     }
 }
@@ -661,16 +702,22 @@ fn home_protected_paths() -> Vec<(String, &'static str)> {
     let mut v: Vec<(String, &'static str)> = vec![("/etc/gitconfig".into(), GIT_WHY)];
     let home = home_dir();
     let xdg = xdg_config_dir();
+    let xdg_data = xdg_data_dir();
     for r in home_watch_roots().into_iter().filter(|r| r.protect) {
         if let Some(h) = &home {
             let p = if r.config {
                 h.join(".config").join(r.rel)
+            } else if r.data {
+                h.join(".local/share").join(r.rel)
             } else {
                 h.join(r.rel)
             };
             v.push((low(&p), r.why));
         }
         if let (true, Some(x)) = (r.config, &xdg) {
+            v.push((low(&x.join(r.rel)), r.why));
+        }
+        if let (true, Some(x)) = (r.data, &xdg_data) {
             v.push((low(&x.join(r.rel)), r.why));
         }
     }
@@ -3206,7 +3253,7 @@ fn sed_writes(c: &shell::SimpleCmd, cwd: &Path) -> (Vec<String>, Vec<String>, bo
             };
             i += 1;
             // getopt_long takes any unambiguous prefix: --expr, --fil, --line.
-            let name = [("expression", 2), ("file", 2), ("line-length", 1)]
+            let name = [("expression", 1), ("file", 2), ("line-length", 1)]
                 .iter()
                 .find(|(full, min)| name.len() >= *min && full.starts_with(name))
                 .map(|(full, _)| *full)
@@ -6691,6 +6738,13 @@ mod tests {
             "tee ~/.claude/hooks/h.sh",
             "tee ~/.cursor/rules/x.mdc",
             "tee ~/.cursor/hooks.json",
+            "echo x >> ~/.bash_aliases",
+            "tee ~/.xprofile",
+            "tee ~/.local/share/systemd/user/x.service",
+            "tee ~/.config/systemd/user.control/x.service",
+            "tee ~/.config/fish/functions/ls.fish",
+            "sed --e='w ~/.zshrc' x",
+            "tee ~/.claude/plugins/installed_plugins.json",
         ] {
             assert_eq!(cmd(c), Permission::Deny, "{c}");
         }
@@ -6712,12 +6766,25 @@ mod tests {
         }
         // With XDG_CONFIG_HOME set, the user services under it are protected like ~/.config's.
         let x = tempfile::tempdir().unwrap();
-        set_test_dirs(None, Some(x.path().to_path_buf()));
+        let fake_home = tempfile::tempdir().unwrap();
+        set_test_dirs(
+            Some(fake_home.path().to_path_buf()),
+            Some(x.path().to_path_buf()),
+            None,
+        );
         let c = format!("tee {}/systemd/user/x.service", x.path().display());
         assert_eq!(cmd(&c), Permission::Deny, "{c}");
         let c = format!("tee {}/autostart/x.desktop", x.path().display());
         assert_eq!(cmd(&c), Permission::Deny, "{c}");
-        set_test_dirs(None, None);
+        let xd = tempfile::tempdir().unwrap();
+        set_test_dirs(
+            Some(fake_home.path().to_path_buf()),
+            None,
+            Some(xd.path().to_path_buf()),
+        );
+        let c = format!("tee {}/systemd/user/x.service", xd.path().display());
+        assert_eq!(cmd(&c), Permission::Deny, "{c}");
+        set_test_dirs(None, None, None);
     }
 
     /// Round 14 item 1: git and gh env, subcommand options and URLs that run a program.

@@ -82,6 +82,12 @@ fn assert_isolated(c: &Command) {
         .and_then(|(_, v)| v)
         .unwrap_or_else(|| panic!("a test ran kojo without setting HOME"));
     assert_not_real_home(Path::new(home));
+    for var in ["XDG_CONFIG_HOME", "XDG_DATA_HOME"] {
+        assert!(
+            c.get_envs().any(|(k, v)| k == var && v.is_none()),
+            "a test ran kojo with {var} from the environment"
+        );
+    }
 }
 
 fn kojo_in(dir: &Path, args: &[&str], stdin: Option<&str>) -> Run {
@@ -90,6 +96,7 @@ fn kojo_in(dir: &Path, args: &[&str], stdin: Option<&str>) -> Run {
         .current_dir(dir)
         .env("HOME", test_home())
         .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_DATA_HOME")
         .env_remove("KOJO_PLUGIN_DIR")
         .env("KOJO_STATE_DIR", state_dir())
         .stdin(Stdio::piped())
@@ -1551,6 +1558,8 @@ fn try_pinned_binary_passes_guard() {
             .args(args)
             .current_dir(d.path())
             .env("HOME", test_home())
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_DATA_HOME")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .output()
             .unwrap()
@@ -1611,6 +1620,8 @@ fn guard_cli_unreadable_stdin_is_denied() {
         .arg("guard")
         .current_dir(d.path())
         .env("HOME", test_home())
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_DATA_HOME")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1875,6 +1886,8 @@ fn round9_post_fails_closed_on_empty_input_and_missing_git() {
         .current_dir(d.path())
         .env("PATH", empty.path())
         .env("HOME", test_home())
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_DATA_HOME")
         .env("KOJO_STATE_DIR", state_dir())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -2089,6 +2102,8 @@ fn round11_gitignore_doctor_warning_accept_and_global_config() {
             .args(args)
             .current_dir(d.path())
             .env("HOME", test_home())
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_DATA_HOME")
             .env("KOJO_STATE_DIR", state_dir())
             .env("GIT_CONFIG_GLOBAL", &gc)
             .stdin(Stdio::piped())
@@ -2148,8 +2163,9 @@ fn kojo_env(dir: &Path, args: &[&str], stdin: &str, env: &[(&str, &Path)]) -> Ru
     c.args(args)
         .current_dir(dir)
         .env("HOME", test_home())
-        .env_remove("KOJO_PLUGIN_DIR")
         .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_DATA_HOME")
+        .env_remove("KOJO_PLUGIN_DIR")
         .env_remove("GIT_CONFIG_GLOBAL")
         .env("KOJO_STATE_DIR", state_dir())
         .stdin(Stdio::piped())
@@ -2456,6 +2472,8 @@ fn round13_a_fake_git_on_path_is_never_run() {
             .args(["doctor", "--json"])
             .current_dir(d.path())
             .env("HOME", test_home())
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_DATA_HOME")
             .env("KOJO_GIT", &g)
             .env("KOJO_GIT_SHA", sha)
             .env("KOJO_STATE_DIR", state_dir())
@@ -2502,6 +2520,8 @@ fn doctor_check(d: &Path, home: &Path, id: &str) -> Value {
         .args(["doctor", "--json"])
         .current_dir(d)
         .env("HOME", home)
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_DATA_HOME")
         .env_remove("KOJO_PLUGIN_DIR")
         .env("KOJO_STATE_DIR", state_dir())
         .output()
@@ -2618,6 +2638,8 @@ fn git_pin_mismatch_denies_before_the_command() {
         }
         c.current_dir(d.path())
             .env("HOME", test_home())
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_DATA_HOME")
             .env("KOJO_STATE_DIR", state_dir())
             .env("KOJO_GIT", &git_path)
             .env("KOJO_GIT_SHA", sha)
@@ -2710,4 +2732,32 @@ fn round15_init_rerun_has_no_decisions_index_diff() {
     let v = r.json();
     let diff = v["diff"].to_string();
     assert!(!diff.contains("decisionsIndex"), "{diff}");
+}
+
+/// A second worktree of an initialised repo shows no diff for repo.name: the name comes from the
+/// main checkout, not from the worktree folder.
+#[test]
+fn init_in_a_second_worktree_has_no_repo_name_diff() {
+    let d = repo_with_config(None);
+    git(d.path(), &["checkout", "-q", "staging"]);
+    let wt = tempfile::tempdir().unwrap();
+    let wt_path = wt.path().join("second-checkout");
+    git(
+        d.path(),
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "kojo/ABC-2-wt",
+            wt_path.to_str().unwrap(),
+        ],
+    );
+    let r = kojo(
+        &wt_path,
+        &["init", "--non-interactive", "--team", "ABC", "--json"],
+    );
+    let diff = r.json()["diff"].to_string();
+    assert!(!diff.contains("local/"), "{diff}");
+    assert!(!diff.contains("\"name\""), "{diff}");
 }

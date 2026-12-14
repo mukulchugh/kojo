@@ -555,14 +555,27 @@ fn push_unique(v: &mut Value, item: &str) {
     }
 }
 
+/// The folder name of the repo's main checkout. A second worktree has its own folder name, and
+/// using it would make `kojo init` there propose a different repo.name than the one committed.
+fn main_checkout_name(root: &Path) -> String {
+    let common = crate::git::git_line(
+        root,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    );
+    let main = Path::new(&common)
+        .parent()
+        .filter(|_| common.ends_with("/.git"))
+        .unwrap_or(root);
+    main.file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "repo".into())
+}
+
 /// The `kojo.json` (schemaVersion 2.0.0) that `kojo init` would write.
 pub fn propose(det: &Detection, ch: &Choices) -> Value {
     let mut cfg = starter();
     let mut notes = det.notes.clone();
-    let name = Path::new(&det.root)
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| "repo".into());
+    let name = main_checkout_name(Path::new(&det.root));
     let safe: String = name
         .chars()
         .map(|c| {

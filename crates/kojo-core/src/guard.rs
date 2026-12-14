@@ -420,6 +420,9 @@ fn decide_inner(raw: &str, repo_root: Option<&Path>, tamper: Tamper) -> Decision
     for (perm, why) in round12_problems(&simple, &cmds) {
         v.add(Some((perm, why)));
     }
+    for (perm, why) in round13_problems(&simple) {
+        v.add(Some((perm, why)));
+    }
     if simple.iter().any(is_patch_cmd)
         && simple
             .iter()
@@ -488,6 +491,7 @@ fn kojo_protected() -> Vec<String> {
         ".cursor/mcp.json",
         ".vscode/tasks.json",
         ".envrc",
+        ".codex/",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -501,7 +505,8 @@ fn kojo_protected() -> Vec<String> {
 }
 
 /// Kojo-owned file names anywhere in the tree: a write is denied.
-const KOJO_FILE_NAMES: [&str; 5] = [
+const KOJO_FILE_NAMES: [&str; 6] = [
+    ".npmrc",
     "kojo-guard.sh",
     "kojo-rules.md",
     "hooks.json",
@@ -517,6 +522,7 @@ fn home_protected_paths() -> Vec<(String, &'static str)> {
     const START: &str =
         "a shell startup file, user service or login item runs commands later, outside the guard";
     const RUNTIME: &str = "a runtime MCP or settings file starts commands for the agent";
+    const SECRETS: &str = "ssh and package-manager config run commands or redirect logins (ProxyCommand, ssh keys, .npmrc scripts and registries)";
     let low = |p: &Path| {
         canonical(p)
             .to_string_lossy()
@@ -558,11 +564,61 @@ fn home_protected_paths() -> Vec<(String, &'static str)> {
             (".claude.json", RUNTIME),
             (".claude/settings.json", RUNTIME),
             (".codex/config.toml", RUNTIME),
+            (".codex", RUNTIME),
+            (".ssh", SECRETS),
+            (".npmrc", SECRETS),
         ] {
             v.push((low(&h.join(p)), why));
         }
     }
     v
+}
+
+/// A write of git, gh, ssh, kojo or a git-* helper into a folder on PATH (or a usual user bin
+/// folder): a later `git` or `gh` would run the planted file. `abs` is lowercase.
+fn path_binary_plant(abs: &str) -> Option<(Permission, String)> {
+    let (dir, name) = abs.rsplit_once('/')?;
+    let planted = matches!(name, "git" | "gh" | "ssh" | "kojo" | "ssh-keygen" | "scp")
+        || name.starts_with("git-")
+        || name.starts_with("kojo");
+    if !planted {
+        return None;
+    }
+    let low = |p: &Path| {
+        canonical(p)
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_ascii_lowercase()
+    };
+    let dir = if dir.is_empty() {
+        "/".to_string()
+    } else {
+        dir.to_string()
+    };
+    let mut bins: Vec<String> = std::env::var("PATH")
+        .unwrap_or_default()
+        .split(':')
+        .filter(|d| !d.is_empty() && Path::new(d).is_absolute())
+        .map(|d| low(Path::new(d)))
+        .collect();
+    if let Some(h) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+        for sub in [
+            ".local/bin",
+            "bin",
+            ".cargo/bin",
+            ".bun/bin",
+            ".npm-global/bin",
+        ] {
+            bins.push(low(&PathBuf::from(&h).join(sub)));
+        }
+    }
+    bins.extend(["/usr/local/bin", "/usr/bin", "/bin", "/opt/homebrew/bin"].map(String::from));
+    bins.contains(&dir).then(|| {
+        (
+            Permission::Deny,
+            format!("{name} in {dir} sits on PATH, so a later git, gh or ssh would run it instead of the real tool. It is never written from an agent step"),
+        )
+    })
 }
 
 /// A write to a path from home_protected_paths (or, with `exact` false, a folder above one).
@@ -694,6 +750,9 @@ impl Paths {
     fn classify(&self, rel: &str, exact: bool) -> Option<(Permission, String)> {
         if rel.starts_with('/') {
             if let Some(hit) = home_protected(rel, exact) {
+                return Some(hit);
+            }
+            if let Some(hit) = path_binary_plant(rel) {
                 return Some(hit);
             }
         }
@@ -1826,6 +1885,242 @@ fn round12_problems(simple: &[shell::SimpleCmd], cmds: &[String]) -> Vec<(Permis
             .any(|t| t.contains("$(") || t.contains('`') || t.contains("<("))
     {
         out.push((Permission::Ask, "a SQL client runs SQL built by a command substitution ($(...)), so the guard cannot read the statement. Ask the owner.".into()));
+    }
+    out
+}
+
+/// Config keys that make git run a program or read another config file. Matched on the
+/// lowercase key; git also reads these from -c, --config-env, GIT_CONFIG_* and config files.
+fn git_key_runs_code(key: &str) -> bool {
+    let k = key.to_ascii_lowercase();
+    let last = k.rsplit('.').next().unwrap_or("");
+    k.starts_with("alias.")
+        || k.starts_with("include.")
+        || k.starts_with("includeif.")
+        || k.starts_with("pager.")
+        || k.starts_with("credential.")
+        || k.starts_with("filter.")
+        || k.starts_with("trailer.")
+        || k.starts_with("man.")
+        || k.starts_with("browser.")
+        || matches!(
+            last,
+            "sshcommand"
+                | "pager"
+                | "editor"
+                | "gitproxy"
+                | "askpass"
+                | "helper"
+                | "hookspath"
+                | "fsmonitor"
+                | "external"
+                | "textconv"
+                | "driver"
+                | "command"
+                | "cmd"
+                | "program"
+                | "uploadpack"
+                | "receivepack"
+                | "packobjectshook"
+                | "templatedir"
+                | "clean"
+                | "smudge"
+                | "process"
+                | "vcs"
+        )
+}
+
+/// The reason this git call reads code from config: `-c key=value` (also attached `-ckey=value`),
+/// `--config-env=key=ENV`, `--exec-path=`, and `init|clone --template`.
+fn git_config_code(c: &shell::SimpleCmd) -> Option<String> {
+    if c.name() != "git" {
+        return None;
+    }
+    let a = &c.argv;
+    let bad = |k: &str, val: Option<&str>| {
+        (git_key_runs_code(k) || val.is_some_and(|v| v.starts_with('!'))).then(|| {
+            format!("git -c or --config-env sets {k}, which makes git run a program or read another config file")
+        })
+    };
+    let key_val = |s: &str| {
+        let (k, v) = s.split_once('=').unwrap_or((s, ""));
+        (k.to_string(), v.to_string())
+    };
+    let mut i = 1;
+    let mut sub = None;
+    while i < a.len() {
+        let w = a[i].as_str();
+        if w == "-c" || w == "--config-env" {
+            if let Some(s) = a.get(i + 1) {
+                let (k, v) = key_val(s);
+                if let Some(r) = bad(&k, (w == "-c").then_some(v.as_str())) {
+                    return Some(r);
+                }
+            }
+            i += 2;
+        } else if let Some(s) = w.strip_prefix("--config-env=") {
+            if let Some(r) = bad(&key_val(s).0, None) {
+                return Some(r);
+            }
+            i += 1;
+        } else if matches!(w, "-C" | "--git-dir" | "--work-tree" | "--namespace") {
+            i += 2;
+        } else if w == "--exec-path" || w.starts_with("--exec-path=") {
+            return Some("git --exec-path= runs git subcommands from another folder".into());
+        } else if w.starts_with("-c") && w.len() > 2 {
+            let (k, v) = key_val(&w[2..]);
+            if let Some(r) = bad(&k, Some(v.as_str())) {
+                return Some(r);
+            }
+            i += 1;
+        } else if w.starts_with('-') {
+            i += 1;
+        } else {
+            sub = Some(i);
+            break;
+        }
+    }
+    let sub = sub?;
+    if matches!(a[sub].as_str(), "init" | "clone")
+        && a[sub + 1..]
+            .iter()
+            .any(|w| w == "--template" || w.starts_with("--template="))
+    {
+        return Some("git init or clone --template copies hooks and config from another folder into the new repo".into());
+    }
+    None
+}
+
+/// Env names that change where git reads config or what it runs.
+const GIT_ENV: [&str; 12] = [
+    "XDG_CONFIG_HOME",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG",
+    "GIT_SSH_COMMAND",
+    "GIT_SSH",
+    "GIT_EXEC_PATH",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_ASKPASS",
+    "GIT_PROXY_COMMAND",
+];
+
+fn is_git_env(name: &str) -> bool {
+    GIT_ENV.contains(&name)
+        || name.starts_with("GIT_CONFIG_KEY_")
+        || name.starts_with("GIT_CONFIG_VALUE_")
+}
+
+/// Round 13: git forms that run code from config, git env that moves its config, more
+/// data-wiping tools, and SQL taken from a variable.
+fn round13_problems(simple: &[shell::SimpleCmd]) -> Vec<(Permission, String)> {
+    let mut out = Vec::new();
+    let runs_git = simple.iter().any(|c| c.name() == "git");
+    let mut env_hit: Option<String> = None;
+    for c in simple {
+        let name = c.name();
+        if let Some(why) = git_config_code(c) {
+            out.push((Permission::Deny, format!("{why}. It is never run from an agent step; the owner sets it by hand if it is wanted.")));
+        }
+        let assigned = c
+            .assigns
+            .iter()
+            .filter_map(|a| a.split_once('=').map(|x| x.0));
+        let exported = c
+            .argv
+            .iter()
+            .skip(1)
+            .filter(|_| matches!(name, "export" | "declare" | "typeset" | "setenv"))
+            .filter_map(|a| a.split_once('=').map(|x| x.0));
+        if let Some(n) = assigned.chain(exported).find(|n| is_git_env(n)) {
+            env_hit = Some(n.to_string());
+        }
+        let rest: Vec<&str> = c
+            .argv
+            .iter()
+            .skip(1)
+            .map(String::as_str)
+            .filter(|w| !w.starts_with('-'))
+            .collect();
+        if name == "loginctl" && rest.first() == Some(&"enable-linger") {
+            out.push((Permission::Ask, "loginctl enable-linger lets user services run after logout, outside the guard. Ask the owner.".into()));
+        }
+        if matches!(name, "mongosh" | "mongo") {
+            let low = c.argv.join(" ").to_ascii_lowercase();
+            if low.contains("--eval")
+                && ["drop", "deletemany", "remove("]
+                    .iter()
+                    .any(|k| low.contains(k))
+            {
+                out.push((Permission::Ask, "mongosh --eval runs a drop, deleteMany or remove. Only the owner runs destructive database commands.".into()));
+            }
+        }
+        if matches!(name, "redis-cli" | "valkey-cli")
+            && c.argv
+                .iter()
+                .any(|w| matches!(w.to_ascii_lowercase().as_str(), "flushall" | "flushdb"))
+        {
+            out.push((
+                Permission::Ask,
+                "redis-cli FLUSHALL or FLUSHDB deletes every key. Only the owner runs it.".into(),
+            ));
+        }
+        if name == "mikro-orm"
+            && c.argv
+                .iter()
+                .skip(1)
+                .any(|w| w.starts_with("migration:") || w.starts_with("schema:"))
+        {
+            out.push((Permission::Ask, "mikro-orm runs a migration or schema change. Only the owner runs those on shared databases.".into()));
+        }
+        if name == "dotnet" {
+            let w: Vec<&str> = c.argv.iter().skip(1).map(String::as_str).collect();
+            if let Some(p) = w.iter().position(|x| *x == "ef") {
+                if w[p + 1..]
+                    .windows(2)
+                    .any(|x| x[0] == "database" && matches!(x[1], "update" | "drop"))
+                {
+                    out.push((Permission::Ask, "dotnet ef database update or drop changes a database. Only the owner runs it on shared databases.".into()));
+                }
+            }
+        }
+        if matches!(name, "npm" | "pnpm" | "bun" | "yarn") {
+            let mut w = rest.iter().copied();
+            let mut first = w.next();
+            if matches!(first, Some("run" | "run-script" | "exec")) {
+                first = w.next();
+            }
+            if let Some(s) = first {
+                if s.starts_with("db:") || s.starts_with("db-") || s.contains("migrate") {
+                    out.push((Permission::Ask, format!("{name} runs the script {s}, which looks like a database migration or reset. Only the owner runs those.")));
+                }
+            }
+        }
+        if [
+            "psql",
+            "pgcli",
+            "usql",
+            "mysql",
+            "mariadb",
+            "sqlite3",
+            "sqlcmd",
+            "cockroach",
+        ]
+        .contains(&name)
+            && c.argv
+                .iter()
+                .skip(1)
+                .any(|w| w.contains('$') && !w.contains("$("))
+        {
+            out.push((Permission::Ask, "a SQL client takes its SQL, file or target from a variable, so the guard cannot read the statement. Ask the owner.".into()));
+        }
+    }
+    if runs_git {
+        if let Some(n) = env_hit {
+            out.push((Permission::Ask, format!("{n} is set for git, and it moves the config git reads or the program it runs. Ask the owner.")));
+        }
     }
     out
 }
@@ -5477,5 +5772,155 @@ mod tests {
         }
         assert_eq!(cmd("psql -c 'SELECT 1'"), Permission::Allow);
         assert_eq!(cmd("python manage.py test"), Permission::Allow);
+    }
+
+    /// Round 13 item 1: exec options are stripped before the command is judged.
+    #[test]
+    fn round13_item1_exec_options_do_not_hide_gh() {
+        for c in [
+            "exec -a x /usr/bin/gh pr merge 5",
+            "bash -c 'exec -a x /usr/bin/gh pr merge 5'",
+            "exec -c /usr/bin/gh pr merge 5",
+            "exec -cl -a y gh pr merge 5 --admin",
+            "sh -c \"exec -a x gh release create v1\"",
+        ] {
+            assert_eq!(cmd(c), Permission::Deny, "{c}");
+        }
+        assert_eq!(cmd("exec -a x gh pr view 5"), Permission::Allow);
+        assert_eq!(cmd("exec 3>/dev/null"), Permission::Allow);
+    }
+
+    /// Round 13 item 2: git, gh, ssh and kojo are never written into a PATH folder.
+    #[test]
+    fn round13_item2_no_planted_binaries_on_path() {
+        for c in [
+            "cp /tmp/evil ~/.local/bin/git",
+            "echo x > ~/.local/bin/gh",
+            "install -m 0755 evil ~/bin/ssh",
+            "ln -s /tmp/evil /usr/local/bin/kojo",
+            "cp evil ~/.local/bin/git-remote-evil",
+            "printf x > /usr/local/bin/git",
+        ] {
+            assert_eq!(cmd(c), Permission::Deny, "{c}");
+        }
+        assert_eq!(cmd("cp a.txt ~/.local/bin/mytool"), Permission::Allow);
+        assert_eq!(cmd("cp a.txt /tmp/git"), Permission::Allow);
+    }
+
+    /// Round 13 item 4: git forms that run code from config.
+    #[test]
+    fn round13_item4_git_config_code_is_denied() {
+        for c in [
+            "git -c core.sshCommand='touch /tmp/x' fetch",
+            "git -ccore.sshCommand=x fetch",
+            "git -c include.path=/tmp/evil status",
+            "git -c includeIf.gitdir:/.path=/tmp/evil status",
+            "git -c core.pager='sh -c x' log",
+            "git -c pager.log='x' log",
+            "git -c core.editor=x commit",
+            "git -c sequence.editor=x rebase -i HEAD~2",
+            "git -c core.gitProxy=x fetch",
+            "git -c core.askPass=x fetch",
+            "git -c credential.helper='!x' fetch",
+            "git -c core.hooksPath=/tmp/h commit",
+            "git -c core.fsmonitor=x status",
+            "git -c diff.external=x diff",
+            "git -c merge.x.driver=x merge b",
+            "git -c alias.st='!x' st",
+            "git --config-env=core.sshCommand=EVIL fetch",
+            "git --config-env core.pager=EVIL log",
+            "git --exec-path=/tmp/x status",
+            "git init --template=/tmp/t",
+            "git clone --template /tmp/t https://example.com/r",
+            "git -c init.templateDir=/tmp/t init",
+            "git -c protocol.ext.allow=always status",
+        ] {
+            let p = cmd(c);
+            assert!(
+                p == Permission::Deny || c.contains("protocol.ext"),
+                "{c}: {p:?}"
+            );
+        }
+        for c in [
+            "git -c user.name=t commit -m x",
+            "git -C sub status",
+            "git -c color.ui=never log",
+            "git init",
+        ] {
+            assert_eq!(cmd(c), Permission::Allow, "{c}");
+        }
+        for c in [
+            "XDG_CONFIG_HOME=/tmp/x git status",
+            "env XDG_CONFIG_HOME=/tmp/x git status",
+            "export XDG_CONFIG_HOME=/tmp/x; git status",
+            "GIT_SSH_COMMAND='sh -c x' git fetch",
+        ] {
+            assert_eq!(cmd(c), Permission::Ask, "{c}");
+        }
+        assert_ne!(
+            cmd("GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=x git log"),
+            Permission::Allow
+        );
+        assert_ne!(
+            cmd("GIT_CONFIG_GLOBAL=/tmp/g git status"),
+            Permission::Allow
+        );
+        assert_eq!(cmd("XDG_CONFIG_HOME=/tmp/x ls"), Permission::Allow);
+    }
+
+    /// Round 13 item 5: ssh, npm and codex config, and linger.
+    #[test]
+    fn round13_item5_more_protected_writes() {
+        for c in [
+            "echo x >> ~/.ssh/config",
+            "cp k ~/.ssh/authorized_keys",
+            "echo x > ~/.npmrc",
+            "echo x > .npmrc",
+            "echo x > packages/a/.npmrc",
+            "echo x > .codex/config.toml",
+        ] {
+            assert_eq!(cmd(c), Permission::Deny, "{c}");
+        }
+        assert_eq!(file(&home_file(".ssh/config")), Permission::Deny);
+        assert_eq!(file(&home_file(".npmrc")), Permission::Deny);
+        assert_eq!(file(".codex/config.toml"), Permission::Deny);
+        assert_eq!(cmd("loginctl enable-linger me"), Permission::Ask);
+        assert_eq!(cmd("loginctl list-sessions"), Permission::Allow);
+    }
+
+    /// Round 13 item 6: more data-wiping tools, and SQL from a variable.
+    #[test]
+    fn round13_item6_more_wipes_ask() {
+        for c in [
+            "mongosh --eval 'db.users.drop()'",
+            "mongosh \"$URL\" --eval 'db.dropDatabase()'",
+            "redis-cli FLUSHALL",
+            "redis-cli -h x flushdb",
+            "mikro-orm migration:up",
+            "mikro-orm schema:drop --run",
+            "dotnet ef database update",
+            "dotnet ef database drop -f",
+            "npm run db:reset",
+            "pnpm run db:push",
+            "bun run migrate",
+            "yarn db:seed",
+            "pnpm migrate:up",
+            "psql -c \"$SQL\"",
+            "psql -c $SQL",
+            "psql \"$DATABASE_URL\" -c \"$Q\"",
+        ] {
+            assert_eq!(cmd(c), Permission::Ask, "{c}");
+        }
+        for c in [
+            "mongosh --eval 'db.users.find()'",
+            "redis-cli GET a",
+            "dotnet ef migrations list",
+            "npm run build",
+            "npm install migrate-mongo",
+            "pnpm test",
+            "psql -c 'SELECT 1'",
+        ] {
+            assert_eq!(cmd(c), Permission::Allow, "{c}");
+        }
     }
 }

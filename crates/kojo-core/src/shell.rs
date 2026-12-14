@@ -387,9 +387,9 @@ fn parse_into(src: &str, depth: usize, out: &mut Vec<SimpleCmd>) {
     }
 }
 
-const RESERVED: [&str; 16] = [
+const RESERVED: [&str; 15] = [
     "!", "{", "}", "if", "then", "else", "elif", "fi", "do", "done", "while", "until", "time",
-    "exec", "builtin", "coproc",
+    "builtin", "coproc",
 ];
 const SHELLS: [&str; 9] = [
     "sh", "bash", "zsh", "dash", "ksh", "ash", "mksh", "fish", "busybox",
@@ -427,6 +427,8 @@ fn wrapper_skip(name: &str, rest: &[String]) -> Option<usize> {
         ],
         "stdbuf" => &["-i", "-o", "-e"],
         "ionice" => &["-c", "-n", "-p"],
+        // exec [-cl] [-a NAME] command: -a takes a name; the command is what runs.
+        "exec" => &["-a"],
         "command" | "nohup" | "setsid" | "unbuffer" | "caffeinate" | "watch" | "chronic" => &[],
         _ => return None,
     };

@@ -1420,6 +1420,24 @@ fn tree_targets(c: &shell::SimpleCmd) -> Vec<String> {
 }
 
 /// Index of git's subcommand in argv[1..]: the first word after the global options.
+/// `kill` argv that names a pid of 0 or below (round 30, M1), after any signal flag or `--`.
+fn kill_hits_group(argv: &[String]) -> bool {
+    let a: Vec<&str> = argv.iter().skip(1).map(String::as_str).collect();
+    let mut i = 0;
+    match a.first().copied() {
+        Some("-l" | "-L" | "--list" | "--table") => return false,
+        Some("-s" | "-n" | "--signal") => i = 2,
+        Some("--") => {}
+        Some(f) if f.starts_with('-') && f.parse::<i64>().is_err() => i = 1,
+        Some(f) if f.starts_with('-') && i == 0 && a.len() > 1 => i = 1, // kill -9 <pids>
+        _ => {}
+    }
+    a.iter()
+        .skip(i)
+        .filter(|x| **x != "--")
+        .any(|x| x.parse::<i64>().is_ok_and(|n| n <= 0))
+}
+
 pub(crate) fn git_sub_index(rest: &[&str]) -> usize {
     let mut i = 0;
     while i < rest.len() && rest[i].starts_with('-') {
@@ -3468,6 +3486,24 @@ fn structured(cmd: &str, paths: &Paths, v: &mut Verdicts) {
                 format!("{why}. Run the command directly."),
             )));
         }
+        // Round 30 (M1): kill aimed at a process group or every process (pid 0 or below).
+        if name == "kill" && kill_hits_group(&c.argv) {
+            v.add(Some((
+                Permission::Deny,
+                "kill with a pid of 0 or below signals a whole process group or every process (the guard's own included); name the pids".into(),
+            )));
+        }
+        // Round 30 (low): xargs feeding git merge, pull or rebase hides what is merged.
+        if fed_by_xargs && name == "git" {
+            let rest: Vec<&str> = c.argv[1..].iter().map(String::as_str).collect();
+            let sub = rest.get(git_sub_index(&rest)).copied().unwrap_or_default();
+            if matches!(sub, "merge" | "pull" | "rebase") {
+                v.add(Some((
+                    Permission::Deny,
+                    format!("xargs git {sub} hides what is merged; name the commit"),
+                )));
+            }
+        }
         for chk in [
             shell::host_write_problem(&c),
             shell::base_problem(&c),
@@ -4245,6 +4281,34 @@ mod tests {
 
     /// Round 29: the "branches come from origin/staging" rule holds inside sh -c, bash -c,
     /// ( ), { } and eval too.
+    #[test]
+    fn kill_of_a_group_or_every_process_is_denied() {
+        for c in [
+            "kill -9 -1",
+            "kill -- -1",
+            "kill 0",
+            "kill -s KILL -- -5",
+            "kill -KILL 0",
+            "kill -TERM -- 0",
+        ] {
+            assert_eq!(cmd(c), Permission::Deny, "{c}");
+        }
+        for c in ["kill -9 123", "kill 4242", "kill -l"] {
+            assert_ne!(cmd(c), Permission::Deny, "{c}");
+        }
+    }
+
+    #[test]
+    fn xargs_git_merge_pull_or_rebase_is_denied() {
+        for c in [
+            "echo x | xargs git merge",
+            "echo x | xargs git pull origin",
+            "echo x | xargs git rebase",
+        ] {
+            assert_eq!(cmd(c), Permission::Deny, "{c}");
+        }
+    }
+
     #[test]
     fn main_merge_rule_applies_inside_wrappers() {
         for c in [

@@ -95,6 +95,19 @@ Or in Claude Code, from the marketplace: `/plugin marketplace add <owner>/kojo`,
 - **Parallel and put-off checks:** a step marker counts only with an agent process that is an ancestor of the checking hook. Put-off leftover checks live in the signed record, not in a file. A process under the agent of a step still in flight is that step's, not a leftover.
 - **Main-branch merges:** the "branches come from origin/staging" rule also holds inside `sh -c`, `bash -c`, `( )`, `{ }` and `eval`.
 
+**Round 30 changes.**
+- **Every worktree is guarded:** each step records every other worktree's protected files and checked-out commit. A protected file changed there is copied to quarantine and put back in that worktree's files only (never its branch or index). A move to a commit that changes protected paths (checkout, reset --hard) is held: every step is refused until the owner's reset.
+- **New worktrees get the guard:** a worktree added in a step is wired like `kojo init` would. If that fails, every step is refused and the message names the worktree.
+- **Only origin staging is the owner's:** a commit counts as incoming only when origin staging holds it. Any other new commit that changes protected paths (a merge of a fetched commit, a pull from another branch) is not accepted: the record keeps the old branch and HEAD, so the next step (a `git stash` too) is refused.
+- **Pushes:** a `git push` whose commits since origin staging change protected paths is refused.
+- **Restores are read back:** a put-back file that does not read as the saved copy is reported as a failure.
+- **Kill and xargs:** `kill` with a pid of 0 or below (after a signal or `--` too) is denied, and so is xargs feeding `git merge`, `pull` or `rebase`.
+- **Owner links at any depth** inside a protected root are recorded.
+- **Step markers need a signed snapshot:** a step counts as in flight only when its signed before snapshot carries its marker, it did not ask the owner, and it is newer than the last after-check. A declined ask or a hand-written marker never turns the leftover check off.
+- **No reset inside a step:** `kojo guard reset` run under the agent of a step in flight (a script with a pty) is refused with a FIX line naming the step. The owner's own terminal is never under the agent, and the refusal ends after 30 minutes. A reset keeps each in-flight step's snapshot, so its after-check still puts things back.
+- **Moved owner links:** the message says how to keep the new link.
+- **git log and git diff with `--output`** count as writes when aimed at another managed repo.
+
 ## Quickstart
 
 1. **Fork or clone** this repository for your team's factory configuration.

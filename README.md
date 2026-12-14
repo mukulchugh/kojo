@@ -49,6 +49,12 @@ Or in Claude Code, from the marketplace: `/plugin marketplace add <owner>/kojo`,
 - **Folder links:** a file under your own folder link is resolved once, and refused when the link now leads somewhere else.
 - **Doctor:** `kojo doctor` warns `guard not started` in a wired repo with no record (FIX: `kojo guard reset --repo .`).
 
+**Round 26 changes.**
+- **Worktree base:** a new worktree trusts only the origin/staging commit the guard read itself with ls-remote (or the one in the main checkout's signed record), never the local `refs/remotes/origin/staging`, which a step can move with update-ref. It also does not start while the main checkout has changes since its last checked step.
+- **Pushes:** a commit counts as already on the remote only when ls-remote showed it before the step. A step that only moves a local tracking ref is not reported as "reached a remote".
+- **Folder links in the repo:** a `.claude` or `.cursor` swapped for a link is a change. The guard removes the link (never its target), puts the real folder back with the saved files, and never writes through it. Every restore is refused when its folder resolves outside the repo (repo files) or home (home files) at write time; your own recorded home links keep working.
+- **kill:** only `kill` or `pkill` aimed at the listed pids runs without an ask. A negative pid, `-1`, an unlisted pid after `--`, `-0` or `-STOP`, and `pkill -v` or `--inverse` all ask. `/bin/kill` and `builtin kill` follow the same rules.
+
 ## Quickstart
 
 1. **Fork or clone** this repository for your team's factory configuration.

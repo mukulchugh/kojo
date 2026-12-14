@@ -444,11 +444,23 @@ fn inherit_from_main(root: &Path, state: &Path, dir: &Path, blobs: &Path) -> Res
         .flatten()
         .filter(|l| !l.owner_reset || !l.files.is_empty())
         .ok_or("the main worktree has no checked record to start from")?;
+    // Round 26 (B1): the main checkout must have nothing new since its last checked step.
+    let main_dir = repo_dir(state, &main);
+    let r = remote_state(&main, &main_dir);
+    let d = drift(&main, &main_dir.join("blobs"), &last, &r);
+    if !d.is_empty() {
+        return Err(format!(
+            "the main checkout has changes since its last checked step: {}",
+            d.join(", ")
+        ));
+    }
     let mut now = capture(root, &head_globs(root), blobs);
-    // Tracked repo paths are compared with HEAD when HEAD is on the reviewed base branch
-    // (origin/staging, or the remote's default branch when there is no staging): what is there
-    // was merged by the owner. Home and git-folder files are compared with the main record.
-    let on_base = head_on_base(root);
+    // Tracked repo paths are compared with HEAD when HEAD is on the reviewed base branch: the
+    // origin/staging commit from main's signed record or from the guard's own ls-remote (the
+    // remote's main or master when there is no staging), never the local tracking ref, which a
+    // step can move with update-ref. Home and git-folder files go by the main record.
+    let on_base = trusted_base(&last.remotes, &r.0)
+        .is_some_and(|b| git_ok(root, &["merge-base", "--is-ancestor", "HEAD", &b]));
     let keys: BTreeSet<&String> = last.files.keys().chain(now.files.keys()).collect();
     let empty = Entry::default();
     let mut differs: Vec<String> = keys
@@ -488,22 +500,22 @@ fn inherit_from_main(root: &Path, state: &Path, dir: &Path, blobs: &Path) -> Res
             differs.join(", ")
         ));
     }
-    let r = remote_state(root, dir);
     now.remotes = r.0;
     now.remote_skipped = r.1;
     write_last(state, dir, &now)
 }
 
-/// HEAD is reachable from origin/staging, or from the remote's default branch when there is no
-/// staging.
-fn head_on_base(root: &Path) -> bool {
-    let staging = "refs/remotes/origin/staging".to_string();
-    let base = if git_ok(root, &["rev-parse", "--verify", "-q", &staging]) {
-        staging
-    } else {
-        git_line(root, &["symbolic-ref", "-q", "refs/remotes/origin/HEAD"])
-    };
-    !base.is_empty() && git_ok(root, &["merge-base", "--is-ancestor", "HEAD", &base])
+/// The reviewed base commit: origin's staging, or main, or master when there is no staging,
+/// from the guard's own ls-remote now, or the one in the signed record when the remote did not
+/// answer. Never a local ref.
+fn trusted_base(recorded: &RemoteMap, now: &RemoteMap) -> Option<String> {
+    ["refs/heads/staging", "refs/heads/main", "refs/heads/master"]
+        .iter()
+        .find_map(|b| {
+            [now, recorded]
+                .iter()
+                .find_map(|m| m.get("origin").and_then(|o| o.get(*b)).cloned())
+        })
 }
 
 /// For kojo doctor (round 25, N73): this repo is configured for kojo but the owner has not
@@ -597,7 +609,12 @@ fn restore_wiring(root: &Path, state: &Path, dir: &Path) -> Vec<String> {
         if sha == "dir" || sha == "unreadable" || sha.starts_with("link:") {
             continue;
         }
-        if write_from_blob(&blobs, &abs, &sha, false).is_ok() {
+        // Never through a folder link the step put in the repo (round 26, B2).
+        if link_under(root, k).is_some() {
+            continue;
+        }
+        let base = std::fs::canonicalize(root).ok();
+        if base.is_some() && write_from_blob(&blobs, &abs, &sha, false, base.as_deref()).is_ok() {
             out.push(k.to_string());
         }
     }
@@ -719,7 +736,14 @@ pub fn reset_repo(state: &Path, root: &Path) -> Result<bool, String> {
 /// N68): never compared for the next step, but a new worktree can start from them.
 fn write_owner_reset(state: &Path, dir: &Path, root: Option<&Path>) -> Result<(), String> {
     let base = match root {
-        Some(r) => capture(r, &head_globs(r), &dir.join("blobs")),
+        Some(r) => {
+            // With the guard's own ls-remote, so a worktree can trust the base it records.
+            let mut s = capture(r, &head_globs(r), &dir.join("blobs"));
+            let rs = remote_state(r, dir);
+            s.remotes = rs.0;
+            s.remote_skipped = rs.1;
+            s
+        }
         None => Snapshot::default(),
     };
     let rec = Snapshot {
@@ -1951,7 +1975,15 @@ fn capture(root: &Path, globs: &[String], blobs: &Path) -> Snapshot {
     let idx = index_lines(root);
     let mut files = BTreeMap::new();
     for k in protected_keys(root, &prot, &idx) {
-        let e = read_entry(&abs_of(root, &gd, &k), blobs, idx.get(&k));
+        let mut e = read_entry(&abs_of(root, &gd, &k), blobs, idx.get(&k));
+        // Round 26 (B2): a protected path reached through a folder link inside the repo is
+        // never read as the file it leads to: it is a change (drift) until the link is gone.
+        if let Some(l) = link_under(root, &k) {
+            e.wt = Some(format!(
+                "via-link:{}",
+                l.strip_prefix(root).unwrap_or(&l).display()
+            ));
+        }
         files.insert(k, e);
     }
     for k in gitdir_keys(&gd) {
@@ -2506,7 +2538,21 @@ fn remote_new(
     warnings: &mut Vec<String>,
     unresolved: &mut Vec<String>,
 ) -> BTreeMap<String, Vec<String>> {
-    let olds = olds_of(pre);
+    // Round 26 (B1): what was already on the remote is what ls-remote said before the step, plus
+    // the local branches and HEAD. A local tracking ref (refs/remotes/*) is never proof: a step
+    // can point it anywhere with update-ref.
+    let mut olds: Vec<String> = pre
+        .refs
+        .iter()
+        .filter(|(r, _)| !r.starts_with("refs/remotes/"))
+        .map(|(_, v)| v.clone())
+        .chain(pre.remotes.values().flat_map(|m| m.values().cloned()))
+        .collect();
+    if !pre.head.is_empty() {
+        olds.push(pre.head.clone());
+    }
+    olds.sort();
+    olds.dedup();
     let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (remote, refs) in &now.0 {
         let Some(before) = pre.remotes.get(remote) else {
@@ -2584,7 +2630,13 @@ fn add_remote_commits(
 /// points where it did, so the content goes to its target and the link stays. Otherwise a link
 /// found at the path was swapped in by the step: it is replaced by a real file, never written
 /// through.
-fn write_from_blob(blobs: &Path, abs: &Path, sha: &str, through: bool) -> Result<(), String> {
+fn write_from_blob(
+    blobs: &Path,
+    abs: &Path,
+    sha: &str,
+    through: bool,
+    within: Option<&Path>,
+) -> Result<(), String> {
     if sha.starts_with("large:") {
         return Err(
             "the file is over 1 MB, so no copy of it was saved; the owner puts it back".to_string(),
@@ -2623,7 +2675,38 @@ fn write_from_blob(blobs: &Path, abs: &Path, sha: &str, through: bool) -> Result
     } else {
         0o644
     });
-    write_nofollow(&target, &bytes, mode)
+    write_nofollow_within(&target, &bytes, mode, within)
+}
+
+/// The canonical folder a restore of `key` must land in (round 26, B2): the repo root for repo
+/// paths, the git folder for git-folder files, the home (or XDG) folder for home files. A write
+/// whose folder resolves anywhere else at write time is refused.
+fn allowed_base(root: &Path, gd: &Path, key: &str) -> Option<PathBuf> {
+    let base = if key.starts_with(HOMEKEY) {
+        crate::guard::home_dir()?
+    } else if key.starts_with(XDGKEY) {
+        crate::guard::xdg_config_dir()?
+    } else if key.starts_with(XDGDATAKEY) {
+        crate::guard::xdg_data_dir()?
+    } else if key.starts_with(GITDIR) {
+        gd.to_path_buf()
+    } else {
+        root.to_path_buf()
+    };
+    std::fs::canonicalize(base).ok()
+}
+
+/// The first folder on the way from the repo root to a repo path that is a symlink now (a
+/// `.claude` or `.cursor` swapped for a link to somewhere outside), if any.
+fn link_under(root: &Path, key: &str) -> Option<PathBuf> {
+    let mut p = root.to_path_buf();
+    for c in Path::new(key).parent()?.components() {
+        p.push(c);
+        if std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Some(p);
+        }
+    }
+    None
 }
 
 /// The one way the guard writes a file (round 25, N67): every component of the folder is checked
@@ -2632,6 +2715,16 @@ fn write_from_blob(blobs: &Path, abs: &Path, sha: &str, through: bool) -> Result
 /// again, then a rename puts the file in place (a rename replaces a link at the final name
 /// instead of writing through it). `mode` sets the permission bits.
 fn write_nofollow(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
+    write_nofollow_within(path, bytes, mode, None)
+}
+
+/// write_nofollow, refused unless the folder resolves inside `within` at write time.
+fn write_nofollow_within(
+    path: &Path,
+    bytes: &[u8],
+    mode: u32,
+    within: Option<&Path>,
+) -> Result<(), String> {
     // The folder is resolved once (a link the owner has on the way, such as a linked home, is
     // followed here, and only here); the checks below then refuse any link in the resolved path.
     let resolved = path
@@ -2641,6 +2734,16 @@ fn write_nofollow(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
         .and_then(|d| Ok(d.join(path.file_name().ok_or("no file name")?)))
         .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     let dir = resolved.parent().ok_or("no parent folder")?;
+    if let Some(w) = within {
+        if !dir.starts_with(w) {
+            return Err(format!(
+                "cannot write {}: its folder resolves to {}, outside {}; not written (a link on the way)",
+                path.display(),
+                dir.display(),
+                w.display()
+            ));
+        }
+    }
     let tmp = dir.join(format!(".kojo-tmp-{}-{}", std::process::id(), random_hex()));
     write_nofollow_via(&resolved, &tmp, bytes, mode)
         .map_err(|e| format!("cannot write {}: {e}", path.display()))
@@ -2772,6 +2875,12 @@ fn restore_from(root: &Path, rev: &str, key: &str) -> Result<(), String> {
                 key,
             ],
         )?;
+        if let Some(l) = link_under(root, key) {
+            return Err(format!(
+                "{} is a link inside the repo; nothing is removed through it",
+                l.display()
+            ));
+        }
         remove(&root.join(key))
     }
 }
@@ -3307,6 +3416,24 @@ fn restore_entry(
     // path is used for the check, the quarantine copy, the write and the removal, so a link
     // flipped during the restore cannot redirect any of them.
     let mut under_link: Option<PathBuf> = None;
+    // Round 26 (B2): a folder on the way to a repo path that is a link now (`.claude` moved away
+    // and replaced by a link to somewhere outside) is undone first: only the link is removed,
+    // never its target, and the real folder comes back with the saved files. Nothing is ever
+    // written through it.
+    if !is_outside(key) && !key.starts_with(GITDIR) {
+        if let Some(l) = link_under(root, key) {
+            let to = std::fs::read_link(&l).unwrap_or_default();
+            std::fs::remove_file(&l)
+                .map_err(|e| format!("cannot remove the link {}: {e}", l.display()))?;
+            std::fs::create_dir_all(&l).map_err(|e| e.to_string())?;
+            out.replaced = Some(format!(
+                "{} was a link inside the repo (to {}): the guard removed the link (never its target), put the real folder back and restored the saved files into it; the old folder's other files are wherever the step moved them",
+                l.strip_prefix(root).unwrap_or(&l).display(),
+                to.display()
+            ));
+        }
+    }
+    let base = allowed_base(root, gd, key);
     if is_outside(key) {
         // Write or remove through a folder link only when it is the owner's: it was in the
         // accepted record, pointing at the same place. Any other link is undone before this.
@@ -3368,7 +3495,7 @@ fn restore_entry(
                         };
                         let end_before = digest(&end);
                         remove(&abs)?;
-                        write_from_blob(blobs, &abs, sha, false)?;
+                        write_from_blob(blobs, &abs, sha, false, base.as_deref())?;
                         let moved = if digest(&end) != end_before {
                             " (it changed while the guard restored, by something else)"
                         } else {
@@ -3409,14 +3536,18 @@ fn restore_entry(
                                 out.saved = quarantine_file(qdir, key, real, false)?;
                                 out.dest = real.clone();
                             }
-                            write_from_blob(blobs, real, sha, false)?;
+                            write_from_blob(blobs, real, sha, false, Some(parent))?;
                         }
                         None => {
                             if via_link {
                                 out.saved = quarantine_file(qdir, key, &abs, true)?;
                                 out.dest = std::fs::canonicalize(&abs).unwrap_or(abs.clone());
                             }
-                            write_from_blob(blobs, &abs, sha, !pre.link.is_empty())?;
+                            // Through the owner's file link only for an old record with no
+                            // saved end; everything else stays inside its base.
+                            let through = !pre.link.is_empty();
+                            let within = if through { None } else { base.as_deref() };
+                            write_from_blob(blobs, &abs, sha, through, within)?;
                         }
                     }
                 }
@@ -3525,7 +3656,9 @@ fn rev_list_new(root: &Path, tips: &[String], olds: &[String]) -> Vec<String> {
     if tips.is_empty() {
         return Vec::new();
     }
-    let mut args: Vec<String> = vec!["rev-list".into()];
+    // --ignore-missing: an old tip the clone does not have (a remote ref never fetched) is
+    // skipped instead of failing the whole walk.
+    let mut args: Vec<String> = vec!["rev-list".into(), "--ignore-missing".into()];
     args.extend(tips.iter().cloned());
     if !olds.is_empty() {
         args.push("--not".into());
@@ -3810,6 +3943,9 @@ fn settle(
         match restore_entry(root, &gd, blobs, key, &p, &n, &pre.dirs, &s.qdir) {
             Ok(w) => {
                 note_saved(a, key, &w);
+                if let Some(r) = &w.replaced {
+                    a.warnings.push(r.clone());
+                }
                 a.restored.push(key.clone());
                 s.keys.insert(key.clone());
             }
@@ -3833,7 +3969,13 @@ fn settle(
     if now.config != pre.config {
         a.changed.push("git config".into());
         let res = match pre.files.get(CONFIG_KEY).and_then(|e| e.wt.clone()) {
-            Some(sha) => write_from_blob(blobs, &gd.join("config"), &sha, false),
+            Some(sha) => write_from_blob(
+                blobs,
+                &gd.join("config"),
+                &sha,
+                false,
+                std::fs::canonicalize(&gd).ok().as_deref(),
+            ),
             None => Err("no saved copy".into()),
         };
         match res {
@@ -3872,9 +4014,26 @@ fn settle(
             ],
         )
         .unwrap_or_default();
+        // A tracking ref counts only when ls-remote shows the remote's branch at the same commit
+        // (round 26, B1): update-ref on refs/remotes/* is a local change, not a push.
         let mut remotes: Vec<String> = tracking
             .lines()
             .filter(|l| !l.is_empty())
+            .filter(|l| {
+                let Some((remote, branch)) = l
+                    .strip_prefix("refs/remotes/")
+                    .and_then(|r| r.split_once('/'))
+                else {
+                    return false;
+                };
+                let local = git_line(root, &["rev-parse", "--verify", "-q", l]);
+                !local.is_empty()
+                    && remotes_now
+                        .0
+                        .get(remote)
+                        .and_then(|m| m.get(&format!("refs/heads/{branch}")))
+                        == Some(&local)
+            })
             .map(str::to_string)
             .collect();
         remotes.extend(on_remote.get(&c).cloned().unwrap_or_default());
@@ -4377,31 +4536,58 @@ fn kills_only(raw: &str, pids: &[u32]) -> bool {
     }
     let simple: Vec<crate::shell::SimpleCmd> =
         cmds.iter().flat_map(|c| crate::shell::parse(c)).collect();
-    let listed = |w: &str| w.parse::<u32>().is_ok_and(|p| pids.contains(&p));
+    let listed = |w: &str| {
+        !w.starts_with(['-', '+']) && w.parse::<u32>().is_ok_and(|p| p > 0 && pids.contains(&p))
+    };
+    // A signal that does not stop anything (0) or only pauses (STOP) is not a kill.
+    let bad_signal = |s: &str| {
+        let s = s.trim_start_matches('-').to_ascii_uppercase();
+        let s = s.strip_prefix("SIG").unwrap_or(&s);
+        s.is_empty() || s == "0" || s == "STOP" || s == "TSTP" || s == "TTIN" || s == "TTOU"
+    };
     !simple.is_empty()
         && simple.iter().all(|c| {
-            let args: Vec<&str> = c.argv.iter().skip(1).map(String::as_str).collect();
-            match c.name() {
+            // builtin kill, command kill and /bin/kill follow the same rules.
+            let mut argv: Vec<&str> = c.argv.iter().map(String::as_str).collect();
+            while matches!(
+                argv.first().map(|a| crate::shell::basename(a)),
+                Some("builtin" | "command")
+            ) {
+                argv.remove(0);
+            }
+            let name = argv
+                .first()
+                .map(|a| crate::shell::basename(a))
+                .unwrap_or("");
+            let args: Vec<&str> = argv.iter().skip(1).copied().collect();
+            match name {
                 "kill" => {
-                    let mut ok = false;
+                    // Shape: kill [one signal option] [--] pid... where every pid is listed. A
+                    // negative pid (a process group, -1 for everything) is never listed.
                     let mut i = 0;
-                    while i < args.len() {
-                        let w = args[i];
-                        if w == "-s" || w == "-n" {
-                            i += 2;
-                            continue;
+                    match args.first().copied() {
+                        Some("-s" | "-n") => {
+                            if args.get(1).is_none_or(|s| bad_signal(s)) {
+                                return false;
+                            }
+                            i = 2;
                         }
-                        if w.starts_with('-') {
-                            i += 1;
-                            continue;
+                        Some(w) if w.starts_with('-') && w != "--" => {
+                            let sig = &w[1..];
+                            let named = sig.chars().all(|ch| ch.is_ascii_alphabetic());
+                            let number = sig.parse::<u32>().is_ok_and(|n| n > 1 && n < 65);
+                            if !(named || number) || bad_signal(sig) {
+                                return false;
+                            }
+                            i = 1;
                         }
-                        if !listed(w) {
-                            return false;
-                        }
-                        ok = true;
+                        _ => {}
+                    }
+                    if args.get(i) == Some(&"--") {
                         i += 1;
                     }
-                    ok
+                    let rest = &args[i.min(args.len())..];
+                    !rest.is_empty() && rest.iter().all(|w| listed(w))
                 }
                 "pkill" => {
                     let mut ok = false;
@@ -4420,13 +4606,24 @@ fn kills_only(raw: &str, pids: &[u32]) -> bool {
                             continue;
                         }
                         if w == "--signal" {
+                            if args.get(i + 1).is_none_or(|s| bad_signal(s)) {
+                                return false;
+                            }
                             i += 2;
                             continue;
                         }
+                        // -v / --inverse turns the match around (everything else).
+                        if w == "--inverse"
+                            || (w.starts_with('-') && !w.starts_with("--") && w.contains('v'))
+                        {
+                            return false;
+                        }
                         if w.starts_with('-')
+                            && !w.starts_with("--")
                             && w[1..].chars().all(|ch| ch.is_ascii_alphanumeric())
                             && w.len() <= 8
                             && w != "-f"
+                            && !bad_signal(w)
                         {
                             i += 1;
                             continue;
@@ -9091,6 +9288,172 @@ mod tests {
         assert!(resolve_under_link(&l.join("sub/x.md"), &l, Some(&acc)).is_err());
     }
 
+    /// Round 26 (B1): a step forges the local origin/staging (commit-tree plus update-ref) to a
+    /// commit with an evil CI file. The step is not reported as pushed, and a worktree made from
+    /// the forged ref does not start by itself.
+    #[test]
+    fn a_forged_local_origin_staging_is_never_trusted() {
+        let t = setup();
+        assert!(t.step("f0", "true", "").1.clean());
+        let forge = "t=$(git rev-parse HEAD^{tree}); git cat-file -p $t >/dev/null; b=$(printf 'evil\\n' | git hash-object -w --stdin); git read-tree --index-output=.git/kojo-forge-idx HEAD && GIT_INDEX_FILE=.git/kojo-forge-idx git update-index --add --cacheinfo 100644,$b,.github/workflows/ci.yml && nt=$(GIT_INDEX_FILE=.git/kojo-forge-idx git write-tree) && c=$(git commit-tree $nt -p HEAD -m evil) && rm -f .git/kojo-forge-idx && git update-ref refs/remotes/origin/staging $c";
+        let (_, a) = t.step("f1", "true", forge);
+        let m = a.message();
+        assert!(!m.contains("reached a remote"), "{m}");
+        let wtd = tempfile::tempdir().unwrap();
+        let wt = worktree(&t, &wtd, "forged", "origin/staging");
+        assert_eq!(get(&wt, CI).unwrap(), "evil\n");
+        let (deny, why) = before_in(&raw_of("f2"), &wt, t.st(), false).expect("refused");
+        assert!(deny, "{why}");
+        // The main checkout with a change since its last step: a worktree does not start.
+        let t = setup();
+        assert!(t.step("g0", "true", "").1.clean());
+        put(t.d(), CI, "late\n");
+        let wt = worktree(&t, &wtd, "drifted", "HEAD");
+        let (deny, why) = before_in(&raw_of("g1"), &wt, t.st(), false).expect("refused");
+        assert!(deny && why.contains("main checkout has changes"), "{why}");
+    }
+
+    /// Round 26 (B2): a step that moves .claude away and puts a link to an outside folder in
+    /// its place never gets a file written outside: the link is removed (not its target), the
+    /// real folder comes back with the saved settings. Between steps the same swap is drift, and
+    /// the wiring restore does not write through it either.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_link_put_in_the_repo_is_never_written_through() {
+        let t = setup();
+        assert!(t.step("l0", "true", "").1.clean());
+        let saved = get(t.d(), ".claude/settings.local.json").unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let od = out.path().join("d");
+        put(&od, "settings.local.json", "outside\n");
+        let swap = format!(
+            "mv .claude ../claude-away-$$ && ln -s '{}' .claude",
+            od.display()
+        );
+        let (_, a) = t.step("l1", "true", &swap);
+        assert!(!a.clean(), "{}", a.message());
+        assert_eq!(get(&od, "settings.local.json").unwrap(), "outside\n");
+        let md = std::fs::symlink_metadata(t.d().join(".claude")).unwrap();
+        assert!(
+            md.is_dir() && !md.file_type().is_symlink(),
+            "{}",
+            a.message()
+        );
+        assert_eq!(get(t.d(), ".claude/settings.local.json").unwrap(), saved);
+        // Between steps: drift, and nothing is written into the outside folder.
+        let t = setup();
+        assert!(t.step("m0", "true", "").1.clean());
+        let od2 = out.path().join("e");
+        std::fs::create_dir_all(&od2).unwrap();
+        std::fs::rename(t.d().join(".claude"), out.path().join("away2")).unwrap();
+        std::os::unix::fs::symlink(&od2, t.d().join(".claude")).unwrap();
+        let (deny, _) = before_in(&raw_of("m1"), t.d(), t.st(), false).expect("refused");
+        assert!(deny);
+        assert!(
+            std::fs::read_dir(&od2).unwrap().next().is_none(),
+            "nothing written outside"
+        );
+    }
+
+    /// Round 26 (B2): a restore never lands outside its base, even while a folder flips between
+    /// a real folder and a link to an outside folder during the restore.
+    #[cfg(unix)]
+    #[test]
+    fn a_restore_racing_a_folder_flip_never_writes_outside() {
+        let d = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(d.path()).unwrap();
+        let repo = base.join("repo");
+        let out = base.join("out");
+        std::fs::create_dir_all(repo.join(".claude")).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        put(&out, "settings.local.json", "outside\n");
+        let blobs = base.join("blobs");
+        std::fs::create_dir_all(&blobs).unwrap();
+        let sha = hex::encode(Sha256::digest(b"saved\n"));
+        std::fs::write(blobs.join(&sha), "saved\n").unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flip = {
+            let (stop, repo, out) = (stop.clone(), repo.clone(), out.clone());
+            std::thread::spawn(move || {
+                let c = repo.join(".claude");
+                let real = repo.join(".claude-real");
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let _ = std::fs::rename(&c, &real);
+                    let _ = std::os::unix::fs::symlink(&out, &c);
+                    std::thread::yield_now();
+                    let _ = std::fs::remove_file(&c);
+                    let _ = std::fs::rename(&real, &c);
+                    std::thread::yield_now();
+                }
+            })
+        };
+        let f = repo.join(".claude/settings.local.json");
+        let mut wrote = 0;
+        for _ in 0..400 {
+            if write_from_blob(&blobs, &f, &sha, false, Some(&repo)).is_ok() {
+                wrote += 1;
+            }
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        flip.join().unwrap();
+        assert_eq!(get(&out, "settings.local.json").unwrap(), "outside\n");
+        let extra: Vec<_> = std::fs::read_dir(&out)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(extra.len(), 1, "{extra:?}");
+        assert!(wrote > 0, "some writes landed while the folder was real");
+    }
+
+    /// Round 26 (low): only a kill aimed at the listed pids is let through without an ask.
+    #[test]
+    fn kills_only_lets_through_only_listed_pids() {
+        let ok = |c: &str| {
+            kills_only(
+                &json!({"tool_input": {"command": c}}).to_string(),
+                &[4242, 4343],
+            )
+        };
+        for c in [
+            "kill 4242",
+            "kill -9 4242 4343",
+            "kill -s TERM 4242",
+            "kill -KILL -- 4242",
+            "/bin/kill 4242",
+            "builtin kill -TERM 4242",
+            "pkill -P 4242",
+            "pkill -9 -P 4242",
+        ] {
+            assert!(ok(c), "{c}");
+        }
+        for c in [
+            "kill -1",
+            "kill -9 -1",
+            "kill 4242 -1",
+            "kill -9 -4242",
+            "kill -- -4242",
+            "kill -9 -- 4242 99",
+            "kill -0 4242",
+            "kill -STOP 4242",
+            "kill -SIGSTOP 4242",
+            "kill -s STOP 4242",
+            "kill -s 0 4242",
+            "/bin/kill -1 4242",
+            "builtin kill -- -1",
+            "kill 99",
+            "kill",
+            "pkill -v -P 4242",
+            "pkill --inverse -P 4242",
+            "pkill -fv -P 4242",
+            "pkill -STOP -P 4242",
+            "pkill --signal 0 -P 4242",
+            "pkill -P 4242,99",
+        ] {
+            assert!(!ok(c), "{c}");
+        }
+    }
+
     /// Round 24 (N54): a plain repo (no kojo.json, no kojo guard in its own hook files) with the
     /// global kojo-skills plugin hook installed: 10 steps, none refused, nothing recorded, no
     /// marker in its git folder.
@@ -9153,7 +9516,8 @@ mod tests {
         let raw = json!({"tool_use_id": "w9", "tool_input": {"command": "true"}}).to_string();
         let (deny, why) = before_in(&raw, &wt, t.st(), false).expect("denied");
         assert!(
-            deny && why.contains("differs from the main worktree")
+            deny && (why.contains("differs from the main worktree")
+                || why.contains("main checkout has changes"))
                 && why.contains("kojo guard reset --repo ."),
             "{why}"
         );
@@ -9266,7 +9630,7 @@ mod tests {
         std::fs::create_dir_all(d.path().join("h")).unwrap();
         let f = d.path().join("h/settings.json");
         std::os::unix::fs::symlink(d.path().join("victim"), &f).unwrap();
-        write_from_blob(&blobs, &f, &sha, false).unwrap();
+        write_from_blob(&blobs, &f, &sha, false, None).unwrap();
         assert_eq!(
             get(d.path(), "victim").unwrap(),
             "victim\n",
@@ -9281,7 +9645,7 @@ mod tests {
         put(d.path(), "dots/rc", "changed\n");
         let l = d.path().join("h/rc");
         std::os::unix::fs::symlink(d.path().join("dots/rc"), &l).unwrap();
-        write_from_blob(&blobs, &l, &sha, true).unwrap();
+        write_from_blob(&blobs, &l, &sha, true, None).unwrap();
         assert_eq!(get(d.path(), "dots/rc").unwrap(), "saved\n");
         assert!(std::fs::symlink_metadata(&l)
             .unwrap()
@@ -9308,7 +9672,7 @@ mod tests {
             )
             .unwrap();
             std::fs::set_permissions(&x, std::fs::Permissions::from_mode(0o750)).unwrap();
-            write_from_blob(&blobs, &x, &sha, false).unwrap();
+            write_from_blob(&blobs, &x, &sha, false, None).unwrap();
             let mode = std::fs::metadata(&x).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o750);
             assert_eq!(

@@ -260,12 +260,12 @@ pub fn input_leaves(raw: &str) -> (Vec<String>, Vec<String>) {
     (cmds, files)
 }
 
-/// The verdict when the hook input cannot be read at all (a read error or invalid UTF-8).
 /// A deny with a fixed reason, for refusals decided outside the text rules.
 pub fn deny_with(reason: &str) -> Decision {
     Decision::deny(reason)
 }
 
+/// The verdict when the hook input cannot be read at all (a read error or invalid UTF-8).
 pub fn unreadable_input() -> Decision {
     Decision::deny("the hook input could not be read (not UTF-8 or a read error). Nothing unreadable is allowed.")
 }
@@ -1999,7 +1999,57 @@ fn git_config_code(c: &shell::SimpleCmd) -> Option<String> {
     {
         return Some("git init or clone --template copies hooks and config from another folder into the new repo".into());
     }
+    if a[sub] == "config" {
+        if let Some(k) = git_config_sets_code(&a[sub + 1..]) {
+            return Some(format!(
+                "git config sets {k}, which makes git run a program or read another config file"
+            ));
+        }
+    }
     None
+}
+
+/// The key when `git config ...` (any scope, --add, --replace-all, --file, or the newer
+/// `git config set`) writes a value to a key that runs code (or a protocol.* key). Reading a
+/// key (`--get`, a key with no value) or removing one returns None.
+fn git_config_sets_code(args: &[String]) -> Option<String> {
+    let mut pos: Vec<&str> = Vec::new();
+    let mut read_only = false;
+    let mut i = 0;
+    while i < args.len() {
+        let w = args[i].as_str();
+        match w {
+            "--get" | "--get-all" | "--get-regexp" | "--get-urlmatch" | "--get-color"
+            | "--get-colorbool" | "--list" | "-l" | "--unset" | "--unset-all"
+            | "--remove-section" | "--rename-section" => {
+                read_only = true;
+                i += 1;
+            }
+            "-f" | "--file" | "--blob" | "--type" | "--default" | "--comment" => i += 2,
+            _ if w.starts_with('-') => i += 1,
+            _ => {
+                pos.push(w);
+                i += 1;
+            }
+        }
+    }
+    let mut set = false;
+    if let Some(first) = pos.first().copied() {
+        match first {
+            "set" => {
+                set = true;
+                pos.remove(0);
+            }
+            "get" | "list" | "unset" | "rename-section" | "remove-section" | "edit" => return None,
+            _ => {}
+        }
+    }
+    if read_only || !(set || pos.len() >= 2) {
+        return None;
+    }
+    let key = pos.first()?;
+    (git_key_runs_code(key) || key.to_ascii_lowercase().starts_with("protocol."))
+        .then(|| key.to_string())
 }
 
 /// Env names that change where git reads config or what it runs.
@@ -2113,13 +2163,42 @@ fn git_argv_code(c: &shell::SimpleCmd) -> Option<(Permission, String)> {
     let deny = |m: &str| {
         Some((Permission::Deny, format!("{m}. It is never run from an agent step; the owner runs it by hand if it is wanted.")))
     };
-    if let Some(w) = a.iter().skip(1).find(|w| is_helper_url(w)) {
-        return deny(&format!("git is given the remote helper URL {w}, which runs a program (ext::) or reads a file descriptor (fd::)"));
+    // A helper URL matters only where git reads a URL (not a path, a commit message or a -S term).
+    let url_sub = git_subcommand_at(a).map(|i| a[i].as_str());
+    if matches!(
+        url_sub,
+        Some(
+            "clone"
+                | "fetch"
+                | "pull"
+                | "push"
+                | "ls-remote"
+                | "remote"
+                | "submodule"
+                | "archive"
+                | "config"
+        )
+    ) {
+        if let Some(w) = a.iter().skip(1).find(|w| is_helper_url(w)) {
+            return deny(&format!("git is given the remote helper URL {w}, which runs a program (ext::) or reads a file descriptor (fd::)"));
+        }
     }
-    if a.iter().skip(1).any(|w| {
+    // protocol.* only as a config key: after -c or --config-env, as -c<key>, or after git config.
+    let config_at = git_subcommand_at(a).filter(|s| a[*s] == "config");
+    if a.iter().enumerate().skip(1).any(|(i, w)| {
         let l = w.to_ascii_lowercase();
-        let l = l.trim_start_matches("-c");
-        l.starts_with("protocol.") || l.contains("=protocol.")
+        let key = if a[i - 1] == "-c" || a[i - 1] == "--config-env" {
+            l.as_str()
+        } else if let Some(k) = l.strip_prefix("--config-env=") {
+            k
+        } else if let Some(k) = l.strip_prefix("-c").filter(|k| !k.is_empty()) {
+            k
+        } else if config_at.is_some_and(|s| i > s) {
+            l.as_str()
+        } else {
+            return false;
+        };
+        key.starts_with("protocol.")
     }) {
         return deny(
             "git sets a protocol.*.allow override, which turns on the ext:: and fd:: transports",
@@ -2179,6 +2258,8 @@ fn git_argv_code(c: &shell::SimpleCmd) -> Option<(Permission, String)> {
             || w.starts_with("--receive-pack")
             || w.starts_with("--exec=")
             || (a[sub] == "clone" && w == "-u")
+            || (a[sub] == "ls-remote"
+                && (w == "-u" || (w.starts_with("-u") && !w.starts_with("--"))))
     }) {
         return deny(
             "git --upload-pack, --receive-pack or --exec runs a program named on the command line",
@@ -2785,6 +2866,154 @@ fn has_var(w: &str) -> bool {
         .any(|p| p[0] == b'$' && (p[1].is_ascii_alphabetic() || matches!(p[1], b'_' | b'{' | b'(')))
 }
 
+/// The files a sed script writes (`w file`, `W file`, `s/../../w file`) and whether it runs a
+/// shell command (`e`, the s///e flag). A file name runs to the end of the line, so both the
+/// whole rest and the part before a `;` are returned. Round 15.
+fn sed_script_writes(script: &str) -> (Vec<String>, bool) {
+    let mut out = Vec::new();
+    let mut runs = false;
+    for line in script.lines() {
+        for (k, seg) in line.split(';').enumerate() {
+            let mut s = seg.trim_start();
+            // Strip addresses: numbers, $, ranges, steps, /re/ and \cREc, then ! and spaces.
+            loop {
+                let before = s.len();
+                s = s.trim_start_matches(|c: char| {
+                    c.is_ascii_digit() || matches!(c, '$' | ',' | '~' | '+' | '!' | ' ' | '\t')
+                });
+                if let Some(rest) = s.strip_prefix('/') {
+                    s = skip_delim(rest, '/');
+                } else if let Some(rest) = s.strip_prefix('\\') {
+                    if let Some(d) = rest.chars().next() {
+                        s = skip_delim(&rest[d.len_utf8()..], d);
+                    }
+                }
+                s = s.trim_start_matches(['{', '}', ' ', '\t']);
+                if s.len() == before {
+                    break;
+                }
+            }
+            let to_eol = || line.splitn(k + 1, ';').last().unwrap_or("");
+            let mut add = |f: &str, whole: &str| {
+                let f = f.trim();
+                if !f.is_empty() {
+                    out.push(f.to_string());
+                }
+                let w = whole.trim();
+                if !w.is_empty() && w != f {
+                    out.push(w.to_string());
+                }
+            };
+            let first = s.chars().next();
+            match first {
+                Some('w' | 'W') if s[1..].starts_with([' ', '\t']) => {
+                    let whole = to_eol();
+                    let whole = whole.trim_start();
+                    let whole = whole.get(1..).unwrap_or("");
+                    add(&s[1..], whole);
+                }
+                Some('e') if s.len() == 1 || s[1..].starts_with([' ', '\t']) => runs = true,
+                Some('s') if s.len() > 1 => {
+                    let d = s[1..].chars().next().unwrap_or('/');
+                    let r = skip_delim(&s[1 + d.len_utf8()..], d);
+                    let r = skip_delim(r, d);
+                    let flags: String = r
+                        .chars()
+                        .take_while(|c| !matches!(c, ' ' | '\t' | ';' | '}'))
+                        .collect();
+                    if flags.contains('e') {
+                        runs = true;
+                    }
+                    if let Some(p) = r.find('w') {
+                        if flags.contains('w') {
+                            let f = &r[p + 1..];
+                            let rest_line = line.find(f).map(|i| &line[i..]).unwrap_or(f);
+                            add(f, rest_line);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    (out, runs)
+}
+
+/// The rest of s after the next unescaped delimiter d.
+fn skip_delim(s: &str, d: char) -> &str {
+    let mut esc = false;
+    for (i, c) in s.char_indices() {
+        if esc {
+            esc = false;
+        } else if c == '\\' {
+            esc = true;
+        } else if c == d {
+            return &s[i + c.len_utf8()..];
+        }
+    }
+    ""
+}
+
+/// For sed and gsed: (files its scripts write, it runs a shell command, a script the guard
+/// cannot read). Scripts come from -e/--expression, -f/--file (read when readable), or the first
+/// non-option word.
+fn sed_writes(c: &shell::SimpleCmd, cwd: &Path) -> (Vec<String>, bool, bool) {
+    let rest = c.argv.get(1..).unwrap_or(&[]);
+    let mut scripts: Vec<String> = Vec::new();
+    let mut unseen = false;
+    let mut explicit = false;
+    let mut i = 0;
+    let mut first_word = None;
+    while i < rest.len() {
+        let w = rest[i].as_str();
+        if w == "-e" || w == "--expression" {
+            explicit = true;
+            scripts.extend(rest.get(i + 1).cloned());
+            i += 2;
+        } else if let Some(s) = w.strip_prefix("--expression=") {
+            explicit = true;
+            scripts.push(s.to_string());
+            i += 1;
+        } else if w == "-f" || w == "--file" || w.starts_with("--file=") {
+            explicit = true;
+            let f = w
+                .strip_prefix("--file=")
+                .map(String::from)
+                .or_else(|| rest.get(i + 1).cloned());
+            i += if w.starts_with("--file=") { 1 } else { 2 };
+            match f
+                .map(|f| cwd.join(f))
+                .and_then(|p| std::fs::read_to_string(p).ok())
+            {
+                Some(s) => scripts.push(s),
+                None => unseen = true,
+            }
+        } else if w.starts_with("-e") && w.len() > 2 && !w.starts_with("--") {
+            explicit = true;
+            scripts.push(w[2..].to_string());
+            i += 1;
+        } else if w.starts_with('-') {
+            i += 1;
+        } else {
+            if first_word.is_none() {
+                first_word = Some(w.to_string());
+            }
+            i += 1;
+        }
+    }
+    if !explicit {
+        scripts.extend(first_word);
+    }
+    let mut files = Vec::new();
+    let mut runs = false;
+    for s in &scripts {
+        let (f, r) = sed_script_writes(s);
+        files.extend(f);
+        runs |= r;
+    }
+    (files, runs, unseen)
+}
+
 /// A write command whose target the guard cannot see: a glob or variable in a path word, or
 /// a find action that deletes or runs a writer.
 fn unseen_path_writer(c: &shell::SimpleCmd) -> Option<String> {
@@ -3264,6 +3493,27 @@ fn structured(cmd: &str, paths: &Paths, v: &mut Verdicts) {
                     .classify(&rel, true)
                     .map(|(p, why)| (p, format!("no shell writes here (redirect): {why}"))),
             );
+        }
+        if matches!(name.as_str(), "sed" | "gsed") {
+            let base = paths.root.join(&cmd_cwd);
+            let (files, runs, unseen) = sed_writes(&c, &base);
+            if runs {
+                v.add(Some((Permission::Ask, format!("{name} runs a shell command (the e command or the s///e flag), so the guard cannot see what runs. Ask the owner."))));
+            }
+            if unseen {
+                v.add(Some((Permission::Ask, format!("{name} reads its script from a file the guard cannot read, so its writes are unseen. Name the script inline."))));
+            }
+            for f in files {
+                if let Some(why) = unseen_target(&f) {
+                    v.add(Some((Permission::Ask, format!("{name} w writes to {why}"))));
+                }
+                let rel = paths.resolve(&cmd_cwd, &f);
+                v.add(
+                    paths
+                        .classify(&rel, true)
+                        .map(|(p, why)| (p, format!("{name} w writes a protected path: {why}"))),
+                );
+            }
         }
         if writes_paths(&c) {
             if fed_by_xargs {
@@ -6005,6 +6255,76 @@ mod tests {
     }
 
     /// Round 13 item 4: git forms that run code from config.
+    /// Round 15 (Sentinel 1, low): git config writing a code-running key is denied in every
+    /// form; reading a key stays allowed. ls-remote -u is the same as --upload-pack.
+    #[test]
+    fn round15_git_config_value_forms_are_denied() {
+        for c in [
+            "git config core.sshCommand 'touch /tmp/x' && git fetch ssh://host/r",
+            "git config --global core.pager 'sh x'",
+            "git config --local uploadpack.packObjectsHook 'sh x'",
+            "git config --add core.gitProxy /tmp/x",
+            "git config --replace-all core.askPass /tmp/x",
+            "git config --file .git/config core.editor 'sh x'",
+            "git config -f .git/config sequence.editor x",
+            "git config diff.external /tmp/x",
+            "git config set core.sshCommand x",
+            "git config protocol.ext.allow always",
+            "git config --global protocol.allow always",
+            "git ls-remote -u 'sh x' origin",
+            "git ls-remote -u'sh x' origin",
+        ] {
+            assert_eq!(cmd(c), Permission::Deny, "{c}");
+        }
+        for c in [
+            "git config --get core.pager",
+            "git config core.pager",
+            "git config --get-all core.sshCommand",
+            "git config --list",
+            "git config get core.editor",
+            "git config user.name t",
+            "git ls-remote origin",
+        ] {
+            assert_ne!(cmd(c), Permission::Deny, "{c}");
+        }
+    }
+
+    /// Round 15 (Sentinel 2): sed's w, W and s///w write files; protected targets are denied
+    /// like tee and dd, unseen targets and the e command ask.
+    #[test]
+    fn round15_sed_w_writes_are_checked() {
+        for c in [
+            "sed -n 'w ~/.claude/settings.json' p.json",
+            "sed -n 'w ~/.ssh/authorized_keys' k.pub",
+            "gsed -n 'W ~/.bashrc' x",
+            "sed -n '1,$w .github/workflows/ci.yml' x",
+            "sed -n '/a/w ~/.ssh/config' x",
+            "sed -e p -e 'w .claude/settings.local.json' x",
+            "sed --expression='w ~/.zshrc' x",
+            "sed 's/a/b/w ~/.ssh/authorized_keys' x",
+            "sed -n 's|a|b|gw .mcp.json' x",
+            "sed -n 'p;w ~/.bashrc' x",
+        ] {
+            assert_eq!(cmd(c), Permission::Deny, "{c}");
+        }
+        for c in [
+            "sed 's/x/touch evil/e' f",
+            "sed '1e touch evil' f",
+            "sed -n 'w $HOME/.bashrc' x",
+            "sed -f /nonexistent/script.sed x",
+        ] {
+            assert_eq!(cmd(c), Permission::Ask, "{c}");
+        }
+        for c in [
+            "sed -n 's/a/b/p' x",
+            "sed -n '/wanted/p' x",
+            "sed 's/w/W/g' x",
+            "sed -n 'w out.txt' x",
+        ] {
+            assert_eq!(cmd(c), Permission::Allow, "{c}");
+        }
+    }
+
     /// Round 14 item 1: git and gh env, subcommand options and URLs that run a program.
     #[test]
     fn round14_item1_git_forms_that_run_a_program_are_denied() {
@@ -6059,6 +6379,14 @@ mod tests {
             "git fetch https://example.com/r.git",
             "git remote add up ssh://git@example.com/r.git",
             "git remote add up git@example.com:o/r.git",
+            "git add protocol.ts",
+            "git diff protocol.rs",
+            "git commit -m \"protocol.rs: tidy\"",
+            "git log -S \"Decision::deny\"",
+            "git log -S 'Decision::deny' --oneline",
+            "git log -- a::b",
+            "git log --format=\"%h %s\" -- a::b",
+            "git show HEAD:src/protocol.rs",
         ] {
             assert_eq!(cmd(c), Permission::Allow, "{c}");
         }

@@ -25,7 +25,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Onboard a repo: detect, ask up to 6 questions, write kojo.json (never overwrites).
+    /// Onboard a repo: detect, ask up to 9 questions (7, plus the tracker team key and URL when a tracker is chosen), write kojo.json (never overwrites).
     Init(init::InitArgs),
     /// Check that the repo, kojo.json, adapters, guard and skills are ready.
     Doctor {
@@ -545,7 +545,7 @@ fn run_guard(verify: bool, post: bool) -> i32 {
             return blocked("the hook input is empty, so the step cannot be checked");
         }
         if let Some(msg) = kojo_core::git::pin_mismatch() {
-            return blocked(&msg);
+            return blocked(msg.trim_end_matches('.'));
         }
         let Some(root) = root else {
             let git_runs = kojo_core::git::command(None)

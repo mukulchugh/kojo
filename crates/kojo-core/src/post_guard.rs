@@ -1500,7 +1500,7 @@ pub fn before(raw: &str, root: &Path, asked: bool) -> Option<(bool, String)> {
 /// clears the record from their own terminal. There is no command for it in the agent's reach.
 fn clear(state: &Path) -> String {
     format!(
-        "Refused until they are restored to the checked state; tell the owner. After reviewing the change, the owner runs rm -rf '{}' from their own terminal (that is $KOJO_STATE_DIR, default ~/.local/state/kojo/guard); the next step then asks once",
+        "Refused until they are restored to the checked state; tell the owner. After reviewing the change, the owner runs rm -rf '{}' from their own terminal (that is $KOJO_STATE_DIR, default ~/.local/state/kojo/guard); the next step runs and the record is rebuilt from HEAD",
         state.display()
     )
 }
@@ -2926,12 +2926,23 @@ mod tests {
     fn init_resign_refuses_while_the_last_step_left_a_process_running() {
         let t = setup();
         wired_old(&t);
-        let (mut h, go) = holder(&t, "sleep 5");
+        let (mut h, go) = holder(&t, "sleep 120");
         let a = step_with_go(&t, "s1", &go);
         assert!(
             a.message().contains("left processes running"),
             "{}",
             a.message()
+        );
+        // The procs::alive gate fires on the recorded pid: the job is listed and still alive.
+        let base = read_signed(t.st(), &repo_dir(t.st(), t.d()).join("last.json"))
+            .unwrap()
+            .unwrap();
+        assert!(!base.lingering.is_empty(), "the job is recorded");
+        assert!(
+            base.lingering
+                .iter()
+                .any(|(pid, start)| procs::alive(*pid, *start).is_some()),
+            "a recorded pid is alive at the re-sign"
         );
         let ticket = init_ticket_in(t.d(), t.st());
         init_again(&t);
@@ -2941,6 +2952,11 @@ mod tests {
                 .is_err_and(|e| e.contains("left processes running")),
             "{r:?}"
         );
+        // Kill the whole job group (the setsid sh and its sleep), not just the sh.
+        let _ = Command::new("kill")
+            .args(["-KILL", "--", &format!("-{}", h.id())])
+            .status();
         let _ = h.kill();
+        let _ = h.wait();
     }
 }

@@ -735,7 +735,8 @@ fn resign(root: &Path, ticket: &kojo_core::post_guard::InitTicket, out: &mut Out
         Ok(true) => out.line("GUARD  re-signed the checked state for the files init wrote"),
         Ok(false) => {}
         Err(why) => out.line(format!(
-            "GUARD  not re-signed ({why}); if the guard locks the next agent step, review the change and run rm -rf $KOJO_STATE_DIR (default ~/.local/state/kojo/guard) from your own terminal"
+            "GUARD  not re-signed ({why}); if the guard locks the next agent step, review the change and run rm -rf '{}' from your own terminal",
+            kojo_core::post_guard::state_root().display()
         )),
     }
 }
@@ -794,6 +795,10 @@ fn write_stubs(root: &Path, proposed: &mut Value, out: &mut Out) {
             && std::fs::write(p.join("README.md"), DECISIONS).is_ok()
         {
             made.push(format!("{d}/README.md"));
+        }
+        // The index the stub just wrote, so a re-run of init does not show a null-to-path diff.
+        if proposed["docs"]["decisionsIndex"].is_null() && p.join("README.md").is_file() {
+            proposed["docs"]["decisionsIndex"] = Value::String(format!("{d}/README.md"));
         }
     }
     if made.is_empty() {

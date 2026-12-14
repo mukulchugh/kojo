@@ -2634,3 +2634,19 @@ fn round14_small_fixes() {
         g.err
     );
 }
+
+/// Round 15: the first init records the decisions index its stub wrote, so a re-run shows no
+/// false null-to-path diff.
+#[test]
+fn round15_init_rerun_has_no_decisions_index_diff() {
+    let d = repo_with_config(None);
+    let cfg = read_json(&d.path().join("kojo.json"));
+    assert!(cfg["docs"]["decisionsIndex"].is_string(), "{}", cfg["docs"]);
+    let r = kojo(
+        d.path(),
+        &["init", "--non-interactive", "--team", "ABC", "--json"],
+    );
+    let v = r.json();
+    let diff = v["diff"].to_string();
+    assert!(!diff.contains("decisionsIndex"), "{diff}");
+}

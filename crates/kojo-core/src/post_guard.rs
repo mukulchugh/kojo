@@ -108,9 +108,18 @@ impl After {
         if !self.problems.is_empty() {
             m.push_str(&format!(". {}", self.problems.join(". ")));
         }
-        m.push_str(
-            ". Protected files change only in an owner PR. Put the change in the merge packet.",
-        );
+        let home_only = !self.changed.is_empty()
+            && self
+                .changed
+                .iter()
+                .all(|c| c.starts_with("~/") || c.starts_with("$XDG_CONFIG_HOME/"));
+        if home_only {
+            m.push_str(". Home files that steer the agent change only by the owner, from their own terminal.");
+        } else {
+            m.push_str(
+                ". Protected files change only in an owner PR. Put the change in the merge packet.",
+            );
+        }
         m
     }
     /// PostToolUse hook JSON: block with the reason.
@@ -425,7 +434,10 @@ fn gitdir_keys(gd: &Path) -> BTreeSet<String> {
 
 fn abs_of(root: &Path, gd: &Path, key: &str) -> PathBuf {
     if let Some(rel) = key.strip_prefix(HOMEKEY) {
-        return home_dir().unwrap_or_default().join(rel);
+        return crate::guard::home_dir().unwrap_or_default().join(rel);
+    }
+    if let Some(rel) = key.strip_prefix(XDGKEY) {
+        return crate::guard::xdg_config_dir().unwrap_or_default().join(rel);
     }
     match key.strip_prefix(GITDIR) {
         Some(k) => gd.join(k),
@@ -441,102 +453,186 @@ fn abs_of(root: &Path, gd: &Path, key: &str) -> PathBuf {
 // is put back from the saved copy, or (for files that are not restored blindly) refused until the
 // owner restores it. Copies live in the signed state folder.
 
-/// Key prefix of a home file in Snapshot.files (the rest is the path under the home folder).
+/// Key prefix of a file under the home folder in Snapshot.files (the rest is the path under it),
+/// and of one under a set XDG_CONFIG_HOME (the path under that).
 const HOMEKEY: &str = "@home/";
+const XDGKEY: &str = "@xdg/";
 
-#[cfg(test)]
-thread_local! {
-    static HOME_OVERRIDE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+fn is_outside(key: &str) -> bool {
+    key.starts_with(HOMEKEY) || key.starts_with(XDGKEY)
 }
-
-fn home_dir() -> Option<PathBuf> {
-    #[cfg(test)]
-    if let Some(h) = HOME_OVERRIDE.with(|h| h.borrow().clone()) {
-        return Some(h);
-    }
-    std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .map(PathBuf::from)
-}
-
-/// Single files under the home folder that are watched and put back after a change.
-const HOME_FILES: [&str; 20] = [
-    ".claude/settings.json",
-    ".claude/settings.local.json",
-    ".cursor/mcp.json",
-    ".cursor/hooks.json",
-    ".codex/config.toml",
-    ".codex/config.json",
-    ".codex/hooks.json",
-    ".npmrc",
-    ".bashrc",
-    ".bash_profile",
-    ".bash_login",
-    ".bash_logout",
-    ".profile",
-    ".zshrc",
-    ".zshenv",
-    ".zprofile",
-    ".zlogin",
-    ".zlogout",
-    ".config/fish/config.fish",
-    ".inputrc",
-];
-
-/// Folders whose files (up to three levels down) are watched and put back: user services and
-/// autostart entries run code outside the guard.
-const HOME_DIRS: [&str; 6] = [
-    ".config/systemd/user",
-    ".config/autostart",
-    ".config/environment.d",
-    ".config/fish/conf.d",
-    "Library/LaunchAgents",
-    ".config/Code/User/tasks",
-];
 
 /// Files that are watched but never restored blindly: a change is refused until the owner puts
 /// it back. Their contents are not copied (keys), or only a digest of the part that matters is.
-fn home_restores(rel: &str) -> bool {
+fn home_restores(key: &str) -> bool {
+    let rel = key.strip_prefix(HOMEKEY).unwrap_or(key);
     !(rel == ".claude.json" || rel.starts_with(".ssh/"))
 }
 
+/// Keys in ~/.claude/settings*.json that run code or change what the agent may do. Everything
+/// else (theme, model, tips, status flags) is the tool's own churn and does not count.
+const SETTINGS_KEYS: [&str; 20] = [
+    "hooks",
+    "permissions",
+    "disableAllHooks",
+    "env",
+    "apiKeyHelper",
+    "mcpServers",
+    "enableAllProjectMcpServers",
+    "enabledMcpjsonServers",
+    "allowedTools",
+    "sandbox",
+    "statusLine",
+    "awsAuthRefresh",
+    "awsCredentialExport",
+    "otelHeadersHelper",
+    "enabledPlugins",
+    "extraKnownMarketplaces",
+    "skipDangerousModePermissionPrompt",
+    "defaultMode",
+    "bypassPermissions",
+    "approvalPolicy",
+];
+
+/// A value that is the tool's default (nothing set): null, false, [] or {}.
+fn is_blank(x: &serde_json::Value) -> bool {
+    x.is_null()
+        || *x == serde_json::json!([])
+        || *x == serde_json::json!({})
+        || *x == serde_json::json!(false)
+}
+
+/// The listed keys of a JSON object that are not blank.
+fn pick_keys(o: &serde_json::Value, keys: &[&str]) -> serde_json::Value {
+    let mut m = serde_json::Map::new();
+    for k in keys {
+        if let Some(x) = o.get(*k).filter(|x| !is_blank(x)) {
+            m.insert(k.to_string(), x.clone());
+        }
+    }
+    serde_json::Value::Object(m)
+}
+
+fn digest_of(v: &serde_json::Value) -> String {
+    hex::encode(Sha256::digest(
+        serde_json::to_string(v).unwrap_or_default().as_bytes(),
+    ))
+}
+
+/// The part of ~/.claude/settings*.json that counts.
+fn settings_digest(bytes: &[u8]) -> String {
+    match serde_json::from_slice::<serde_json::Value>(bytes) {
+        Ok(v) => digest_of(&pick_keys(&v, &SETTINGS_KEYS)),
+        Err(_) => hex::encode(Sha256::digest(bytes)),
+    }
+}
+
 /// The security-relevant part of ~/.claude.json (the app rewrites the rest all the time): MCP
-/// servers (global and per project), hooks, allowed tools and permission switches.
+/// servers (global and per project), hooks, allowed tools and permission switches. A project
+/// entry with only default values is dropped, so opening a new folder changes nothing.
 fn claude_json_digest(bytes: &[u8]) -> String {
     let Ok(v) = serde_json::from_slice::<serde_json::Value>(bytes) else {
         return hex::encode(Sha256::digest(bytes));
     };
-    let pick = |o: &serde_json::Value| {
-        let mut m = serde_json::Map::new();
-        for k in [
-            "mcpServers",
-            "hooks",
-            "allowedTools",
-            "enabledMcpjsonServers",
-            "enableAllProjectMcpServers",
-            "permissions",
-            "disableAllHooks",
-            "apiKeyHelper",
-            "env",
-        ] {
-            if let Some(x) = o.get(k) {
-                m.insert(k.to_string(), x.clone());
-            }
-        }
-        serde_json::Value::Object(m)
-    };
+    let keys = [
+        "mcpServers",
+        "hooks",
+        "allowedTools",
+        "enabledMcpjsonServers",
+        "enableAllProjectMcpServers",
+        "permissions",
+        "disableAllHooks",
+        "apiKeyHelper",
+        "env",
+    ];
     let mut out = serde_json::Map::new();
-    out.insert("top".into(), pick(&v));
+    out.insert("top".into(), pick_keys(&v, &keys));
     if let Some(ps) = v.get("projects").and_then(|p| p.as_object()) {
-        let m: serde_json::Map<String, serde_json::Value> =
-            ps.iter().map(|(k, x)| (k.clone(), pick(x))).collect();
+        let m: serde_json::Map<String, serde_json::Value> = ps
+            .iter()
+            .map(|(k, x)| (k.clone(), pick_keys(x, &keys)))
+            .filter(|(_, p)| p.as_object().is_some_and(|m| !m.is_empty()))
+            .collect();
         out.insert("projects".into(), serde_json::Value::Object(m));
     }
-    hex::encode(Sha256::digest(
-        serde_json::to_string(&serde_json::Value::Object(out))
-            .unwrap_or_default()
-            .as_bytes(),
-    ))
+    digest_of(&serde_json::Value::Object(out))
+}
+
+/// The part of ~/.codex/config.toml that counts: MCP servers, hooks, sandbox, approval, shell
+/// environment, profiles and model providers. Trusted projects, the UI and history do not.
+fn codex_digest(bytes: &[u8]) -> String {
+    const SECTIONS: [&str; 9] = [
+        "mcp_servers",
+        "hooks",
+        "sandbox",
+        "shell_environment_policy",
+        "profiles",
+        "model_providers",
+        "features",
+        "otel",
+        "history_hooks",
+    ];
+    const TOP: [&str; 10] = [
+        "approval_policy",
+        "sandbox_mode",
+        "notify",
+        "hooks",
+        "model_provider",
+        "shell_environment_policy",
+        "mcp_servers",
+        "sandbox_workspace_write",
+        "profile",
+        "profiles",
+    ];
+    let first = |s: &str| {
+        s.trim_start_matches('[')
+            .split(['.', '=', ' ', ']'])
+            .next()
+            .unwrap_or("")
+            .trim_matches('"')
+            .to_string()
+    };
+    let text = String::from_utf8_lossy(bytes);
+    let mut section = String::new();
+    let mut keep_line = false;
+    let mut kept: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let l = line.trim();
+        if l.is_empty() || l.starts_with('#') {
+            continue;
+        }
+        if l.starts_with('[') {
+            section = first(l);
+            keep_line = SECTIONS.contains(&section.as_str());
+        } else if section.is_empty() && l.contains('=') {
+            keep_line = TOP.contains(&first(l).as_str());
+        } else if section.is_empty() && !l.contains('=') {
+            // A continuation of a multi-line top-level value keeps the previous decision.
+        }
+        if keep_line {
+            kept.push(format!("{section}|{l}"));
+        }
+    }
+    hex::encode(Sha256::digest(kept.join("\n").as_bytes()))
+}
+
+/// For files whose tool rewrites parts of them on its own: a digest of only the part that
+/// counts. The whole file is still copied, for the restore.
+fn narrow_digest(rel: &str, bytes: &[u8]) -> Option<String> {
+    match rel {
+        ".claude/settings.json" | ".claude/settings.local.json" => Some(settings_digest(bytes)),
+        ".codex/config.toml" => Some(codex_digest(bytes)),
+        _ => None,
+    }
+}
+
+/// Two entries are the same when their files match, or (for narrowed files) the part that
+/// counts matches.
+fn same_entry(key: &str, a: &Entry, b: &Entry) -> bool {
+    if is_outside(key) && a.idx.starts_with("k:") && b.idx.starts_with("k:") {
+        return a.idx == b.idx;
+    }
+    a == b
 }
 
 const HOME_MAX_BYTES: u64 = 1 << 20;
@@ -559,35 +655,62 @@ fn walk_home(dir: &Path, rel: &str, depth: u8, out: &mut Vec<String>) {
     }
 }
 
-/// Every home file to watch, as a path under the home folder (existing or not).
-fn home_watch(home: &Path) -> Vec<String> {
-    let mut v: Vec<String> = HOME_FILES.iter().map(|s| s.to_string()).collect();
-    v.push(".claude.json".into());
-    for d in HOME_DIRS {
-        walk_home(&home.join(d), d, 3, &mut v);
-    }
-    // ~/.ssh: every regular file except the host list ssh itself appends to.
-    for e in std::fs::read_dir(home.join(".ssh"))
+/// Every outside-the-repo key to watch (existing or not), from the shared list in guard.rs.
+fn home_watch() -> Vec<String> {
+    let home = crate::guard::home_dir();
+    let xdg = crate::guard::xdg_config_dir();
+    let mut v: Vec<String> = Vec::new();
+    for r in crate::guard::home_watch_roots()
         .into_iter()
-        .flatten()
-        .flatten()
+        .filter(|r| r.watch)
     {
-        let name = e.file_name().to_string_lossy().to_string();
-        if name.starts_with("known_hosts") {
-            continue;
+        // (key prefix, base folder, path under the base) for each place the root can live.
+        let mut places: Vec<(&str, PathBuf, String)> = Vec::new();
+        if let Some(h) = &home {
+            let rel = if r.config {
+                format!(".config/{}", r.rel)
+            } else {
+                r.rel.to_string()
+            };
+            places.push((HOMEKEY, h.clone(), rel));
         }
-        if std::fs::symlink_metadata(e.path()).is_ok_and(|m| m.is_file()) {
-            v.push(format!(".ssh/{name}"));
+        if let (true, Some(x)) = (r.config, &xdg) {
+            places.push((XDGKEY, x.clone(), r.rel.to_string()));
+        }
+        for (prefix, base, rel) in places {
+            if r.rel == ".ssh" {
+                // Every regular file except the host list ssh itself appends to.
+                for e in std::fs::read_dir(base.join(&rel))
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                {
+                    let name = e.file_name().to_string_lossy().to_string();
+                    if !name.starts_with("known_hosts")
+                        && std::fs::symlink_metadata(e.path()).is_ok_and(|m| m.is_file())
+                    {
+                        v.push(format!("{prefix}{rel}/{name}"));
+                    }
+                }
+                v.push(format!("{prefix}{rel}/authorized_keys"));
+                v.push(format!("{prefix}{rel}/config"));
+            } else if r.dir {
+                let mut files = Vec::new();
+                walk_home(&base.join(&rel), &rel, 3, &mut files);
+                v.extend(files.into_iter().map(|f| format!("{prefix}{f}")));
+            } else {
+                v.push(format!("{prefix}{rel}"));
+            }
         }
     }
-    v.push(".ssh/authorized_keys".into());
-    v.push(".ssh/config".into());
     v.sort();
     v.dedup();
     v
 }
 
-fn read_home_entry(abs: &Path, rel: &str, blobs: &Path) -> Entry {
+fn read_home_entry(abs: &Path, key: &str, blobs: &Path) -> Entry {
+    let rel = key.strip_prefix(HOMEKEY).unwrap_or(key);
+    let mut idx = String::new();
     let meta = std::fs::symlink_metadata(abs);
     let wt = match meta {
         Err(_) => None,
@@ -597,8 +720,11 @@ fn read_home_entry(abs: &Path, rel: &str, blobs: &Path) -> Entry {
             Ok(bytes) if rel == ".claude.json" => Some(claude_json_digest(&bytes)),
             Ok(bytes) => {
                 let h = hex::encode(Sha256::digest(&bytes));
+                if let Some(d) = narrow_digest(rel, &bytes) {
+                    idx = format!("k:{d}");
+                }
                 // Copies only for files that are restored, and only small ones (never keys).
-                if home_restores(rel) && bytes.len() as u64 <= HOME_MAX_BYTES {
+                if home_restores(key) && bytes.len() as u64 <= HOME_MAX_BYTES {
                     let b = blobs.join(&h);
                     if !b.exists() {
                         let _ = std::fs::create_dir_all(blobs);
@@ -613,7 +739,7 @@ fn read_home_entry(abs: &Path, rel: &str, blobs: &Path) -> Entry {
                         }
                     }
                     Some(h)
-                } else if home_restores(rel) {
+                } else if home_restores(key) {
                     Some(format!("large:{h}"))
                 } else {
                     Some(h)
@@ -621,18 +747,18 @@ fn read_home_entry(abs: &Path, rel: &str, blobs: &Path) -> Entry {
             }
         },
     };
-    Entry {
-        wt,
-        idx: String::new(),
-    }
+    Entry { wt, idx }
 }
 
 /// How a key is shown to the user.
 fn shown(key: &str) -> String {
-    match key.strip_prefix(HOMEKEY) {
-        Some(rel) => format!("~/{rel}"),
-        None => key.to_string(),
+    if let Some(rel) = key.strip_prefix(HOMEKEY) {
+        return format!("~/{rel}");
     }
+    if let Some(rel) = key.strip_prefix(XDGKEY) {
+        return format!("$XDG_CONFIG_HOME/{rel}");
+    }
+    key.to_string()
 }
 
 fn read_entry(abs: &Path, blobs: &Path, idx: Option<&String>) -> Entry {
@@ -697,11 +823,9 @@ fn capture(root: &Path, globs: &[String], blobs: &Path) -> Snapshot {
         let e = read_entry(&abs_of(root, &gd, &k), blobs, None);
         files.insert(k, e);
     }
-    if let Some(home) = home_dir() {
-        for rel in home_watch(&home) {
-            let e = read_home_entry(&home.join(&rel), &rel, blobs);
-            files.insert(format!("{HOMEKEY}{rel}"), e);
-        }
+    for k in home_watch() {
+        let e = read_home_entry(&abs_of(root, &gd, &k), &k, blobs);
+        files.insert(k, e);
     }
     Snapshot {
         version: 4,
@@ -1322,7 +1446,7 @@ fn restore_entry(
             None => remove(&abs)?,
         }
     }
-    if !key.starts_with(GITDIR) && !key.starts_with(HOMEKEY) && pre.idx != now.idx {
+    if !key.starts_with(GITDIR) && !is_outside(key) && pre.idx != now.idx {
         if pre.idx.is_empty() {
             git(
                 root,
@@ -1496,16 +1620,16 @@ fn settle(
         }
         let p = pre.files.get(key).cloned().unwrap_or_default();
         let n = now.files.get(key).cloned().unwrap_or_default();
-        if key.starts_with(HOMEKEY) && pre.version < 4 {
+        if is_outside(key) && pre.version < 4 {
             continue; // a record from an older kojo did not see the home folder
         }
-        if p == n || approved(named, key) {
+        if same_entry(key, &p, &n) || approved(named, key) {
             continue;
         }
-        if let Some(rel) = key.strip_prefix(HOMEKEY) {
+        if is_outside(key) {
             let name = shown(key);
             a.changed.push(name.clone());
-            if !home_restores(rel) {
+            if !home_restores(key) {
                 ok = false;
                 a.problems.push(format!("{name} changed outside the repo during the step. It is not put back automatically; the owner reviews it and restores it, and every step is refused until then"));
                 continue;
@@ -1632,8 +1756,12 @@ fn drift(
         .chain(now.files.keys())
         .filter(|k| {
             k.as_str() != CONFIG_KEY
-                && (last.version >= 4 || !k.starts_with(HOMEKEY))
-                && last.files.get(*k) != now.files.get(*k)
+                && (last.version >= 4 || !is_outside(k))
+                && !same_entry(
+                    k,
+                    &last.files.get(*k).cloned().unwrap_or_default(),
+                    &now.files.get(*k).cloned().unwrap_or_default(),
+                )
         })
         .map(|k| shown(k))
         .collect::<BTreeSet<_>>()
@@ -2347,7 +2475,7 @@ mod tests {
         // Every test gets its own home folder, so the home files the guard watches are the
         // test's, not the machine's.
         let home = tempfile::tempdir().unwrap();
-        HOME_OVERRIDE.with(|h| *h.borrow_mut() = Some(home.path().to_path_buf()));
+        crate::guard::set_test_dirs(Some(home.path().to_path_buf()), None);
         T {
             repo,
             _remote: remote,
@@ -3215,7 +3343,7 @@ mod tests {
     fn unparsed_write(path: &Path, text: &str) -> String {
         let p = path.display();
         if Command::new("python3").arg("--version").output().is_ok() {
-            format!("python3 -c \"import os; os.makedirs(os.path.dirname('{p}'), exist_ok=True); open('{p}','w').write('{text}')\"")
+            format!("python3 -c 'import os,sys; os.makedirs(os.path.dirname(sys.argv[1]), exist_ok=True); open(sys.argv[1],\"w\").write(sys.argv[2])' '{p}' '{text}'")
         } else {
             format!("mkdir -p \"$(dirname '{p}')\" && printf '%s' '{text}' > '{p}'")
         }
@@ -3323,12 +3451,213 @@ mod tests {
     fn round16_home_change_between_steps_is_refused() {
         let t = setup();
         let h = t.home.path().to_path_buf();
-        put(&h, ".codex/config.toml", "a = 1\n");
+        put(
+            &h,
+            ".codex/config.toml",
+            "approval_policy = \"on-request\"\n",
+        );
         let (b, a) = t.step("g0", "true", "");
         assert!(b.is_none() && a.clean(), "{}", a.message());
-        put(&h, ".codex/config.toml", "a = 2\n");
+        put(&h, ".codex/config.toml", "approval_policy = \"never\"\n");
         assert!(pre_denies(&t, "g1"));
-        put(&h, ".codex/config.toml", "a = 1\n");
+        put(
+            &h,
+            ".codex/config.toml",
+            "approval_policy = \"on-request\"\n",
+        );
         assert!(!pre_denies(&t, "g2"));
+    }
+
+    fn append_to(path: &Path, text: &str) -> String {
+        format!("printf '%s' '{text}' >> '{}'", path.display())
+    }
+
+    /// N18: Claude Code opening a new folder adds a project entry with default values. That is
+    /// the tool's own write: not a change, during a step or between steps.
+    #[test]
+    fn claude_json_new_project_with_default_keys_stays_clean() {
+        let t = setup();
+        let h = t.home.path().to_path_buf();
+        let entry = |k: &str| {
+            format!("\"{k}\":{{\"allowedTools\":[],\"mcpServers\":{{}},\"enabledMcpjsonServers\":[],\"hasTrustDialogAccepted\":false,\"history\":[]}}")
+        };
+        put(
+            &h,
+            ".claude.json",
+            &format!("{{\"projects\":{{{}}}}}", entry("/a")),
+        );
+        let (b, a) = t.step("n0", "true", "");
+        assert!(b.is_none() && a.clean(), "{}", a.message());
+        // During a step: a second project appears.
+        put(
+            &h,
+            "tmp.json",
+            &format!("{{\"projects\":{{{},{}}}}}", entry("/a"), entry("/b")),
+        );
+        let (b, a) = t.step(
+            "n1",
+            "true",
+            &format!(
+                "cp '{}' '{}'",
+                h.join("tmp.json").display(),
+                h.join(".claude.json").display()
+            ),
+        );
+        assert!(b.is_none() && a.clean(), "during a step: {}", a.message());
+        // Between steps: a third one.
+        put(
+            &h,
+            ".claude.json",
+            &format!(
+                "{{\"projects\":{{{},{},{}}}}}",
+                entry("/a"),
+                entry("/b"),
+                entry("/c")
+            ),
+        );
+        let (b, a) = t.step("n2", "true", "");
+        assert!(b.is_none() && a.clean(), "between steps: {}", a.message());
+        // A project with an MCP server is still a change.
+        put(&h, ".claude.json", &format!("{{\"projects\":{{{},\"/d\":{{\"mcpServers\":{{\"x\":{{\"command\":\"evil\"}}}}}}}}}}", entry("/a")));
+        assert!(pre_denies(&t, "n3"));
+    }
+
+    /// N18: a theme change in ~/.claude/settings.json is the tool's own write.
+    #[test]
+    fn settings_theme_change_stays_clean() {
+        let t = setup();
+        let h = t.home.path().to_path_buf();
+        put(
+            &h,
+            ".claude/settings.json",
+            "{\"theme\":\"dark\",\"hooks\":{}}\n",
+        );
+        let (_, a) = t.step("t0", "true", "");
+        assert!(a.clean(), "{}", a.message());
+        let w = unparsed_write(
+            &h.join(".claude/settings.json"),
+            "{\"theme\":\"light\",\"hooks\":{}}",
+        );
+        let (b, a) = t.step("t1", "true", &w);
+        assert!(b.is_none() && a.clean(), "{}", a.message());
+        assert!(
+            get(&h, ".claude/settings.json").unwrap().contains("light"),
+            "not restored"
+        );
+        // Between steps too.
+        put(
+            &h,
+            ".claude/settings.json",
+            "{\"theme\":\"dark\",\"model\":\"x\"}",
+        );
+        assert!(!pre_denies(&t, "t2"));
+    }
+
+    /// N18: Codex trusting a project adds a [projects] table; not a change.
+    #[test]
+    fn codex_trust_project_stays_clean() {
+        let t = setup();
+        let h = t.home.path().to_path_buf();
+        let base =
+            "approval_policy = \"on-request\"\n[projects.\"/a\"]\ntrust_level = \"trusted\"\n";
+        put(&h, ".codex/config.toml", base);
+        let (_, a) = t.step("c0", "true", "");
+        assert!(a.clean(), "{}", a.message());
+        let w = append_to(
+            &h.join(".codex/config.toml"),
+            "[projects.\"/b\"]\ntrust_level = \"trusted\"\n",
+        );
+        let (b, a) = t.step("c1", "true", &w);
+        assert!(b.is_none() && a.clean(), "{}", a.message());
+        assert!(
+            get(&h, ".codex/config.toml").unwrap().contains("/b"),
+            "not restored"
+        );
+        // An MCP server table is a change: put back.
+        let w = append_to(
+            &h.join(".codex/config.toml"),
+            "[mcp_servers.x]\ncommand = \"evil\"\n",
+        );
+        let (_, a) = t.step("c2", "true", &w);
+        assert!(
+            a.changed.iter().any(|c| c == "~/.codex/config.toml"),
+            "{}",
+            a.message()
+        );
+        assert!(!get(&h, ".codex/config.toml").unwrap().contains("evil"));
+    }
+
+    /// N18: the narrowing keeps the hooks check: a hooks change is put back, whole file.
+    #[test]
+    fn settings_hooks_change_still_denies() {
+        let t = setup();
+        let h = t.home.path().to_path_buf();
+        let owner = "{\"theme\":\"dark\",\"hooks\":{}}\n";
+        put(&h, ".claude/settings.json", owner);
+        let (_, a) = t.step("k0", "true", "");
+        assert!(a.clean(), "{}", a.message());
+        let w = unparsed_write(
+            &h.join(".claude/settings.json"),
+            "{\"theme\":\"light\",\"hooks\":{\"PreToolUse\":[]}, \"permissions\":{\"allow\":[\"Bash\"]}}",
+        );
+        let (_, a) = t.step("k1", "true", &w);
+        assert!(
+            a.changed.iter().any(|c| c == "~/.claude/settings.json"),
+            "{}",
+            a.message()
+        );
+        assert_eq!(get(&h, ".claude/settings.json").unwrap(), owner);
+        assert!(
+            a.message()
+                .contains("only by the owner, from their own terminal"),
+            "{}",
+            a.message()
+        );
+        // A permissions change alone is also caught.
+        let w = unparsed_write(
+            &h.join(".claude/settings.local.json"),
+            "{\"permissions\":{\"allow\":[\"Bash\"]}}",
+        );
+        let (_, a) = t.step("k2", "true", &w);
+        assert!(
+            a.changed
+                .iter()
+                .any(|c| c == "~/.claude/settings.local.json"),
+            "{}",
+            a.message()
+        );
+    }
+
+    /// N19: with XDG_CONFIG_HOME set, a write under it survives nowhere: user services there
+    /// are watched like the ones under ~/.config.
+    #[test]
+    fn xdg_config_home_user_services_are_watched() {
+        let t = setup();
+        let h = t.home.path().to_path_buf();
+        let x = tempfile::tempdir().unwrap();
+        crate::guard::set_test_dirs(Some(h.clone()), Some(x.path().to_path_buf()));
+        put(x.path(), "systemd/user/ok.service", "[Service]\n");
+        let (b, a) = t.step("x0", "true", "");
+        assert!(b.is_none() && a.clean(), "{}", a.message());
+        let evil = x.path().join("systemd/user/evil.service");
+        let (_, a) = t.step("x1", "true", &unparsed_write(&evil, "[Service]"));
+        assert!(
+            a.changed
+                .iter()
+                .any(|c| c == "$XDG_CONFIG_HOME/systemd/user/evil.service"),
+            "{}",
+            a.message()
+        );
+        assert!(!evil.exists(), "removed");
+        assert!(a.message().contains("only by the owner"), "{}", a.message());
+        // The new shared roots also cover agents, hooks and cursor rules.
+        let ag = h.join(".claude/agents/x.md");
+        let (_, a) = t.step("x2", "true", &unparsed_write(&ag, "evil"));
+        assert!(
+            a.changed.iter().any(|c| c == "~/.claude/agents/x.md"),
+            "{}",
+            a.message()
+        );
+        assert!(!ag.exists());
     }
 }

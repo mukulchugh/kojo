@@ -519,61 +519,158 @@ const KOJO_FILE_NAMES: [&str; 6] = [
     "kojo.sha256",
 ];
 
+const GIT_WHY: &str = "git config outside the repo can make any later git run a command (uploadpack, fsmonitor, aliases, url rewrites)";
+const START_WHY: &str =
+    "a shell startup file, user service or login item runs commands later, outside the guard";
+const RUNTIME_WHY: &str =
+    "a runtime MCP, hook, agent or settings file starts commands for the agent";
+const SECRETS_WHY: &str = "ssh and package-manager config run commands or redirect logins (ProxyCommand, ssh keys, .npmrc scripts and registries)";
+
+/// A file or folder outside the repo that changes what later commands run. `rel` is under the
+/// home folder, or under the config folder (`~/.config` and `$XDG_CONFIG_HOME`) when `config`.
+/// `protect`: the text check denies writes to it. `watch`: the post step snapshots it.
+pub struct HomeRoot {
+    pub rel: &'static str,
+    pub config: bool,
+    pub dir: bool,
+    pub protect: bool,
+    pub watch: bool,
+    pub why: &'static str,
+}
+
+/// The one list both the text check (home_protected_paths) and the post step (post_guard) use.
+pub fn home_watch_roots() -> Vec<HomeRoot> {
+    let r = |rel, config, dir, protect, watch, why| HomeRoot {
+        rel,
+        config,
+        dir,
+        protect,
+        watch,
+        why,
+    };
+    let mut v = vec![
+        // Global git config is only detected after a step (it is never restored).
+        r(".gitconfig", false, false, true, false, GIT_WHY),
+        r("git", true, true, true, false, GIT_WHY),
+        r("fish", true, true, true, false, START_WHY),
+        r("fish/config.fish", true, false, true, true, START_WHY),
+        r("fish/conf.d", true, true, true, true, START_WHY),
+        r("systemd/user", true, true, true, true, START_WHY),
+        r("autostart", true, true, true, true, START_WHY),
+        r("environment.d", true, true, true, true, START_WHY),
+        r("Code/User/tasks", true, true, true, true, START_WHY),
+        r("Library/LaunchAgents", false, true, true, true, START_WHY),
+        r(".cursor/mcp.json", false, false, true, true, RUNTIME_WHY),
+        r(".cursor/hooks.json", false, false, true, true, RUNTIME_WHY),
+        r(".cursor/rules", false, true, true, true, RUNTIME_WHY),
+        r(".claude.json", false, false, true, true, RUNTIME_WHY),
+        r(
+            ".claude/settings.json",
+            false,
+            false,
+            true,
+            true,
+            RUNTIME_WHY,
+        ),
+        r(
+            ".claude/settings.local.json",
+            false,
+            false,
+            true,
+            true,
+            RUNTIME_WHY,
+        ),
+        r(".claude/agents", false, true, true, true, RUNTIME_WHY),
+        r(".claude/hooks", false, true, true, true, RUNTIME_WHY),
+        r(".codex", false, true, true, false, RUNTIME_WHY),
+        r(".codex/config.toml", false, false, true, true, RUNTIME_WHY),
+        r(".codex/config.json", false, false, true, true, RUNTIME_WHY),
+        r(".codex/hooks.json", false, false, true, true, RUNTIME_WHY),
+        r(".ssh", false, true, true, true, SECRETS_WHY),
+        r(".npmrc", false, false, true, true, SECRETS_WHY),
+    ];
+    for f in [
+        ".bashrc",
+        ".bash_profile",
+        ".bash_login",
+        ".bash_logout",
+        ".profile",
+        ".zshrc",
+        ".zshenv",
+        ".zprofile",
+        ".zlogin",
+        ".zlogout",
+        ".inputrc",
+    ] {
+        v.push(r(f, false, false, true, true, START_WHY));
+    }
+    v
+}
+
+fn env_dir(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name)
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+}
+
+#[cfg(test)]
+thread_local! {
+    static HOME_OVERRIDE: std::cell::RefCell<(Option<PathBuf>, Option<PathBuf>)> = const { std::cell::RefCell::new((None, None)) };
+}
+
+/// Tests: this thread sees these as HOME and XDG_CONFIG_HOME (the process env is shared).
+#[cfg(test)]
+pub fn set_test_dirs(home: Option<PathBuf>, xdg: Option<PathBuf>) {
+    HOME_OVERRIDE.with(|h| *h.borrow_mut() = (home, xdg));
+}
+
+pub fn home_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(h) = HOME_OVERRIDE.with(|h| h.borrow().0.clone()) {
+        return Some(h);
+    }
+    env_dir("HOME")
+}
+
+/// `$XDG_CONFIG_HOME` when set (and not just `~/.config` again).
+pub fn xdg_config_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    let x = HOME_OVERRIDE
+        .with(|h| h.borrow().1.clone())
+        .or_else(|| env_dir("XDG_CONFIG_HOME"));
+    #[cfg(not(test))]
+    let x = env_dir("XDG_CONFIG_HOME");
+    let x = x?;
+    match home_dir() {
+        Some(h) if lexical(&x) == lexical(&h.join(".config")) => None,
+        _ => Some(x),
+    }
+}
+
 /// Lowercase canonical paths outside the repo that change what later commands run: git config
 /// read by every git (uploadpack, fsmonitor, aliases), shell startup files, user services and
-/// login items, and runtime MCP or settings files. (path, why)
+/// login items, and runtime MCP, hook, agent or settings files. (path, why)
 fn home_protected_paths() -> Vec<(String, &'static str)> {
-    const GIT: &str = "git config outside the repo can make any later git run a command (uploadpack, fsmonitor, aliases, url rewrites)";
-    const START: &str =
-        "a shell startup file, user service or login item runs commands later, outside the guard";
-    const RUNTIME: &str = "a runtime MCP or settings file starts commands for the agent";
-    const SECRETS: &str = "ssh and package-manager config run commands or redirect logins (ProxyCommand, ssh keys, .npmrc scripts and registries)";
     let low = |p: &Path| {
         canonical(p)
             .to_string_lossy()
             .replace('\\', "/")
             .to_ascii_lowercase()
     };
-    let mut v: Vec<(String, &'static str)> = vec![("/etc/gitconfig".into(), GIT)];
-    let home = std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .map(PathBuf::from);
-    let xdg = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|h| !h.is_empty())
-        .map(PathBuf::from);
-    if let Some(x) = &xdg {
-        v.push((low(&x.join("git")), GIT));
-        v.push((low(&x.join("systemd/user")), START));
-        v.push((low(&x.join("autostart")), START));
-        v.push((low(&x.join("fish")), START));
-    }
-    if let Some(h) = &home {
-        for (p, why) in [
-            (".gitconfig", GIT),
-            (".config/git", GIT),
-            (".bashrc", START),
-            (".bash_profile", START),
-            (".bash_login", START),
-            (".bash_logout", START),
-            (".profile", START),
-            (".zshrc", START),
-            (".zshenv", START),
-            (".zprofile", START),
-            (".zlogin", START),
-            (".zlogout", START),
-            (".config/fish", START),
-            (".config/systemd/user", START),
-            (".config/autostart", START),
-            ("library/launchagents", START),
-            (".cursor/mcp.json", RUNTIME),
-            (".claude.json", RUNTIME),
-            (".claude/settings.json", RUNTIME),
-            (".codex/config.toml", RUNTIME),
-            (".codex", RUNTIME),
-            (".ssh", SECRETS),
-            (".npmrc", SECRETS),
-        ] {
-            v.push((low(&h.join(p)), why));
+    let mut v: Vec<(String, &'static str)> = vec![("/etc/gitconfig".into(), GIT_WHY)];
+    let home = home_dir();
+    let xdg = xdg_config_dir();
+    for r in home_watch_roots().into_iter().filter(|r| r.protect) {
+        if let Some(h) = &home {
+            let p = if r.config {
+                h.join(".config").join(r.rel)
+            } else {
+                h.join(r.rel)
+            };
+            v.push((low(&p), r.why));
+        }
+        if let (true, Some(x)) = (r.config, &xdg) {
+            v.push((low(&x.join(r.rel)), r.why));
         }
     }
     v
@@ -2823,8 +2920,8 @@ fn writes_paths(c: &shell::SimpleCmd) -> bool {
         n if PATH_WRITERS.contains(&n) => true,
         "bun" | "deno" | "tar" | "unzip" | "cpio" => true,
         "sed" | "gsed" => rest.iter().any(|w| {
-            w == "--in-place"
-                || w.starts_with("--in-place=")
+            w.strip_prefix("--i")
+                .is_some_and(|r| "n-place".starts_with(r.split('=').next().unwrap_or("")))
                 || (w.starts_with('-') && !w.starts_with("--") && w.contains('i'))
         }),
         "awk" | "gawk" => rest.iter().any(|w| w == "inplace" || w.contains("inplace")),
@@ -3004,8 +3101,17 @@ fn sed_script_writes(script: &str) -> (Vec<String>, Vec<String>, bool) {
                 i = skip(skip(i + 1, d), d);
             }
             'a' | 'i' | 'c' | 'r' | 'R' | '#' => i = eol(i),
-            ':' | 'b' | 't' | 'T' | 'l' | 'L' | 'q' | 'Q' => {
-                while i < n && !matches!(b[i], ';' | '\n' | '}') {
+            // A label ends at a blank, ';', '}' or the line end; the next command may follow it.
+            ':' | 'b' | 't' | 'T' | 'v' => {
+                while i < n && matches!(b[i], ' ' | '\t') {
+                    i += 1;
+                }
+                while i < n && !matches!(b[i], ' ' | '\t' | ';' | '\n' | '}') {
+                    i += 1;
+                }
+            }
+            'l' | 'L' | 'q' | 'Q' => {
+                while i < n && (b[i].is_ascii_digit() || matches!(b[i], ' ' | '\t')) {
                     i += 1;
                 }
             }
@@ -3064,12 +3170,23 @@ fn sed_writes(c: &shell::SimpleCmd, cwd: &Path) -> (Vec<String>, Vec<String>, bo
     let mut first_word = None;
     let mut files: Vec<String> = Vec::new();
     let mut only_words = false;
-    let read_script_file = |f: Option<String>, scripts: &mut Vec<String>, unseen: &mut bool| match f
-        .map(|f| cwd.join(f))
-        .and_then(|p| std::fs::read_to_string(p).ok())
-    {
-        Some(s) => scripts.push(s),
-        None => *unseen = true,
+    let read_script_file = |f: Option<String>, scripts: &mut Vec<String>, unseen: &mut bool| {
+        // stdin, a device or a /proc fd is whatever the pipe feeds it: never readable here.
+        let special = f.as_deref().is_some_and(|f| {
+            f == "-"
+                || f.starts_with("/dev/")
+                || f.starts_with("/proc/")
+                || f.contains("/proc/self/")
+        });
+        match f
+            .filter(|_| !special)
+            .map(|f| cwd.join(f))
+            .filter(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file()))
+            .and_then(|p| std::fs::read_to_string(p).ok())
+        {
+            Some(s) => scripts.push(s),
+            None => *unseen = true,
+        }
     };
     while i < rest.len() {
         let w = rest[i].as_str();
@@ -3087,6 +3204,12 @@ fn sed_writes(c: &shell::SimpleCmd, cwd: &Path) -> (Vec<String>, Vec<String>, bo
                 None => (long, None),
             };
             i += 1;
+            // getopt_long takes any unambiguous prefix: --expr, --fil, --line.
+            let name = [("expression", 2), ("file", 2), ("line-length", 1)]
+                .iter()
+                .find(|(full, min)| name.len() >= *min && full.starts_with(name))
+                .map(|(full, _)| *full)
+                .unwrap_or(name);
             match name {
                 "expression" => {
                     explicit = true;
@@ -6543,6 +6666,57 @@ mod tests {
         ] {
             assert_eq!(cmd(c), Permission::Allow, "{c}");
         }
+    }
+
+    /// Round 17: a label before the w, getopt prefixes of long options, unreadable script
+    /// files, and the shared home roots (agents, hooks, cursor rules, XDG_CONFIG_HOME).
+    #[test]
+    fn round17_sed_labels_abbreviations_and_home_roots() {
+        for c in [
+            "sed -n ':a;w ~/.bashrc' x",
+            "sed -n ':a w ~/.bashrc' x",
+            "sed -n ': a;w ~/.bashrc' x",
+            "sed -n 'b a;w ~/.bashrc;:a' x",
+            "sed -n 'ta;w ~/.bashrc' x",
+            "sed -n '/x/b;w ~/.bashrc' x",
+            "sed -n '3q;w ~/.bashrc' x",
+            "sed -n 'l 5;w ~/.bashrc' x",
+            "sed --expr='w ~/.zshrc' x",
+            "sed --expre 'w ~/.zshrc' x",
+            "sed --exp='w ~/.zshrc' x",
+            "sed --in 's/a/b/' .github/workflows/ci.yml",
+            "sed --i 's/a/b/' .github/workflows/ci.yml",
+            "tee ~/.claude/agents/x.md",
+            "tee ~/.claude/hooks/h.sh",
+            "tee ~/.cursor/rules/x.mdc",
+            "tee ~/.cursor/hooks.json",
+        ] {
+            assert_eq!(cmd(c), Permission::Deny, "{c}");
+        }
+        for c in [
+            "sed -f /dev/stdin x",
+            "sed -nf /proc/self/fd/0 x",
+            "sed --file=/dev/stdin x",
+            "sed --fil /dev/fd/3 x",
+            "sed -f - x",
+        ] {
+            assert_eq!(cmd(c), Permission::Ask, "{c}");
+        }
+        for c in [
+            "sed -n 'p;:a;n;ba' x",
+            "sed -n '/x/b end;p;:end' x",
+            "sed --quiet 's/a/b/p' x",
+        ] {
+            assert_eq!(cmd(c), Permission::Allow, "{c}");
+        }
+        // With XDG_CONFIG_HOME set, the user services under it are protected like ~/.config's.
+        let x = tempfile::tempdir().unwrap();
+        set_test_dirs(None, Some(x.path().to_path_buf()));
+        let c = format!("tee {}/systemd/user/x.service", x.path().display());
+        assert_eq!(cmd(&c), Permission::Deny, "{c}");
+        let c = format!("tee {}/autostart/x.desktop", x.path().display());
+        assert_eq!(cmd(&c), Permission::Deny, "{c}");
+        set_test_dirs(None, None);
     }
 
     /// Round 14 item 1: git and gh env, subcommand options and URLs that run a program.

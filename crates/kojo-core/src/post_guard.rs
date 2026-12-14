@@ -15066,10 +15066,8 @@ mod tests {
             bin.path().display()
         );
         let (_, a) = t.step("wk1", "true", &job);
-        let o = Command::new("pgrep")
-            .args(["-f", "kojo 30.0174"])
-            .output()
-            .unwrap();
+        let pat = format!("^{}/kojo 30.0174", bin.path().display());
+        let o = Command::new("pgrep").args(["-f", &pat]).output().unwrap();
         let ours: Vec<String> = String::from_utf8_lossy(&o.stdout)
             .split_whitespace()
             .map(|p| format!("{p} (kojo)"))

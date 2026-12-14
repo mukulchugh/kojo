@@ -54,15 +54,48 @@ fn state_dir() -> &'static Path {
     D.get_or_init(|| tempfile::tempdir().unwrap()).path()
 }
 
+/// A throwaway HOME shared by every test that does not need its own: kojo's guard snapshots and
+/// restores files in the home folder, so a test must never run with the machine's real HOME.
+fn test_home() -> &'static Path {
+    static D: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+    let p = D.get_or_init(|| tempfile::tempdir().unwrap()).path();
+    assert_not_real_home(p);
+    p
+}
+
+/// Panics when `home` is the real home folder of the machine running the tests.
+fn assert_not_real_home(home: &Path) {
+    let real = std::env::var_os("HOME").map(PathBuf::from);
+    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    assert!(
+        real.is_none_or(|r| canon(&r) != canon(home)),
+        "a test would run kojo with the real HOME ({}); give it a temp HOME",
+        home.display()
+    );
+}
+
+/// The HOME a command will run with: panics if it is the real one or is not set at all.
+fn assert_isolated(c: &Command) {
+    let home = c
+        .get_envs()
+        .find(|(k, _)| *k == "HOME")
+        .and_then(|(_, v)| v)
+        .unwrap_or_else(|| panic!("a test ran kojo without setting HOME"));
+    assert_not_real_home(Path::new(home));
+}
+
 fn kojo_in(dir: &Path, args: &[&str], stdin: Option<&str>) -> Run {
     let mut c = Command::new(bin());
     c.args(args)
         .current_dir(dir)
+        .env("HOME", test_home())
+        .env_remove("XDG_CONFIG_HOME")
         .env_remove("KOJO_PLUGIN_DIR")
         .env("KOJO_STATE_DIR", state_dir())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    assert_isolated(&c);
     let mut child = c.spawn().unwrap();
     {
         let mut si = child.stdin.take().unwrap();
@@ -76,6 +109,17 @@ fn kojo_in(dir: &Path, args: &[&str], stdin: Option<&str>) -> Run {
         out: String::from_utf8_lossy(&o.stdout).into(),
         err: String::from_utf8_lossy(&o.stderr).into(),
     }
+}
+
+#[test]
+#[should_panic(expected = "real HOME")]
+fn the_real_home_is_refused_as_a_test_home() {
+    assert_not_real_home(Path::new(&std::env::var_os("HOME").unwrap_or("/".into())));
+}
+
+#[test]
+fn test_home_is_not_the_real_home() {
+    assert_not_real_home(test_home());
 }
 
 fn kojo(dir: &Path, args: &[&str]) -> Run {
@@ -1506,6 +1550,7 @@ fn try_pinned_binary_passes_guard() {
         Command::new(&exe)
             .args(args)
             .current_dir(d.path())
+            .env("HOME", test_home())
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .output()
             .unwrap()
@@ -1565,6 +1610,7 @@ fn guard_cli_unreadable_stdin_is_denied() {
     let mut child = Command::new(bin())
         .arg("guard")
         .current_dir(d.path())
+        .env("HOME", test_home())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1828,6 +1874,7 @@ fn round9_post_fails_closed_on_empty_input_and_missing_git() {
         .args(["guard", "--post"])
         .current_dir(d.path())
         .env("PATH", empty.path())
+        .env("HOME", test_home())
         .env("KOJO_STATE_DIR", state_dir())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -2041,6 +2088,7 @@ fn round11_gitignore_doctor_warning_accept_and_global_config() {
         let mut child = Command::new(bin())
             .args(args)
             .current_dir(d.path())
+            .env("HOME", test_home())
             .env("KOJO_STATE_DIR", state_dir())
             .env("GIT_CONFIG_GLOBAL", &gc)
             .stdin(Stdio::piped())
@@ -2099,6 +2147,7 @@ fn kojo_env(dir: &Path, args: &[&str], stdin: &str, env: &[(&str, &Path)]) -> Ru
     let mut c = Command::new(bin());
     c.args(args)
         .current_dir(dir)
+        .env("HOME", test_home())
         .env_remove("KOJO_PLUGIN_DIR")
         .env_remove("XDG_CONFIG_HOME")
         .env_remove("GIT_CONFIG_GLOBAL")
@@ -2109,6 +2158,7 @@ fn kojo_env(dir: &Path, args: &[&str], stdin: &str, env: &[(&str, &Path)]) -> Ru
     for (k, v) in env {
         c.env(k, v);
     }
+    assert_isolated(&c);
     let mut child = c.spawn().unwrap();
     child
         .stdin
@@ -2405,6 +2455,7 @@ fn round13_a_fake_git_on_path_is_never_run() {
         Command::new(bin())
             .args(["doctor", "--json"])
             .current_dir(d.path())
+            .env("HOME", test_home())
             .env("KOJO_GIT", &g)
             .env("KOJO_GIT_SHA", sha)
             .env("KOJO_STATE_DIR", state_dir())
@@ -2446,6 +2497,7 @@ fn round13_init_pins_git_and_doctor_checks_it() {
 }
 
 fn doctor_check(d: &Path, home: &Path, id: &str) -> Value {
+    assert_not_real_home(home);
     let o = Command::new(bin())
         .args(["doctor", "--json"])
         .current_dir(d)
@@ -2565,6 +2617,7 @@ fn git_pin_mismatch_denies_before_the_command() {
             c.arg("--post");
         }
         c.current_dir(d.path())
+            .env("HOME", test_home())
             .env("KOJO_STATE_DIR", state_dir())
             .env("KOJO_GIT", &git_path)
             .env("KOJO_GIT_SHA", sha)

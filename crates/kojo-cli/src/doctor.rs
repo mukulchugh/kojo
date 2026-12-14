@@ -391,6 +391,21 @@ fn checks(root: &Path) -> Vec<Check> {
         )),
         None => {}
     }
+    let links = kojo_core::post_guard::links_in_watched_home();
+    if !links.is_empty() {
+        c.push(warn(
+            "home-links",
+            format!(
+                "files the guard watches are reached through a link: {}",
+                links
+                    .iter()
+                    .map(|(p, to)| format!("{p} -> {to}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            "fine if these are your own links (the guard keeps a link that was there when the state was last checked, and undoes a new or re-pointed one); otherwise remove the link and run kojo guard reset --repo . from your terminal",
+        ));
+    }
     let missing = kojo_core::routines::missing(root);
     if missing.is_empty() {
         c.push(ok(

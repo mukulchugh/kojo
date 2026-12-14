@@ -597,6 +597,9 @@ pub fn home_watch_roots() -> Vec<HomeRoot> {
         r(".claude/skills", false, true, true, true, RUNTIME_WHY),
         r(".claude/commands", false, true, true, true, RUNTIME_WHY),
         r(".codex/rules", false, true, true, true, RUNTIME_WHY),
+        // Codex plugin cache: .mcp.json and hooks of installed plugins (the clone folders and
+        // ~/.codex/.tmp are Codex's own and are not read).
+        r(".codex/plugins", false, true, true, true, RUNTIME_WHY),
         r(".codex", false, true, true, false, RUNTIME_WHY),
         r(".codex/config.toml", false, false, true, true, RUNTIME_WHY),
         r(".codex/config.json", false, false, true, true, RUNTIME_WHY),

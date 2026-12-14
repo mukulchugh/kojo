@@ -2762,6 +2762,19 @@ fn init_in_a_second_worktree_has_no_repo_name_diff() {
     assert!(!diff.contains("\"name\""), "{diff}");
 }
 
+/// Round 21 (N38): doctor warns when ~/.claude (or another watched home folder) is a link.
+#[cfg(unix)]
+#[test]
+fn doctor_warns_when_a_watched_home_folder_is_a_link() {
+    let d = repo_with_config(None);
+    let home = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(target.path(), home.path().join(".claude")).unwrap();
+    let c = doctor_check(d.path(), home.path(), "home-links");
+    assert_eq!(c["status"], "warn", "{c}");
+    assert!(c["detail"].to_string().contains(".claude"), "{c}");
+}
+
 /// Round 19: the owner's guard reset refuses without a terminal (an agent's pipes), and with one
 /// it clears (here: nothing to clear in a repo no step has run in).
 #[test]

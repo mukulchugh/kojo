@@ -242,6 +242,9 @@ pub fn run(root: &Path) -> i32 {
             continue;
         }
         let reply = match serde_json::from_str::<Value>(&line) {
+            Ok(Value::Array(batch)) if batch.is_empty() => Some(
+                json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32600, "message": "invalid request: an empty batch"}}),
+            ),
             Ok(Value::Array(batch)) => {
                 let r: Vec<Value> = batch.iter().filter_map(|m| handle(m, root)).collect();
                 (!r.is_empty()).then(|| Value::Array(r))

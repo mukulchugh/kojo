@@ -113,6 +113,23 @@ pub fn git_program() -> &'static Path {
     )
 }
 
+/// Why the pinned git cannot be trusted: Some(message) when KOJO_GIT is set (the hook pins it)
+/// and the file at that path no longer has the sha256 kojo init pinned (a git upgrade, or a
+/// swap). Then git resolves to nothing, so nothing can be checked and the step must not run.
+pub fn pin_mismatch() -> Option<String> {
+    let (Ok(p), Ok(want)) = (std::env::var("KOJO_GIT"), std::env::var("KOJO_GIT_SHA")) else {
+        return None;
+    };
+    pin_problem(&p, &want)
+}
+
+pub fn pin_problem(path: &str, want: &str) -> Option<String> {
+    if path.is_empty() || sha_of(Path::new(path)).as_deref() == Some(want) {
+        return None;
+    }
+    Some(format!("git at {path} no longer matches the sha256 kojo init pinned (upgraded or swapped), so nothing can be checked. The owner runs kojo init."))
+}
+
 /// The ssh command git is told to use: the system ssh, no ssh config file, no prompts.
 fn ssh_command() -> String {
     let ssh = trusted_tool("ssh");
@@ -195,6 +212,20 @@ pub fn ls_files(root: &Path) -> Option<Vec<String>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_pin_that_does_not_match_is_reported() {
+        let git = trusted_tool("git").display().to_string();
+        let real = sha_of(Path::new(&git)).unwrap();
+        assert_eq!(pin_problem(&git, &real), None);
+        let m = pin_problem(&git, &"0".repeat(64)).unwrap();
+        assert!(
+            m.contains("no longer matches the sha256 kojo init pinned"),
+            "{m}"
+        );
+        assert!(m.contains("The owner runs kojo init"));
+        assert!(pin_problem("/nonexistent/git", &real).is_some());
+    }
+
     use super::*;
 
     /// Round 13 item 3: a remote on an unknown transport (evil::x) never starts a planted

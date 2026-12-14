@@ -261,6 +261,11 @@ pub fn input_leaves(raw: &str) -> (Vec<String>, Vec<String>) {
 }
 
 /// The verdict when the hook input cannot be read at all (a read error or invalid UTF-8).
+/// A deny with a fixed reason, for refusals decided outside the text rules.
+pub fn deny_with(reason: &str) -> Decision {
+    Decision::deny(reason)
+}
+
 pub fn unreadable_input() -> Decision {
     Decision::deny("the hook input could not be read (not UTF-8 or a read error). Nothing unreadable is allowed.")
 }
@@ -1939,7 +1944,13 @@ fn git_config_code(c: &shell::SimpleCmd) -> Option<String> {
     let a = &c.argv;
     let bad = |k: &str, val: Option<&str>| {
         (git_key_runs_code(k) || val.is_some_and(|v| v.starts_with('!'))).then(|| {
-            format!("git -c or --config-env sets {k}, which makes git run a program or read another config file")
+            let lk = k.to_ascii_lowercase();
+            let hint = if lk == "core.pager" || lk.starts_with("pager.") {
+                " To turn paging off, use git --no-pager, which needs no config."
+            } else {
+                ""
+            };
+            format!("git -c or --config-env sets {k}, which makes git run a program or read another config file.{hint}")
         })
     };
     let key_val = |s: &str| {

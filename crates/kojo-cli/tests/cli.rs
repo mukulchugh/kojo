@@ -2533,3 +2533,104 @@ fn round13_init_next_step_names_the_source_for_install() {
         r.out
     );
 }
+
+/// N12: a git that no longer matches its pin must stop the step, not switch the checks off.
+#[test]
+fn git_pin_mismatch_denies_before_the_command() {
+    let d = repo_with_config(None);
+    let git_path = String::from_utf8_lossy(
+        &Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_string();
+    let real = String::from_utf8_lossy(
+        &Command::new("sha256sum")
+            .arg(&git_path)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .split_whitespace()
+    .next()
+    .unwrap()
+    .to_string();
+    let run = |post: bool, sha: &str| {
+        let mut c = Command::new(bin());
+        c.arg("guard");
+        if post {
+            c.arg("--post");
+        }
+        c.current_dir(d.path())
+            .env("KOJO_STATE_DIR", state_dir())
+            .env("KOJO_GIT", &git_path)
+            .env("KOJO_GIT_SHA", sha)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut ch = c.spawn().unwrap();
+        ch.stdin
+            .take()
+            .unwrap()
+            .write_all(br#"{"tool_use_id":"p1","tool_input":{"command":"true"}}"#)
+            .unwrap();
+        let o = ch.wait_with_output().unwrap();
+        (
+            o.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&o.stdout).to_string(),
+            String::from_utf8_lossy(&o.stderr).to_string(),
+        )
+    };
+    let bad = "0".repeat(64);
+    let (_, out, _) = run(false, &bad);
+    assert!(out.contains("\"permission\":\"deny\""), "{out}");
+    assert!(
+        out.contains("no longer matches the sha256 kojo init pinned")
+            && out.contains("The owner runs kojo init"),
+        "{out}"
+    );
+    let (code, out, err) = run(true, &bad);
+    assert_eq!(code, 2, "{out} {err}");
+    assert!(
+        err.contains("no longer matches the sha256 kojo init pinned"),
+        "{err}"
+    );
+    // Control: the right sha runs the step.
+    let (_, out, _) = run(false, &real);
+    assert!(out.contains("\"permission\":\"allow\""), "{out}");
+}
+
+/// Round 14 cheap items: an empty MCP batch is an Invalid Request, the base question lists each
+/// branch once, and the core.pager deny points at --no-pager.
+#[test]
+fn round14_small_fixes() {
+    let d = repo();
+    let r = kojo_in(d.path(), &["mcp"], Some("[]\n"));
+    assert!(r.out.contains("-32600"), "{}", r.out);
+    let r = kojo(d.path(), &["init", "--dry-run", "--json", "--team", "ABC"]);
+    let q = r.json()["questions"].as_array().unwrap().clone();
+    let base = q.iter().find(|x| x["id"] == "base").unwrap()["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o.as_str().unwrap().to_string())
+        .collect::<Vec<_>>();
+    let mut uniq = base.clone();
+    uniq.sort();
+    uniq.dedup();
+    assert_eq!(uniq.len(), base.len(), "{base:?}");
+    let g = kojo_in(
+        d.path(),
+        &["guard"],
+        Some(r#"{"tool_input":{"command":"git -c core.pager=x log"}}"#),
+    );
+    assert!(
+        g.out.contains("deny") && g.err.contains("--no-pager"),
+        "{} {}",
+        g.out,
+        g.err
+    );
+}

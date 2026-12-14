@@ -25,7 +25,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Onboard a repo: detect, ask 5 questions, write kojo.json (never overwrites).
+    /// Onboard a repo: detect, ask up to 6 questions, write kojo.json (never overwrites).
     Init(init::InitArgs),
     /// Check that the repo, kojo.json, adapters, guard and skills are ready.
     Doctor {
@@ -522,6 +522,16 @@ fn run_guard(verify: bool, post: bool) -> i32 {
         println!("{}", d.to_json());
         return d.exit_code();
     }
+    // A git that no longer matches its pin finds no repo, so every check below would see
+    // nothing. Refuse the step (the after step refuses too, further down).
+    if !post {
+        if let Some(msg) = kojo_core::git::pin_mismatch() {
+            let d = guard::deny_with(&msg);
+            eprintln!("{msg}");
+            println!("{}", d.to_json());
+            return d.exit_code();
+        }
+    }
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let root = kojo_core::git::toplevel(&cwd);
     if post {
@@ -534,6 +544,9 @@ fn run_guard(verify: bool, post: bool) -> i32 {
         if raw.trim().is_empty() {
             return blocked("the hook input is empty, so the step cannot be checked");
         }
+        if let Some(msg) = kojo_core::git::pin_mismatch() {
+            return blocked(&msg);
+        }
         let Some(root) = root else {
             let git_runs = kojo_core::git::command(None)
                 .arg("--version")
@@ -541,7 +554,7 @@ fn run_guard(verify: bool, post: bool) -> i32 {
                 .is_ok_and(|o| o.status.success());
             if !git_runs {
                 return blocked(
-                    "git is not installed or does not run, so protected paths cannot be checked",
+                    "git is not installed or does not run, so protected paths cannot be checked. The owner runs kojo init.",
                 );
             }
             println!("{}", serde_json::json!({"continue": true}));

@@ -1005,6 +1005,9 @@ fn add_remote_commits(
             root,
             &[
                 "fetch",
+                // No refmap: the fetch must not move refs/remotes/<remote>/*, or the owner's
+                // commit would stop counting as incoming once a denied step has looked at it.
+                "--refmap=",
                 crate::git::UPLOAD_PACK,
                 "-q",
                 "--no-tags",
@@ -1563,6 +1566,7 @@ pub struct ResignEnv<'a> {
 /// - no step is in flight and no process the last step left running is still alive;
 /// - init was not launched from a detached job (no terminal session);
 /// - the files still wire the guard exactly as this binary writes them (hooks::verify_wiring).
+///
 /// Ok(true) when re-signed, Ok(false) when there was nothing to re-sign.
 pub fn resign_after_init(root: &Path, ticket: &InitTicket) -> Result<bool, String> {
     let exe = crate::hooks::exe_pin()?;
@@ -1604,7 +1608,7 @@ pub fn resign_after_init_in(
         return Err(format!("{x} changed too, which init does not write"));
     }
     if step_in_flight(&dir) {
-        return Err("an agent step is in flight, so this is not the owner's terminal".into());
+        return Err("a step marker (nonce file) is in the state folder: an agent step is in flight, or an earlier step's after-check never ran. Not re-signed; if no step is running, the owner clears it with rm -rf on the state folder".into());
     }
     if !ticket.clean {
         return Err("something changed since the last checked step before init wrote (an edit by anything other than init)".into());
@@ -1632,6 +1636,11 @@ pub fn resign_after_init_in(
 }
 
 pub fn before_in(raw: &str, root: &Path, state: &Path, asked: bool) -> Option<(bool, String)> {
+    // A git that no longer matches its pin resolves to nothing: every comparison would see an
+    // empty repo and the after step would restore nothing. Refuse the step instead.
+    if let Some(m) = crate::git::pin_mismatch() {
+        return Some((true, m));
+    }
     let dir = repo_dir(state, root);
     let blobs = dir.join("blobs");
     let id = step_id(raw);
@@ -2701,6 +2710,53 @@ mod tests {
         );
         let (b, a) = t.step("s4", "true", "");
         assert!(b.is_none() && a.clean());
+    }
+
+    /// N11: the guard's own bounded fetch, run while a denied step checks what the owner's
+    /// remote move brought, must not move refs/remotes/origin/*. After the owner clears the
+    /// record, pulling the owner's CI commit is still incoming and kept, not restored.
+    #[test]
+    fn owner_ci_merge_recover_then_pull_keeps_owner_change() {
+        for mode in ["--no-rebase", "--rebase", "--ff-only"] {
+            let t = setup();
+            assert!(t.step("s0", "true", "").1.clean());
+            let owner = tempfile::tempdir().unwrap();
+            let url = remote_path(&t);
+            sh(
+                owner.path(),
+                &format!(
+                    "git clone -q '{url}' w && cd w && git config user.name o && git config user.email o@example.com && git checkout -q staging && echo 'ci: owner' > {CI} && git commit -qam owner-ci && git push -q origin staging"
+                ),
+            );
+            // A denying step: the owner's push touches a protected path.
+            assert!(
+                pre_denies(&t, "n1"),
+                "{mode}: the owner's push denies the step"
+            );
+            let tracking = Command::new("git")
+                .args(["rev-parse", "refs/remotes/origin/staging"])
+                .current_dir(t.d())
+                .output()
+                .unwrap();
+            let owner_tip = Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(owner.path().join("w"))
+                .output()
+                .unwrap();
+            assert_ne!(
+                tracking.stdout, owner_tip.stdout,
+                "{mode}: the guard's own fetch moved refs/remotes/origin/staging"
+            );
+            // The owner reviews and clears the record; the agent then pulls.
+            std::fs::remove_dir_all(t.st()).unwrap();
+            std::fs::create_dir_all(t.st()).unwrap();
+            assert!(t.step("n2", "true", "").1.clean());
+            let (b, a) = t.step("n3", "true", &format!("git pull -q {mode} origin staging"));
+            assert!(b.is_none_or(|(d, _)| !d), "{mode}");
+            assert!(a.clean(), "{mode}: {}", a.message());
+            let ci = std::fs::read_to_string(t.d().join(CI)).unwrap();
+            assert_eq!(ci, "ci: owner\n", "{mode}: the owner's CI change is kept");
+        }
     }
 
     /// A copy of the test binary standing in for the previous kojo (an upgrade re-pins to the

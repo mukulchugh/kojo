@@ -507,7 +507,15 @@ pub fn questions(det: &Detection) -> Vec<Question> {
                 "Guardrails: which branch do PRs target? (WIP cap stays {} unless --max-wip)",
                 crate::config::MAX_WIP_PRS
             ),
-            options: vec![det.base_branch.clone(), "staging".into(), "main".into()],
+            options: {
+                let mut o = vec![det.base_branch.clone()];
+                for b in ["staging", "main"] {
+                    if !o.iter().any(|x| x == b) {
+                        o.push(b.into());
+                    }
+                }
+                o
+            },
             default: det.base_branch.clone(),
         },
         Question {

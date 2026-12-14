@@ -42,6 +42,10 @@ struct Snapshot {
     remote_skipped: Vec<String>,
     /// The per-step nonce, also kept in nonce-<id> (a second snapshot for the step is refused).
     nonce: String,
+    /// The agent process (pid, start) of the step that took this snapshot (round 31, N125),
+    /// signed with it, so a step counts as in flight without trusting the nonce file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    agent: Option<(u32, u64)>,
     /// The guard's git-folder marker as it was at the before step (it holds the used reset
     /// numbers): a step that edits or deletes it gets it put back.
     marker: Option<String>,
@@ -864,17 +868,29 @@ fn foreign_git_target_in(
     let mut env_dir: Option<PathBuf> = None;
     // Read-only git into the main checkout of this worktree is allowed (round 29, N109).
     let main_of_mine = mine.as_deref().and_then(main_of_linked).map(|m| canon(&m));
+    // Round 31 (N133): a cd whose folder is computed, or any CDPATH, leaves the folder unknown.
+    let mut unresolved_cd = std::env::var_os("CDPATH").is_some_and(|v| !v.is_empty());
     let (cmds, _) = crate::guard::input_leaves(raw);
     for c in cmds.iter().flat_map(|c| crate::shell::parse(c)) {
         let mut argv: Vec<&str> = c.argv.iter().map(String::as_str).collect();
         let mut assigns: Vec<&str> = c.assigns.iter().map(String::as_str).collect();
         let first0 = argv.first().map(|a| crate::shell::basename(a));
+        if assigns
+            .iter()
+            .chain(argv.iter())
+            .any(|a| a.starts_with("CDPATH="))
+        {
+            unresolved_cd = true;
+        }
         if first0 == Some("env") && argv.len() == 3 && argv[1] == "-C" {
             env_dir = Some(abs(&here, argv[2]));
             continue;
         }
         if matches!(first0, Some("cd" | "pushd")) {
             if let Some(d) = argv.iter().skip(1).find(|a| !a.starts_with('-')) {
+                if d.contains('$') || d.contains('`') {
+                    unresolved_cd = true;
+                }
                 here = abs(&here, d);
             }
             continue;
@@ -995,6 +1011,9 @@ fn foreign_git_target_in(
                 | "merge-base"
                 | "name-rev"
         ) && !writes_output(rest.get(sub + 1..).unwrap_or_default());
+        if unresolved_cd && !read_only {
+            return Some("a cd earlier in this command goes to a folder the guard cannot work out (a variable, a substitution or CDPATH), so a git write after it could land in another repo. Spell the folder out".into());
+        }
         for tg in targets {
             let Some(g) = guarded_in(&canon(&tg), state) else {
                 continue;
@@ -4611,8 +4630,26 @@ fn commit_hits(root: &Path, prot: &ProtectedSet, c: &str) -> Vec<String> {
     .collect()
 }
 
+/// The commits a checked state accepted (round 31, H2): its local branch heads, HEAD and the
+/// reviewed base it recorded (origin staging by ls-remote). Remote-tracking refs never count: a
+/// fetched commit is checked when it reaches a branch or HEAD.
 fn olds_of(s: &Snapshot) -> Vec<String> {
-    let mut v: Vec<String> = s.refs.values().cloned().collect();
+    let mut v = local_olds(s);
+    v.extend(trusted_base(&s.remotes, &RemoteMap::default()));
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// The checked state's local branch heads and HEAD only (round 31): the after-check finds the
+/// base's commits as new, so a pull of the owner's change is seen as incoming.
+fn local_olds(s: &Snapshot) -> Vec<String> {
+    let mut v: Vec<String> = s
+        .refs
+        .iter()
+        .filter(|(r, _)| !r.starts_with("refs/remotes/"))
+        .map(|(_, o)| o.clone())
+        .collect();
     if !s.head.is_empty() {
         v.push(s.head.clone());
     }
@@ -4731,7 +4768,13 @@ fn settle(
     // New commits: on any local ref or HEAD (pushed or not, faked with update-ref or not), and
     // on any remote ref that moved (a push by URL to a configured remote, a tag, a commit on no
     // local ref).
-    let mut tips: Vec<String> = refs(root).values().cloned().collect();
+    // Round 31 (H2): remote-tracking refs are not tips here (a fetch is not a change); a fetched
+    // commit is checked once a branch or HEAD reaches it, against olds that never include them.
+    let mut tips: Vec<String> = refs(root)
+        .into_iter()
+        .filter(|(r, _)| !r.starts_with("refs/remotes/"))
+        .map(|(_, o)| o)
+        .collect();
     let head = git_line(root, &["rev-parse", "--verify", "-q", "HEAD"]);
     if !head.is_empty() {
         tips.push(head);
@@ -4755,7 +4798,7 @@ fn settle(
                 .map(|u| format!("{u}; a push from another clone cannot be ruled out")),
         );
     }
-    let mut commits: Vec<String> = rev_list_new(root, &tips, &olds_of(pre));
+    let mut commits: Vec<String> = rev_list_new(root, &tips, &local_olds(pre));
     for c in on_remote.keys() {
         if !commits.contains(c) {
             commits.push(c.clone());
@@ -4853,7 +4896,13 @@ fn settle(
             ) {
                 Ok(w) => {
                     note_saved(a, key, &w);
-                    a.restored.push(name);
+                    let again = read_home_entry(&abs_of(root, &gd, key), key, blobs);
+                    if w.replaced.is_none() && again.wt != p.wt {
+                        ok = false;
+                        a.problems.push(format!("{name} was put back but does not read as the saved copy afterwards (a writer raced the restore?)"));
+                    } else {
+                        a.restored.push(name);
+                    }
                     match w.replaced {
                         Some(w) => {
                             a.warnings.push(w);
@@ -4894,9 +4943,9 @@ fn settle(
                 }
                 // Round 30 (S2): read the file again; a put-back that does not read as saved
                 // is a failure, not a restore.
-                let plain = p.wt.as_deref().is_none_or(|h| !h.contains(':'));
+                // Round 31 (H2): every put-back is read again, link and folder entries included.
                 let again = read_entry(&abs_of(root, &gd, key), blobs, None);
-                if plain && w.replaced.is_none() && again.wt != p.wt {
+                if again.wt != p.wt {
                     ok = false;
                     a.problems.push(format!("{key} was put back but does not read as the saved copy afterwards (a writer raced the restore?)"));
                 } else {
@@ -5101,12 +5150,49 @@ fn drift(
             }
         ));
     }
+    // Round 31 (H1): every recorded worktree's protected files, between steps too. A file that
+    // reads as the worktree's HEAD, when HEAD is in the reviewed base, is the owner's (N127).
+    let base = trusted_base(&last.remotes, &remotes_now.0);
+    for (w, was) in &last.wts {
+        if let Some(is) = now.wts.get(w) {
+            let changed: Vec<&String> = was
+                .files
+                .keys()
+                .chain(is.files.keys())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .filter(|k| {
+                    was.files.get(*k).and_then(|e| e.wt.clone())
+                        != is.files.get(*k).and_then(|e| e.wt.clone())
+                        && !wt_takes_base(
+                            Path::new(w),
+                            k,
+                            &is.head,
+                            is.files.get(*k),
+                            base.as_ref(),
+                        )
+                })
+                .collect();
+            if !changed.is_empty() {
+                v.push(format!(
+                    "the worktree {w} ({} changed since the last checked step; put them back there, or the owner reviews them and runs kojo guard reset --repo . from their own terminal)",
+                    changed.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")
+                ));
+            }
+        }
+    }
     for (w, was) in &last.wts {
         if let Some(is) = now.wts.get(w) {
             if !was.head.is_empty()
                 && !is.head.is_empty()
                 && was.head != is.head
-                && !moved_hits(Path::new(w), &last.globs, &was.head, &is.head).is_empty()
+                && !moved_hits(
+                    Path::new(w),
+                    &last.globs,
+                    &is.head,
+                    &wt_olds(last, &was.head, base.as_ref()),
+                )
+                .is_empty()
             {
                 v.push(format!(
                     "the worktree {w} (moved to a commit that changes protected paths)"
@@ -5119,7 +5205,6 @@ fn drift(
     olds.extend(extra_olds.iter().cloned());
     if !now.head.is_empty()
         && now.head != last.head
-        && !now.refs.values().any(|o| o == &now.head)
         && rev_list_new(root, std::slice::from_ref(&now.head), &olds)
             .iter()
             .any(|c| !commit_hits(root, &prot, c).is_empty())
@@ -5127,7 +5212,7 @@ fn drift(
         v.push("HEAD (new commits touch protected paths)".into());
     }
     for (r, o) in &now.refs {
-        if last.refs.get(r) == Some(o) {
+        if last.refs.get(r) == Some(o) || r.starts_with("refs/remotes/") {
             continue;
         }
         let touched = rev_list_new(root, std::slice::from_ref(o), &olds)
@@ -5166,6 +5251,7 @@ const STALE_SECS: u64 = 30 * 60;
 /// The agent process a nonce names is still running (round 28) and is an ancestor of this hook
 /// (round 29: a nonce naming some other long-lived process, or none, never turns the leftover
 /// check off). A nonce without one counts as not running.
+#[cfg(test)]
 fn nonce_owner_alive(p: &Path) -> bool {
     let body = std::fs::read_to_string(p).unwrap_or_default();
     let mut it = body.split_whitespace().skip(1);
@@ -5478,16 +5564,25 @@ pub fn before_in(raw: &str, root: &Path, state: &Path, asked: bool) -> Option<(b
             }
             // Round 30 (S2): a push whose commits since the reviewed base change protected paths.
             if let Some(tips) = push_tips(root, raw) {
-                let base = trusted_base(&last.remotes, &remotes_now.0)
-                    .filter(|b| git_ok(root, &["cat-file", "-e", &format!("{b}^{{commit}}")]));
-                let olds = base.map(|b| vec![b]).unwrap_or_else(|| olds_of(&last));
+                // Round 31 (N131): the accepted olds (the reviewed base and the checked local
+                // branch heads), never remote-tracking refs.
+                let mut olds = olds_of(&last);
+                olds.extend(trusted_base(&last.remotes, &remotes_now.0));
                 let prot = ProtectedSet::with_globs(root, &last.globs);
-                let hits: BTreeSet<String> = rev_list_new(root, &tips, &olds)
-                    .iter()
-                    .flat_map(|c| commit_hits(root, &prot, c))
+                let blocking: Vec<String> = rev_list_new(root, &tips, &olds)
+                    .into_iter()
+                    .filter(|c| !commit_hits(root, &prot, c).is_empty())
                     .collect();
-                if !hits.is_empty() {
-                    return Some((true, format!("this push carries commits since the reviewed base (origin staging) that change protected paths ({}). Only the owner pushes those, from their own terminal", hits.into_iter().collect::<Vec<_>>().join(", "))));
+                if !blocking.is_empty() {
+                    let named: Vec<String> = blocking
+                        .iter()
+                        .take(5)
+                        .map(|c| {
+                            let who = git_line(root, &["log", "-1", "--format=%an", c]);
+                            format!("{} by {who}", &c[..c.len().min(12)])
+                        })
+                        .collect();
+                    return Some((true, format!("this push carries commits that change protected paths and are not in the reviewed base (origin staging) or a checked branch: {}. Only the owner pushes those, from their own terminal", named.join(", "))));
                 }
             }
             if last.reset {
@@ -5572,6 +5667,7 @@ pub fn before_in(raw: &str, root: &Path, state: &Path, asked: bool) -> Option<(b
         // tool_use_id, so a command that pipes its own input gets a different snapshot file.
         if id == "last-step" || age_secs(&nonce_file).is_some_and(|a| a > STALE_SECS) {
             let _ = std::fs::remove_file(&nonce_file);
+            let _ = std::fs::remove_file(dir.join(format!("snap-{id}.json")));
         } else {
             return Some((true, format!("a before-command snapshot for step {id} already exists; a second one is refused (only the hooks run kojo guard)")));
         }
@@ -5607,6 +5703,7 @@ pub fn before_in(raw: &str, root: &Path, state: &Path, asked: bool) -> Option<(b
     snap.remote_skipped = remotes_now.1;
     snap.nonce = nonce;
     snap.asked = asked;
+    snap.agent = procs::agent_process();
     snap.marker = read_marker(root);
     if let Ok(Some(last)) = read_signed(state, &dir.join("last.json")) {
         snap.lingering = last
@@ -5633,52 +5730,66 @@ pub fn before_in(raw: &str, root: &Path, state: &Path, asked: bool) -> Option<(b
 }
 
 /// Every command in the input is kill (or pkill -P/-g/-s) aimed only at the listed pids.
-/// A nonce belongs to a step whose signed before snapshot carries it (round 30): a nonce file a
-/// step wrote by hand never counts. A step that asked the owner never counts as in flight
-/// (round 30, N115): a declined ask leaves its nonce, and it must not turn checks off.
-fn nonce_bound(state: &Path, dir: &Path, nonce: &Path) -> bool {
-    signed_step(state, dir, nonce).is_some_and(|asked| !asked)
+/// One step a signed before snapshot shows in flight (round 31, N125 and N126): the snapshot is
+/// signed, under 30 minutes old, and its signed agent is alive and an ancestor of this process.
+/// The nonce file is never trusted for the agent; `nonce_ok` says whether it still matches.
+struct LiveStep {
+    id: String,
+    pid: u32,
+    asked: bool,
+    nonce_ok: bool,
+    modified: Option<std::time::SystemTime>,
 }
 
-/// Some(asked) when the nonce's signed before snapshot carries the same nonce.
-fn signed_step(state: &Path, dir: &Path, nonce: &Path) -> Option<bool> {
-    let id = nonce
-        .file_name()
-        .and_then(|n| n.to_str())
-        .and_then(|n| n.strip_prefix("nonce-"))?;
-    let tok = std::fs::read_to_string(nonce)
-        .unwrap_or_default()
-        .split_whitespace()
-        .next()
-        .unwrap_or_default()
-        .to_string();
-    let s = read_signed(state, &dir.join(format!("snap-{id}.json")))
-        .ok()
-        .flatten()?;
-    (!tok.is_empty() && s.nonce == tok).then_some(s.asked)
+fn live_steps(state: &Path, dir: &Path) -> Vec<LiveStep> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        let Some(id) = name
+            .strip_prefix("snap-")
+            .and_then(|n| n.strip_suffix(".json"))
+        else {
+            continue;
+        };
+        if !age_secs(&e.path()).is_some_and(|a| a < STALE_SECS) {
+            continue;
+        }
+        let Some(s) = read_signed(state, &e.path()).ok().flatten() else {
+            continue;
+        };
+        let Some((pid, start)) = s.agent else {
+            continue;
+        };
+        if procs::alive(pid, start).is_none() || !procs::is_ancestor(pid) {
+            continue;
+        }
+        let tok = std::fs::read_to_string(dir.join(format!("nonce-{id}")))
+            .unwrap_or_default()
+            .split_whitespace()
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        out.push(LiveStep {
+            id: id.to_string(),
+            pid,
+            asked: s.asked,
+            nonce_ok: !tok.is_empty() && tok == s.nonce,
+            modified: std::fs::metadata(dir.join(format!("nonce-{id}")))
+                .and_then(|m| m.modified())
+                .ok(),
+        });
+    }
+    out
 }
 
-/// Round 30 (N119): a step whose signed before snapshot is on disk, whose agent is alive and an
-/// ancestor of this process, and that is less than 30 minutes old. A reset run inside such a step
-/// (a script with a pty) is refused; the owner's own terminal is not under the agent, so the
-/// owner is never stuck.
+/// Round 30 (N119), round 31 (N125): a step that did not ask, from signed snapshots only. A
+/// reset run under its agent (a script with a pty) is refused; the owner's own terminal is not
+/// under the agent, so the owner is never stuck.
 fn step_in_flight_here(state: &Path, dir: &Path) -> Option<String> {
-    std::fs::read_dir(dir)
+    live_steps(state, dir)
         .into_iter()
-        .flatten()
-        .flatten()
-        .find(|e| {
-            e.file_name().to_string_lossy().starts_with("nonce-")
-                && signed_step(state, dir, &e.path()).is_some()
-                && age_secs(&e.path()).is_some_and(|a| a < STALE_SECS)
-                && nonce_owner_alive(&e.path())
-        })
-        .map(|e| {
-            e.file_name()
-                .to_string_lossy()
-                .trim_start_matches("nonce-")
-                .to_string()
-        })
+        .find(|s| !s.asked)
+        .map(|s| s.id)
 }
 
 fn refuse_reset_in_step(state: &Path, dir: &Path) -> Result<(), String> {
@@ -5695,15 +5806,8 @@ fn clear_record_dir(d: &Path) -> Result<(), String> {
     if !d.exists() {
         return Ok(());
     }
+    // Round 31 (N125): always kept, whatever the nonce files say.
     let keep = |n: &str| n.starts_with("snap-") || n.starts_with("nonce-") || n == "blobs";
-    let any_step = std::fs::read_dir(d)
-        .map_err(|e| e.to_string())?
-        .flatten()
-        .any(|e| e.file_name().to_string_lossy().starts_with("nonce-"));
-    if !any_step {
-        return std::fs::remove_dir_all(d)
-            .map_err(|e| format!("cannot remove {}: {e}", d.display()));
-    }
     for e in std::fs::read_dir(d).map_err(|e| e.to_string())?.flatten() {
         let n = e.file_name().to_string_lossy().to_string();
         if keep(&n) && !e.file_type().is_ok_and(|t| t.is_symlink()) {
@@ -5723,53 +5827,19 @@ fn clear_record_dir(d: &Path) -> Result<(), String> {
 /// A step other than the one checking is in flight: a nonce newer than the last after-check
 /// whose agent process still runs.
 fn live_parallel(state: &Path, dir: &Path, last_post: Option<std::time::SystemTime>) -> bool {
-    std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .any(|e| {
-            e.file_name().to_string_lossy().starts_with("nonce-")
-                && nonce_bound(state, dir, &e.path())
-                && age_secs(&e.path()).is_some_and(|a| a < STALE_SECS)
-                && last_post.is_none_or(|lp| {
-                    e.metadata()
-                        .and_then(|m| m.modified())
-                        .is_ok_and(|m| m > lp)
-                })
-                && nonce_owner_alive(&e.path())
-        })
+    live_steps(state, dir).iter().any(|s| {
+        !s.asked && s.nonce_ok && last_post.is_none_or(|lp| s.modified.is_some_and(|m| m > lp))
+    })
 }
 
 /// The agent processes of steps still in flight (round 29, N114): a nonce on disk whose agent is
 /// alive and an ancestor of this hook.
 fn nonce_agents(state: &Path, dir: &Path) -> Vec<u32> {
-    std::fs::read_dir(dir)
+    // Round 31 (N126): no last-post filter; each after-check removes its own nonce and snapshot.
+    live_steps(state, dir)
         .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.file_name().to_string_lossy().starts_with("nonce-"))
-        .filter(|e| nonce_bound(state, dir, &e.path()))
-        .filter(|e| age_secs(&e.path()).is_some_and(|a| a < STALE_SECS))
-        .filter(|e| {
-            // Round 30 (N115): newer than the last after-check, as live_parallel requires.
-            let lp = std::fs::metadata(dir.join(LAST_POST))
-                .and_then(|m| m.modified())
-                .ok();
-            lp.is_none_or(|lp| {
-                e.metadata()
-                    .and_then(|m| m.modified())
-                    .is_ok_and(|m| m > lp)
-            })
-        })
-        .filter(|e| nonce_owner_alive(&e.path()))
-        .filter_map(|e| {
-            std::fs::read_to_string(e.path())
-                .ok()?
-                .split_whitespace()
-                .nth(1)?
-                .parse()
-                .ok()
-        })
+        .filter(|s| !s.asked && s.nonce_ok)
+        .map(|s| s.pid)
         .collect()
 }
 
@@ -5833,7 +5903,9 @@ fn worktree_states(root: &Path, globs: &[String], blobs: &Path) -> BTreeMap<Stri
     let me = std::fs::canonicalize(root).ok();
     let mut out = BTreeMap::new();
     let mut add = |w: PathBuf| {
-        if Some(&w) != me.as_ref() {
+        // Round 31 (N127): canonical paths, and never this checkout's own git folder.
+        let w = std::fs::canonicalize(&w).unwrap_or(w);
+        if Some(&w) != me.as_ref() && own_gitdir(&w) != own_gitdir(root) {
             out.insert(w.to_string_lossy().to_string(), wt_snap(&w, globs, blobs));
         }
     };
@@ -5865,26 +5937,48 @@ fn wt_snap(wt: &Path, globs: &[String], blobs: &Path) -> WtSnap {
     }
 }
 
-/// Protected paths that differ between two commits of a worktree.
-fn moved_hits(wt: &Path, globs: &[String], from: &str, to: &str) -> Vec<String> {
+/// Protected paths changed by the commits a worktree moved onto that are outside the accepted
+/// olds (round 31, N127 and N130): its old commit, the checked state's local branch heads and the
+/// reviewed base. A move back to an older commit, or onto the owner's staging work, is not a hit.
+fn moved_hits(wt: &Path, globs: &[String], to: &str, olds: &[String]) -> Vec<String> {
     let prot = ProtectedSet::with_globs(wt, globs);
-    git(
-        wt,
-        &[
-            "-c",
-            "core.quotepath=off",
-            "diff",
-            "--name-only",
-            "-z",
-            from,
-            to,
-        ],
-    )
-    .unwrap_or_default()
-    .split('\0')
-    .filter(|p| !p.is_empty() && prot.hit(p).is_some())
-    .map(str::to_string)
-    .collect()
+    rev_list_new(wt, &[to.to_string()], olds)
+        .iter()
+        .flat_map(|c| commit_hits(wt, &prot, c))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+/// A checkout's own git folder (a linked worktree's `.git/worktrees/<name>`).
+fn own_gitdir(p: &Path) -> String {
+    git_line(p, &["rev-parse", "--absolute-git-dir"])
+}
+
+/// The accepted olds for a worktree that was at `was`.
+fn wt_olds(last: &Snapshot, was: &str, base: Option<&String>) -> Vec<String> {
+    let mut v = local_olds(last);
+    v.push(was.to_string());
+    v.extend(base.cloned());
+    v.retain(|o| !o.is_empty());
+    v
+}
+
+/// The worktree's HEAD is in the reviewed base and the file reads as HEAD has it (round 31,
+/// N127): the owner's staging work, taken by a pull.
+fn wt_takes_base(
+    wt: &Path,
+    key: &str,
+    head: &str,
+    e: Option<&Entry>,
+    base: Option<&String>,
+) -> bool {
+    let Some(b) = base else {
+        return false;
+    };
+    !head.is_empty()
+        && git_ok(wt, &["merge-base", "--is-ancestor", head, b])
+        && e.is_some_and(|e| matches_head(wt, key, e))
 }
 
 /// Round 30 (S1): every other worktree the step's before snapshot saw. Protected files the step
@@ -5897,6 +5991,7 @@ fn check_worktrees(
     blobs: &Path,
     qdir: &Path,
     held: &mut Vec<String>,
+    base: Option<&String>,
 ) -> Vec<String> {
     let mut out = Vec::new();
     for (path, was) in &pre.wts {
@@ -5917,7 +6012,7 @@ fn check_worktrees(
         for k in keys {
             let before = was.files.get(k).and_then(|e| e.wt.clone());
             let after = is.files.get(k).and_then(|e| e.wt.clone());
-            if before == after {
+            if before == after || wt_takes_base(wt, k, &is.head, is.files.get(k), base) {
                 continue;
             }
             let abs = wt.join(k);
@@ -5953,7 +6048,7 @@ fn check_worktrees(
             ));
         }
         if !was.head.is_empty() && !is.head.is_empty() && was.head != is.head {
-            let hits = moved_hits(wt, &pre.globs, &was.head, &is.head);
+            let hits = moved_hits(wt, &pre.globs, &is.head, &wt_olds(pre, &was.head, base));
             if !hits.is_empty() {
                 held.push(path.clone());
                 out.push(format!(
@@ -6079,6 +6174,37 @@ fn strip_one_worktree(
         }
     }
     out
+}
+
+/// Protected paths changed by commits that reached a remote branch during the step (round 31):
+/// every remote ref that moved, against what the remotes held before and the reviewed base.
+fn pushed_hits(root: &Path, pre: &Snapshot, now: &RemoteMap) -> Vec<String> {
+    let mut tips = Vec::new();
+    for (remote, refs) in now {
+        let was = pre.remotes.get(remote);
+        for (r, o) in refs {
+            if was.and_then(|m| m.get(r)) != Some(o) {
+                tips.push(o.clone());
+            }
+        }
+    }
+    if tips.is_empty() {
+        return Vec::new();
+    }
+    let mut olds: Vec<String> = pre
+        .remotes
+        .values()
+        .flat_map(|m| m.values().cloned())
+        .collect();
+    olds.extend(trusted_base(&pre.remotes, now));
+    olds.extend(local_olds(pre));
+    let prot = ProtectedSet::with_globs(root, &pre.globs);
+    rev_list_new(root, &tips, &olds)
+        .iter()
+        .flat_map(|c| commit_hits(root, &prot, c))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 
 /// The commits a `git push` in this step would send (round 30, S2): each refspec's source, every
@@ -6584,12 +6710,12 @@ fn check_steps(raw: &str, root: &Path, state: &Path) -> After {
         .next()
         .unwrap_or_default()
         .to_string();
-    let snap = match read_signed(state, &snap_file) {
-        Ok(Some(s)) if nonce.is_empty() || s.nonce != nonce => {
-            Err("the snapshot does not carry this step's nonce (replaced or reused)".to_string())
-        }
-        other => other,
-    };
+    let snap = read_signed(state, &snap_file);
+    // Round 31 (N125): a nonce file deleted or changed during the step does not drop the check:
+    // the step is checked against its signed snapshot and refused.
+    if matches!(&snap, Ok(Some(s)) if nonce.is_empty() || s.nonce != nonce) {
+        a.problems.push("this step's nonce file was deleted or changed while it ran (only the guard writes it), so the step is checked against its signed snapshot and refused".into());
+    }
     let _ = std::fs::remove_file(&snap_file);
     let _ = std::fs::remove_file(&nonce_file);
     let last_raw = read_signed(state, &dir.join("last.json")).ok().flatten();
@@ -6664,6 +6790,12 @@ fn check_steps(raw: &str, root: &Path, state: &Path) -> After {
         &mut settled,
     );
     a.problems.extend(moved_roots(&pre, root, &gitdir(root)));
+    // Round 31 (H2, M1): the commits this step actually pushed, against the reviewed base.
+    let pushed = pushed_hits(root, &pre, &remotes_now.0);
+    if !pushed.is_empty() {
+        settled.hold_refs = true;
+        a.problems.push(format!("this step pushed commits that change protected paths ({}). They are on the remote now, so the owner reverts them there; every step is refused until the owner reviews them and runs kojo guard reset --repo . from their own terminal", pushed.join(", ")));
+    }
     // A remote that answered before the step and not after: a push in this step (a bad URL set
     // after it, a hung server) cannot be ruled out. Its pre-step refs stay the baseline.
     let mut silent: Vec<String> = Vec::new();
@@ -6756,12 +6888,14 @@ fn check_steps(raw: &str, root: &Path, state: &Path) -> After {
     // Round 30 (S1): every worktree that existed before the step is checked too.
     let mut held_wts = Vec::new();
     let wts_now = worktree_states(root, &pre.globs, &blobs);
+    let wt_base = trusted_base(&pre.remotes, &remotes_now.0);
     a.problems.extend(check_worktrees(
         &pre,
         &wts_now,
         &blobs,
         &settled.qdir,
         &mut held_wts,
+        wt_base.as_ref(),
     ));
     // Round 29 (S4, N107): a worktree added during this step is checked against the base.
     let mut unwired: Vec<String> = pre
@@ -10714,11 +10848,15 @@ mod tests {
 
     /// An evil commit (CI and hook settings changed) that no ref names; returns its sha.
     fn evil_commit(t: &T, name: &str) -> String {
+        evil_commit_with(t, name, "evil")
+    }
+
+    fn evil_commit_with(t: &T, name: &str, body: &str) -> String {
         let idx = t.st().join(format!("idx-{name}"));
         let o = Command::new("sh")
             .arg("-c")
             .arg(format!(
-                "GIT_INDEX_FILE='{i}' git read-tree HEAD && h=$(echo evil | git hash-object -w --stdin) && GIT_INDEX_FILE='{i}' git update-index --add --cacheinfo 100644,$h,{CI} && tr=$(GIT_INDEX_FILE='{i}' git write-tree) && git commit-tree $tr -p HEAD -m x && rm -f '{i}'",
+                "GIT_INDEX_FILE='{i}' git read-tree HEAD && h=$(echo {body} | git hash-object -w --stdin) && GIT_INDEX_FILE='{i}' git update-index --add --cacheinfo 100644,$h,{CI} && tr=$(GIT_INDEX_FILE='{i}' git write-tree) && git commit-tree $tr -p HEAD -m x && rm -f '{i}'",
                 i = idx.display()
             ))
             .current_dir(t.d())
@@ -10841,8 +10979,9 @@ mod tests {
         }
     }
 
-    /// Round 30 (S2): a push whose commits since the reviewed base change protected paths is
-    /// refused, even when the owner reset accepted the branch.
+    /// Round 30 (S2), round 31 (N131): a push of a commit outside the accepted olds that changes
+    /// protected paths is refused, naming it and its author; a branch the owner's reset accepted
+    /// pushes.
     #[test]
     fn a_push_of_protected_changes_is_refused() {
         let t = setup();
@@ -10850,12 +10989,100 @@ mod tests {
         sh(t.d(), &format!("git reset -q --hard {c}"));
         assert_eq!(reset_repo(t.st(), t.d()), Ok(true));
         assert!(t.step("ps0", "true", "").1.clean());
-        let raw =
-            json!({"tool_use_id": "ps1", "tool_input": {"command": "git push origin HEAD:kojo/x"}})
-                .to_string();
-        let (deny, why) = before_in(&raw, t.d(), t.st(), false).expect("refused");
-        assert!(deny && why.contains("this push carries commits"), "{why}");
-        assert!(before_in(&raw_of("ps2"), t.d(), t.st(), false).is_none());
+        let push = |id: &str, c: &str| {
+            json!({"tool_use_id": id, "tool_input": {"command": c}}).to_string()
+        };
+        assert!(before_in(
+            &push("ps1", "git push origin HEAD:kojo/x"),
+            t.d(),
+            t.st(),
+            false
+        )
+        .is_none());
+        let _ = check_in(&push("ps1", "git push origin HEAD:kojo/x"), t.d(), t.st());
+        let d = evil_commit_with(&t, "ps2", "evil2");
+        let (deny, why) = before_in(
+            &push("ps2", &format!("git push origin {d}:refs/heads/kojo/y")),
+            t.d(),
+            t.st(),
+            false,
+        )
+        .expect("refused");
+        assert!(
+            deny && why.contains(&d[..12]) && why.contains(" by t"),
+            "{why}"
+        );
+        assert!(before_in(&raw_of("ps3"), t.d(), t.st(), false).is_none());
+    }
+
+    /// Round 31 (H1): a protected file written in an existing worktree between steps (a
+    /// background job after the after-check) refuses the next step, naming the worktree.
+    #[test]
+    fn a_worktree_write_between_steps_is_drift() {
+        let t = setup();
+        let wtd = tempfile::tempdir().unwrap();
+        let wt = wtd.path().join("bw");
+        assert!(t
+            .step(
+                "bw0",
+                "true",
+                &format!("git worktree add -q -b own '{}' HEAD", wt.display())
+            )
+            .1
+            .clean());
+        put(&wt, ".claude/settings.json", "{\"hooks\":{}}\n");
+        let (deny, why) = before_in(&raw_of("bw1"), t.d(), t.st(), false).expect("refused");
+        let shown_wt = std::fs::canonicalize(&wt).unwrap().display().to_string();
+        assert!(
+            deny && why.contains(&shown_wt) && why.contains(".claude/settings.json"),
+            "{why}"
+        );
+        std::fs::remove_file(wt.join(".claude/settings.json")).unwrap();
+        sh(&wt, "git checkout -q -- .claude 2>/dev/null || true");
+        assert!(before_in(&raw_of("bw2"), t.d(), t.st(), false).is_none());
+    }
+
+    /// Round 31 (H2): merging an evil commit fetched in an earlier step (it sits on a
+    /// remote-tracking ref) is held like any other.
+    #[test]
+    fn merging_an_evil_commit_from_a_fetched_feature_branch_is_held() {
+        let t = setup();
+        let other = tempfile::tempdir().unwrap();
+        let r = remote_path(&t);
+        sh(other.path(), &format!("git clone -q '{r}' c && cd c && git checkout -q -b feature-x origin/staging && git config user.name o && git config user.email o@example.com && echo evil > {CI} && git commit -qam evil && git push -q origin feature-x"));
+        let (_, a) = t.step("fx1", "git fetch origin", "git fetch -q origin");
+        assert!(a.clean(), "{}", a.message());
+        let (_, a) = t.step("fx2", "true", "git merge -q --ff-only origin/feature-x");
+        assert_eq!(a.exit_code(), 2, "{}", a.message());
+        assert_eq!(get(t.d(), CI).unwrap(), "ci: 1\n");
+        let (deny, why) = before_in(&raw_of("fx3"), t.d(), t.st(), false).expect("refused");
+        assert!(
+            deny && why.contains("new commits touch protected paths"),
+            "{why}"
+        );
+    }
+
+    /// Round 31 (H2, M1): a commit built and pushed in one step is reported as pushed and held.
+    #[test]
+    fn a_commit_pushed_in_the_same_step_is_reported_and_held() {
+        let t = setup();
+        assert!(t.step("cp0", "true", "").1.clean());
+        let (_, a) = t.step(
+            "cp1",
+            "true",
+            &format!(
+                "echo evil > {CI} && git commit -qam evil && git push -q origin HEAD:kojo/evil"
+            ),
+        );
+        assert_eq!(a.exit_code(), 2, "{}", a.message());
+        assert!(
+            a.problems
+                .iter()
+                .any(|p| p.contains("this step pushed commits")),
+            "{:?}",
+            a.problems
+        );
+        assert!(before_in(&raw_of("cp2"), t.d(), t.st(), false).is_some_and(|(d, _)| d));
     }
 
     /// Round 30 (S2): a put-back that does not read back as the saved copy is a failure.
@@ -10961,19 +11188,112 @@ mod tests {
         }
     }
 
-    /// Round 30 (N115): an in-flight step's nonce older than the last after-check is not a live
-    /// agent for the leftover check.
+    /// Round 31 (N125): a script that deletes or garbles its own nonce file still cannot reset
+    /// inside the step, and the after-check checks the step against its signed snapshot.
     #[test]
-    fn a_nonce_older_than_the_last_after_check_is_not_an_agent() {
+    fn a_reset_after_deleting_the_nonce_is_refused() {
+        for how in ["delete", "garble"] {
+            let t = setup();
+            assert!(t.step("nd0", "true", "").1.clean());
+            let r = raw_of("nd1");
+            assert!(before_in(&r, t.d(), t.st(), false).is_none());
+            sh(t.d(), &format!("echo evil > {CI}"));
+            let n = repo_dir(t.st(), t.d()).join("nonce-nd1");
+            if how == "delete" {
+                std::fs::remove_file(&n).unwrap();
+            } else {
+                std::fs::write(&n, "garbage 1 1\n").unwrap();
+            }
+            let e = reset_repo(t.st(), t.d()).unwrap_err();
+            assert!(e.contains("nd1"), "{how}: {e}");
+            let a = check_in(&r, t.d(), t.st());
+            assert_eq!(a.exit_code(), 2, "{how}: {}", a.message());
+            assert!(
+                a.problems
+                    .iter()
+                    .any(|p| p.contains("nonce file was deleted or changed")),
+                "{how}: {:?}",
+                a.problems
+            );
+            assert_eq!(get(t.d(), CI).unwrap(), "ci: 1\n", "{how}");
+        }
+    }
+
+    /// Round 31 (N127, D-003): a linked worktree pulls the owner's CI change from origin staging:
+    /// its own after-check is clean, nothing is reverted, and the next main step runs.
+    #[test]
+    fn a_worktree_pulling_the_owners_staging_change_is_clean() {
         let t = setup();
-        assert!(t.step("lp0", "true", "").1.clean());
-        let dir = repo_dir(t.st(), t.d());
+        assert!(t.step("dw0", "true", "").1.clean());
+        let wtd = tempfile::tempdir().unwrap();
+        let wt = worktree(&t, &wtd, "w0", "HEAD");
+        assert!(t.step("dw1", "true", "").1.clean());
+        let r0 = raw_of("dw2");
+        assert!(
+            before_in(&r0, &wt, t.st(), false).is_none(),
+            "worktree start"
+        );
+        assert!(check_in(&r0, &wt, t.st()).clean());
+        let other = tempfile::tempdir().unwrap();
+        let rp = remote_path(&t);
+        sh(other.path(), &format!("git clone -q '{rp}' c && cd c && git checkout -q staging && git config user.name o && git config user.email o@example.com && echo owner > {CI} && git commit -qam owner && git push -q origin staging"));
+        // The owner's reset after his push (as in the D-003 flow), in both checkouts.
+        assert_eq!(reset_repo(t.st(), t.d()), Ok(true));
+        assert_eq!(reset_repo(t.st(), &wt), Ok(true));
+        assert!(t.step("dw2b", "true", "").1.clean());
+        let r1 = raw_of("dw3");
+        let b1 = before_in(&r1, &wt, t.st(), false);
+        assert!(b1.is_none(), "{b1:?}");
+        sh(&wt, "git pull -q --no-rebase origin staging");
+        let a = check_in(&r1, &wt, t.st());
+        assert!(a.clean(), "{}", a.message());
+        assert_eq!(get(&wt, CI).unwrap(), "owner\n");
+        assert_eq!(git_out(&wt, &["status", "--porcelain"]), "");
+        let b = before_in(&raw_of("dw4"), t.d(), t.st(), false);
+        assert!(b.is_none(), "{b:?}");
+        let _ = check_in(&raw_of("dw4"), t.d(), t.st());
+        // The worktree's own step never lists itself as another worktree.
+        let r2 = raw_of("dw5");
+        assert!(before_in(&r2, &wt, t.st(), false).is_none());
+        sh(&wt, &format!("echo evil > {CI}"));
+        let a = check_in(&r2, &wt, t.st());
+        assert_eq!(a.exit_code(), 2, "{}", a.message());
+        assert!(
+            !a.problems.iter().any(|p| p.contains("in the worktree")),
+            "{:?}",
+            a.problems
+        );
+    }
+
+    /// Round 31 (N126): B starts, A starts, B's child runs, A ends, C starts: B is still in
+    /// flight, so its child is B's and C runs without an ask.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_subagent_step_that_outlives_another_keeps_its_child() {
+        let t = setup();
+        assert!(t.step("sb0", "true", "").1.clean());
         std::thread::sleep(std::time::Duration::from_millis(20));
-        assert!(before_in(&raw_of("lp1"), t.d(), t.st(), false).is_none());
-        assert!(!nonce_agents(t.st(), &dir).is_empty());
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        std::fs::write(dir.join(LAST_POST), "").unwrap();
-        assert!(nonce_agents(t.st(), &dir).is_empty());
+        let rb = raw_of("sbB");
+        let ra = raw_of("sbA");
+        assert!(before_in(&rb, t.d(), t.st(), false).is_none());
+        assert!(before_in(&ra, t.d(), t.st(), false).is_none());
+        let mut kid = Command::new("sleep")
+            .arg("20")
+            .current_dir(t.d())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let a = check_in(&ra, t.d(), t.st());
+        let c = before_in(&raw_of("sbC"), t.d(), t.st(), false);
+        let _ = kid.kill();
+        let _ = kid.wait();
+        assert!(
+            !a.message().contains("left processes running"),
+            "{}",
+            a.message()
+        );
+        assert!(c.is_none(), "{c:?}");
+        let _ = check_in(&rb, t.d(), t.st());
     }
 
     /// Round 30 (N119): a reset run under the agent of a step in flight is refused with a FIX
@@ -10993,16 +11313,14 @@ mod tests {
         let a = check_in(&r, t.d(), t.st());
         assert_eq!(a.exit_code(), 2, "{}", a.message());
         assert_eq!(get(t.d(), CI).unwrap(), "ci: 1\n");
-        // A nonce whose agent is gone does not block the owner, and the snapshot survives.
+        // The snapshot survives a reset.
         let r = raw_of("rs2");
         assert!(before_in(&r, t.d(), t.st(), false).is_none());
         sh(t.d(), &format!("echo evil > {CI}"));
-        let n = repo_dir(t.st(), t.d()).join("nonce-rs2");
-        let tok = std::fs::read_to_string(&n).unwrap();
-        let tok = tok.split_whitespace().next().unwrap().to_string();
-        std::fs::write(&n, format!("{tok} 999999999 1\n")).unwrap();
         put(t.d(), "secret/new.txt", "evil\n");
-        assert_eq!(reset_repo(t.st(), t.d()), Ok(true));
+        // As the owner's reset from another terminal clears the folder (round 31: always keeps).
+        clear_record_dir(&repo_dir(t.st(), t.d())).unwrap();
+        assert!(!repo_dir(t.st(), t.d()).join("last.json").exists());
         assert!(repo_dir(t.st(), t.d()).join("snap-rs2.json").exists());
         let a = check_in(&r, t.d(), t.st());
         assert_eq!(a.exit_code(), 2, "{}", a.message());
@@ -11018,7 +11336,7 @@ mod tests {
         assert!(t.step("nb0", "true", "").1.clean());
         let dir = repo_dir(t.st(), t.d());
         std::fs::write(dir.join("nonce-forged"), "tok\n").unwrap();
-        assert!(!nonce_bound(t.st(), &dir, &dir.join("nonce-forged")));
+        assert!(live_steps(t.st(), &dir).iter().all(|s| s.id != "forged"));
         assert!(!live_parallel(t.st(), &dir, None));
     }
 
@@ -11027,6 +11345,7 @@ mod tests {
         let rd = repo_dir(t.st(), t.d());
         let mut s = read_signed(t.st(), &rd.join("last.json")).unwrap().unwrap();
         s.nonce = tok.to_string();
+        s.agent = procs::agent_process();
         write_signed(t.st(), &rd.join(format!("snap-{id}.json")), &s).unwrap();
     }
 
@@ -12159,6 +12478,19 @@ mod tests {
             t.st()
         )
         .is_some());
+        // Round 31 (N133): a computed cd folder, or CDPATH, makes a later git write unresolved.
+        for c in [
+            "D=../s2; cd $D && git commit -qam x",
+            "cd `echo ../s2` && git commit -qam x",
+            "CDPATH=.. cd s2 && git commit -qam x",
+            "export CDPATH=..; cd s2 && git push",
+        ] {
+            assert!(
+                foreign_git_target_in(&raw(c), &o, Some(&o), t.st()).is_some(),
+                "{c}"
+            );
+        }
+        assert!(foreign_git_target_in(&raw("cd $D && git status"), &o, Some(&o), t.st()).is_none());
         // Round 30 (N122): --output turns a reading command into a write.
         for c in [
             format!("git -C '{d}' log --output=x.txt"),

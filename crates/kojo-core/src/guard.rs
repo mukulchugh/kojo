@@ -1423,6 +1423,16 @@ fn tree_targets(c: &shell::SimpleCmd) -> Vec<String> {
 /// `kill` argv that names a pid of 0 or below (round 30, M1), after any signal flag or `--`.
 fn kill_hits_group(argv: &[String]) -> bool {
     let a: Vec<&str> = argv.iter().skip(1).map(String::as_str).collect();
+    // Round 31: a computed pid (`$((-1))`, `-$`, `$(pgrep ...)`) could be 0 or below.
+    if a.iter()
+        .any(|x| x.starts_with("-$") || x.contains("$SUBST") || x.contains("$(") || x.contains('`'))
+    {
+        return true;
+    }
+    // `kill -1` alone names a signal and no pid.
+    if a.len() == 1 && a[0].starts_with('-') && a[0] != "--" {
+        return false;
+    }
     let mut i = 0;
     match a.first().copied() {
         Some("-l" | "-L" | "--list" | "--table") => return false,
@@ -1436,6 +1446,46 @@ fn kill_hits_group(argv: &[String]) -> bool {
         .skip(i)
         .filter(|x| **x != "--")
         .any(|x| x.parse::<i64>().is_ok_and(|n| n <= 0))
+}
+
+/// pkill or killall with -u (every process of a user) or a pattern that matches everything
+/// (round 31).
+fn kills_by_user_or_all(argv: &[String]) -> bool {
+    let a: Vec<&str> = argv.iter().skip(1).map(String::as_str).collect();
+    a.iter().any(|w| {
+        *w == "-u"
+            || w.starts_with("--user")
+            || (w.starts_with('-') && !w.starts_with("--") && w.contains('u') && w.len() <= 3)
+    }) || a
+        .iter()
+        .filter(|w| !w.starts_with('-'))
+        .any(|w| !w.is_empty() && w.chars().all(|ch| ".*+?^$|()[]{}".contains(ch)))
+}
+
+/// A step that runs a script file (round 31, M1): a command named by a path, an interpreter
+/// given a file, or a project script runner.
+fn runs_script_file(c: &shell::SimpleCmd) -> bool {
+    let Some(first) = c.argv.first() else {
+        return false;
+    };
+    if first.contains('/') && !first.starts_with("/usr/") && !first.starts_with("/bin/") {
+        return true;
+    }
+    let name = c.name();
+    let file_arg = || {
+        c.argv.iter().skip(1).any(|w| !w.starts_with('-'))
+            && !c.argv.iter().skip(1).any(|w| w == "-c" || w == "-e")
+    };
+    match name {
+        "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish" | "python" | "python3" | "node"
+        | "ruby" | "perl" | "php" | "tsx" | "ts-node" | "source" | "." => file_arg(),
+        "deno" | "bun" => c.argv.get(1).is_some_and(|w| w == "run"),
+        "npm" | "pnpm" | "yarn" => c.argv.get(1).is_some_and(|w| {
+            matches!(w.as_str(), "run" | "run-script" | "exec" | "test" | "start")
+        }),
+        "make" | "just" | "npx" => true,
+        _ => false,
+    }
 }
 
 pub(crate) fn git_sub_index(rest: &[&str]) -> usize {
@@ -3435,10 +3485,22 @@ fn structured(cmd: &str, paths: &Paths, v: &mut Verdicts) {
     let mut after_xargs = false;
     let mut earlier_writes = false;
     let mut prev_writes = false;
+    let (mut pushes, mut commits, mut scripts) = (false, false, false);
     for c in shell::parse(cmd) {
         earlier_writes |= std::mem::take(&mut prev_writes);
         prev_writes = !read_only_step(&c);
         let name = c.name().to_string();
+        if name == "git" {
+            match shell::git_call(&c.argv).sub.as_deref() {
+                Some("push") => pushes = true,
+                Some(
+                    "commit" | "merge" | "rebase" | "cherry-pick" | "revert" | "am" | "pull"
+                    | "commit-tree" | "replace" | "filter-branch" | "update-ref",
+                ) => commits = true,
+                _ => {}
+            }
+        }
+        scripts |= runs_script_file(&c);
         let fed_by_xargs = std::mem::take(&mut after_xargs);
         if name == "xargs" && c.argv.len() == 1 {
             after_xargs = true;
@@ -3487,6 +3549,22 @@ fn structured(cmd: &str, paths: &Paths, v: &mut Verdicts) {
             )));
         }
         // Round 30 (M1): kill aimed at a process group or every process (pid 0 or below).
+        if matches!(name.as_str(), "pkill" | "killall") && kills_by_user_or_all(&c.argv) {
+            v.add(Some((
+                Permission::Deny,
+                format!("{name} by user or with a match-everything pattern signals every process of the user (the guard's own included); name the pids"),
+            )));
+        }
+        if name == "systemd-run"
+            && c.argv
+                .iter()
+                .any(|w| w == "--user" || w.starts_with("--user="))
+        {
+            v.add(Some((
+                Permission::Deny,
+                "systemd-run --user starts a job outside this session that the guard never sees end; ask the owner".into(),
+            )));
+        }
         if name == "kill" && kill_hits_group(&c.argv) {
             v.add(Some((
                 Permission::Deny,
@@ -3965,6 +4043,14 @@ fn structured(cmd: &str, paths: &Paths, v: &mut Verdicts) {
             }
         }
     }
+    // Round 31 (M1): a push in a step that also makes commits or runs a script file pushes
+    // what the before check never saw.
+    if pushes && (commits || scripts) {
+        v.add(Some((
+            Permission::Deny,
+            "this step pushes and also makes commits or runs a script file, so what it pushes is never checked first. Commit (or run the script) in one step, then push in its own step".into(),
+        )));
+    }
 }
 
 fn cached_regex(p: &str) -> Regex {
@@ -4293,7 +4379,43 @@ mod tests {
         ] {
             assert_eq!(cmd(c), Permission::Deny, "{c}");
         }
-        for c in ["kill -9 123", "kill 4242", "kill -l"] {
+        for c in [
+            "kill $((-1))",
+            "kill -9 -$",
+            "kill $(pgrep sleep)",
+            "kill -9 $(echo -1)",
+            "kill -- -$",
+            "kill -9 -$PPID",
+            "pkill -u box",
+            "killall -u box",
+            "pkill .",
+            "pkill '.*'",
+            "systemd-run --user sleep 9",
+        ] {
+            assert_eq!(cmd(c), Permission::Deny, "{c}");
+        }
+        for c in [
+            "kill -9 123",
+            "kill 4242",
+            "kill -l",
+            "kill -1",
+            "pkill -f my-dev-server",
+        ] {
+            assert_ne!(cmd(c), Permission::Deny, "{c}");
+        }
+    }
+
+    #[test]
+    fn a_push_with_commits_or_a_script_in_the_same_step_is_denied() {
+        for c in [
+            "git commit -qam x && git push origin HEAD:kojo/x",
+            "./build.sh && git push",
+            "bash deploy.sh; git push origin kojo/x",
+            "git merge kojo/y && git push",
+        ] {
+            assert_eq!(cmd(c), Permission::Deny, "{c}");
+        }
+        for c in ["git push origin kojo/x", "git status && git push"] {
             assert_ne!(cmd(c), Permission::Deny, "{c}");
         }
     }

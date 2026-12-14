@@ -108,6 +108,15 @@ Or in Claude Code, from the marketplace: `/plugin marketplace add <owner>/kojo`,
 - **Moved owner links:** the message says how to keep the new link.
 - **git log and git diff with `--output`** count as writes when aimed at another managed repo.
 
+**Round 31 changes.**
+- **Worktree files between steps:** a protected file changed in any recorded worktree between steps refuses the next step, naming the worktree. Files that match a worktree HEAD inside origin staging (the owner's work, taken by a pull) are fine.
+- **Accepted commits:** origin staging (by the guard's own ls-remote) plus the checked local branch heads. Remote-tracking refs never count, so merging a fetched feature commit that changes protected paths is held. A worktree that moves back to an older commit, or onto origin staging, is not a change.
+- **Pushes:** a push in a step that also makes commits or runs a script file is denied. Commits a step actually pushed that change protected paths are reported as pushed and held. A refused push names the commits and their authors.
+- **Signed steps:** each before snapshot signs its agent process. A step counts as in flight from its signed snapshot, never from the nonce file, so deleting the nonce does not open a reset. A step whose nonce file was deleted or changed is checked against its snapshot and refused. A reset always keeps step snapshots.
+- **Concurrent subagents:** a subagent step that outlives another's after-check keeps its own child processes.
+- **cd you cannot see:** a cd into a computed folder (a variable or substitution) or with CDPATH set makes a later git write in the same command refused.
+- **Kill:** computed pids (`$((-1))`, `-$`, `$(pgrep ...)`), `pkill` or `killall` with `-u` or a match-everything pattern, and `systemd-run --user` are denied. `kill -1` with no pid runs.
+
 ## Quickstart
 
 1. **Fork or clone** this repository for your team's factory configuration.

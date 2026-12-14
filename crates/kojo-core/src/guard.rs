@@ -582,6 +582,7 @@ pub fn home_watch_roots() -> Vec<HomeRoot> {
         ),
         r(".claude/agents", false, true, true, true, RUNTIME_WHY),
         r(".claude/hooks", false, true, true, true, RUNTIME_WHY),
+        r(".claude/plugins", false, true, true, true, RUNTIME_WHY),
         r(".codex", false, true, true, false, RUNTIME_WHY),
         r(".codex/config.toml", false, false, true, true, RUNTIME_WHY),
         r(".codex/config.json", false, false, true, true, RUNTIME_WHY),

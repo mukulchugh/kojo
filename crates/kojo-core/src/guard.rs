@@ -1555,9 +1555,22 @@ fn git_sub_makes_no_commits(sub: &str) -> bool {
 /// A pkill or killall pattern that matches the empty string matches every process (round 32,
 /// N141): '', '.*', 'a*', '^', '(x)?', 'x|'; one made only of regex signs ('.') matches any name.
 fn pattern_matches_all(p: &str) -> bool {
+    // Round 33: one that matches every common process name ('[a-z]', '\w') is match-all too.
+    const NAMES: [&str; 10] = [
+        "kojo", "sh", "bash", "node", "claude", "git", "sleep", "cargo", "python3", "codex",
+    ];
     p.is_empty()
         || p.chars().all(|ch| ".*+?^$|()[]{}".contains(ch))
-        || regex::Regex::new(p).is_ok_and(|r| r.is_match(""))
+        || regex::Regex::new(p).is_ok_and(|r| r.is_match("") || NAMES.iter().all(|n| r.is_match(n)))
+}
+
+/// pgrep with a match-all pattern (round 33): its list feeds a kill the guard cannot see.
+fn pgrep_matches_all(argv: &[String]) -> bool {
+    let a: Vec<&str> = argv.iter().skip(1).map(String::as_str).collect();
+    a.iter().enumerate().any(|(i, w)| {
+        (*w == "-f" && a.get(i + 1).is_some_and(|p| pattern_matches_all(p)))
+            || (!w.starts_with('-') && (i == 0 || a[i - 1] != "-f") && pattern_matches_all(w))
+    })
 }
 
 /// pkill or killall with -u (every process of a user), session or group 0 (this one), or a
@@ -3633,6 +3646,20 @@ fn structured(cmd: &str, paths: &Paths, v: &mut Verdicts) {
             }
         }
         scripts |= runs_script_file(&c);
+        // Round 33 (NEW-1b): objects in another folder hide commits from the guard.
+        if c.assigns.iter().chain(c.argv.iter()).any(|w| {
+            ["GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_OBJECT_DIRECTORY"]
+                .iter()
+                .any(|k| {
+                    w.strip_prefix(k)
+                        .is_some_and(|r| r.is_empty() || r.starts_with('='))
+                })
+        }) {
+            v.add(Some((
+                Permission::Deny,
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES and GIT_OBJECT_DIRECTORY put commits where the guard cannot read them; ask the owner".into(),
+            )));
+        }
         let fed_by_xargs = std::mem::take(&mut after_xargs);
         if name == "xargs" && c.argv.len() == 1 {
             after_xargs = true;
@@ -3685,6 +3712,12 @@ fn structured(cmd: &str, paths: &Paths, v: &mut Verdicts) {
             v.add(Some((
                 Permission::Deny,
                 format!("{name} by user or with a match-everything pattern signals every process of the user (the guard's own included); name the pids"),
+            )));
+        }
+        if name == "pgrep" && pgrep_matches_all(&c.argv) {
+            v.add(Some((
+                Permission::Deny,
+                "pgrep with a match-everything pattern lists every process of the user (the guard's own included); name the pids".into(),
             )));
         }
         if name == "systemd-run"
@@ -4607,6 +4640,15 @@ mod tests {
             "pkill -f '^'",
             "killall --user box",
             "killall --user=box",
+            // Round 33.
+            "pkill -f '[a-z]'",
+            "pkill '\\w'",
+            "pgrep -f '[a-z]'",
+            "pgrep '.*'",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES=/x git log",
+            "export GIT_OBJECT_DIRECTORY=/x; git commit -qm x",
+            "env GIT_OBJECT_DIRECTORY=/x git status",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES=/x; git push",
         ] {
             assert_eq!(cmd(c), Permission::Deny, "{c}");
         }
@@ -4619,6 +4661,8 @@ mod tests {
             "pkill -s 4242",
             "killall -s 0 node",
             "pkill -x node",
+            "pgrep -f my-dev-server",
+            "pgrep node",
         ] {
             assert_ne!(cmd(c), Permission::Deny, "{c}");
         }

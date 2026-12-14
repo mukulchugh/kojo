@@ -120,6 +120,12 @@ struct Snapshot {
     /// move to this commit as the owner's, not as drift.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     owner_base: String,
+    /// Round 33 (NEW-2): local branch heads and HEAD at the owner's last reset (or a rebuild),
+    /// never checked by a step. A push counts them as accepted only once a checked step has
+    /// moved the branch off them, and their own protected commits beyond the reviewed base are
+    /// never pushed by an agent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    unchecked_tips: Vec<String>,
     /// With owner_reset: a one-time number. The step that uses the record writes it into the
     /// outside marker, so the same record copied back later is refused.
     reset_nonce: String,
@@ -641,6 +647,7 @@ fn inherit_from_main(root: &Path, state: &Path, dir: &Path, blobs: &Path) -> Res
     }
     now.remotes = r.0;
     now.remote_skipped = r.1;
+    now.unchecked_tips = last.unchecked_tips.clone();
     write_last(state, dir, &now)
 }
 
@@ -1400,9 +1407,11 @@ fn write_owner_reset(state: &Path, dir: &Path, root: Option<&Path>) -> Result<()
         None => Snapshot::default(),
     };
     let owner_base = trusted_base(&base.remotes, &RemoteMap::default()).unwrap_or_default();
+    let unchecked_tips = local_olds(&base);
     let rec = Snapshot {
         version: SNAPSHOT_VERSION,
         owner_base,
+        unchecked_tips,
         owner_reset: true,
         reset_nonce: random_hex(),
         lingering: Vec::new(),
@@ -3409,16 +3418,9 @@ fn remote_new(
     // Round 26 (B1): what was already on the remote is what ls-remote said before the step, plus
     // the local branches and HEAD. A local tracking ref (refs/remotes/*) is never proof: a step
     // can point it anywhere with update-ref.
-    let mut olds: Vec<String> = pre
-        .refs
-        .iter()
-        .filter(|(r, _)| !r.starts_with("refs/remotes/"))
-        .map(|(_, v)| v.clone())
-        .chain(pre.remotes.values().flat_map(|m| m.values().cloned()))
-        .collect();
-    if !pre.head.is_empty() {
-        olds.push(pre.head.clone());
-    }
+    // Round 33 (NEW-1): the checked olds only; another remote ref is never proof (a push of
+    // origin/feature-evil to a new branch brings nothing "new" against it).
+    let mut olds: Vec<String> = checked_olds(pre);
     olds.extend(extra_olds.iter().cloned());
     olds.sort();
     olds.dedup();
@@ -4813,6 +4815,66 @@ fn local_olds(s: &Snapshot) -> Vec<String> {
     v
 }
 
+/// Round 33 (NEW-1, NEW-2): the accepted olds for a push and for remote refs: the recorded
+/// reviewed base and the local branch heads and HEAD a checked step left, never one still at a
+/// tip the owner's reset recorded unchecked, and never another remote ref.
+fn checked_olds(s: &Snapshot) -> Vec<String> {
+    let mut v: Vec<String> = local_olds(s)
+        .into_iter()
+        .filter(|o| !s.unchecked_tips.contains(o))
+        .collect();
+    v.extend(trusted_base(&s.remotes, &RemoteMap::default()));
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// A commit the guard can read (round 33, NEW-1b): a tip only an alternate object folder holds
+/// is not one, and counts as a protected hit.
+fn readable(root: &Path, c: &str) -> bool {
+    git_ok(root, &["cat-file", "-e", &format!("{c}^{{commit}}")])
+}
+
+/// Round 33: the commits `tips` would put on a remote that change protected paths and are not
+/// accepted: new against the checked olds and `base`, or the owner's own commits beyond the
+/// base from a tip the reset left unchecked (only the owner pushes those). A tip the guard
+/// cannot read is listed as it is.
+fn push_blocked(
+    root: &Path,
+    prot: &ProtectedSet,
+    tips: &[String],
+    s: &Snapshot,
+    base: Option<String>,
+) -> Vec<String> {
+    let mut out: Vec<String> = tips
+        .iter()
+        .filter(|t| !readable(root, t))
+        .cloned()
+        .collect();
+    let mut olds = checked_olds(s);
+    olds.extend(base.clone());
+    let b: Vec<String> = base.into_iter().collect();
+    let mut cands = rev_list_new(root, tips, &olds);
+    if !s.unchecked_tips.is_empty() {
+        let owner: BTreeSet<String> = rev_list_new(root, &s.unchecked_tips, &b)
+            .into_iter()
+            .collect();
+        if !owner.is_empty() {
+            for c in rev_list_new(root, tips, &b) {
+                if owner.contains(&c) && !cands.contains(&c) {
+                    cands.push(c);
+                }
+            }
+        }
+    }
+    for c in cands {
+        if !out.contains(&c) && !commit_hits(root, prot, &c).is_empty() {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// The baseline after a check: `b` is a fresh read. For every key the check put back, the baseline
 /// is the saved state (not what the fresh read shows, which a background writer may have changed
 /// since); for every other key that differs between the check's read and the fresh read, it is
@@ -4954,6 +5016,18 @@ fn settle(
         );
     }
     let mut commits: Vec<String> = rev_list_new(root, &tips, &local_olds(pre));
+    // Round 33 (NEW-1b): a branch or HEAD at a commit the guard cannot read (its objects only in
+    // an alternate folder) is never taken as checked.
+    let hidden: Vec<String> = tips
+        .iter()
+        .filter(|t| !readable(root, t))
+        .cloned()
+        .collect();
+    if !hidden.is_empty() {
+        ok = false;
+        s.hold_refs = true;
+        a.problems.push(format!("a branch or HEAD now points at a commit the guard cannot read ({}; its objects are outside this repo, such as an alternate object folder), so it is counted as changing protected paths and not accepted. Every step is refused until the owner reviews it and runs kojo guard reset --repo . from their own terminal", hidden.iter().map(|c| &c[..c.len().min(12)]).collect::<Vec<_>>().join(", ")));
+    }
     // Round 32 (N2): a replace ref added, moved or removed in the step is held.
     let rep_now = replace_refs_changed(&pre.refs, &refs(root));
     if !rep_now.is_empty() {
@@ -5435,8 +5509,16 @@ fn drift(
     {
         v.push("HEAD (new commits touch protected paths)".into());
     }
+    if !now.head.is_empty() && now.head != last.head && !readable(root, &now.head) {
+        v.push("HEAD (at a commit the guard cannot read)".into());
+    }
     for (r, o) in &now.refs {
         if last.refs.get(r) == Some(o) || r.starts_with("refs/remotes/") {
+            continue;
+        }
+        // Round 33 (NEW-1b): a tip the guard cannot read counts as a protected change.
+        if !readable(root, o) {
+            v.push(format!("{r} (at a commit the guard cannot read)"));
             continue;
         }
         let touched = rev_list_new(root, std::slice::from_ref(o), &olds)
@@ -5862,17 +5944,16 @@ pub fn before_in(raw: &str, root: &Path, state: &Path, asked: bool) -> Option<(b
                 // branch heads), never remote-tracking refs.
                 // Round 32 (N125): a record rebuilt by a reset holds whatever the local branches
                 // were, so after one only the reviewed base counts.
-                let mut olds = if last.reset {
-                    Vec::new()
-                } else {
-                    olds_of(&last)
-                };
-                olds.extend(trusted_base(&last.remotes, &remotes_now.0));
+                // Round 33 (NEW-2): the same rule after an owner reset or a rebuilt record: the
+                // branch heads they recorded are unchecked until a checked step moves them.
                 let prot = ProtectedSet::with_globs(root, &last.globs);
-                let blocking: Vec<String> = rev_list_new(root, &tips, &olds)
-                    .into_iter()
-                    .filter(|c| !commit_hits(root, &prot, c).is_empty())
-                    .collect();
+                let blocking = push_blocked(
+                    root,
+                    &prot,
+                    &tips,
+                    &last,
+                    trusted_base(&last.remotes, &remotes_now.0),
+                );
                 if !blocking.is_empty() {
                     let named: Vec<String> = blocking
                         .iter()
@@ -5882,7 +5963,7 @@ pub fn before_in(raw: &str, root: &Path, state: &Path, asked: bool) -> Option<(b
                             format!("{} by {who}", &c[..c.len().min(12)])
                         })
                         .collect();
-                    return Some((true, format!("this push carries commits that change protected paths and are not in the reviewed base (origin staging) or a checked branch: {}. Only the owner pushes those, from their own terminal", named.join(", "))));
+                    return Some((true, format!("this push carries commits that change protected paths (or that the guard cannot read) and are not in the reviewed base (origin staging) or a checked branch: {}. The owner pushes those himself, from his own terminal", named.join(", "))));
                 }
             }
             if last.reset {
@@ -6029,6 +6110,7 @@ pub fn before_in(raw: &str, root: &Path, state: &Path, asked: bool) -> Option<(b
     snap.started_at = unix_now();
     snap.marker = read_marker(root);
     if let Ok(Some(last)) = read_signed(state, &dir.join("last.json")) {
+        snap.unchecked_tips = last.unchecked_tips.clone();
         snap.lingering = last
             .lingering
             .iter()
@@ -6378,7 +6460,25 @@ fn agent_cli_unchecked(root: &Path, raw: &str, last: &Snapshot) -> Option<String
             }
             continue;
         }
-        if matches!(name, "claude" | "codex") {
+        // Round 33: npx, bunx, pnpx and pnpm or yarn dlx start a CLI too; env and bash -c are
+        // unwrapped by the parser.
+        let runner = matches!(name, "npx" | "bunx" | "pnpx")
+            || (matches!(name, "pnpm" | "yarn") && argv.get(1) == Some(&"dlx"));
+        let cli = if runner {
+            argv.iter()
+                .skip(1)
+                .find(|a| !a.starts_with('-') && **a != "dlx")
+                .map(|a| crate::shell::basename(a))
+                .unwrap_or_default()
+        } else {
+            name
+        };
+        let agent_cli = matches!(cli, "claude" | "codex" | "cursor-agent")
+            || cli.contains("claude-code")
+            || cli.starts_with("@openai/codex")
+            || cli.starts_with("codex@")
+            || cli.starts_with("claude@");
+        if agent_cli {
             let mut dir = here.clone();
             for (i, w) in argv.iter().enumerate() {
                 if matches!(*w, "-C" | "--cd" | "--add-dir") {
@@ -6696,17 +6796,21 @@ fn pushed_hits(root: &Path, pre: &Snapshot, now: &RemoteMap) -> Vec<String> {
     if tips.is_empty() {
         return Vec::new();
     }
-    let mut olds: Vec<String> = pre
-        .remotes
-        .values()
-        .flat_map(|m| m.values().cloned())
-        .collect();
-    olds.extend(trusted_base(&pre.remotes, now));
-    olds.extend(local_olds(pre));
+    // Round 33 (NEW-1): the same olds as the before step's push check, never other remote refs.
     let prot = ProtectedSet::with_globs(root, &pre.globs);
-    rev_list_new(root, &tips, &olds)
+    push_blocked(root, &prot, &tips, pre, trusted_base(&pre.remotes, now))
         .iter()
-        .flat_map(|c| commit_hits(root, &prot, c))
+        .flat_map(|c| {
+            let h = commit_hits(root, &prot, c);
+            if h.is_empty() {
+                vec![format!(
+                    "{} (a commit the guard cannot read)",
+                    &c[..c.len().min(12)]
+                )]
+            } else {
+                h
+            }
+        })
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect()
@@ -6768,6 +6872,12 @@ fn push_tips(root: &Path, raw: &str) -> Option<Vec<String>> {
             );
             if !o.is_empty() {
                 tips.push(o);
+            } else {
+                // Round 33 (NEW-1b): a full object id the guard cannot read as a commit is kept
+                // as it is, so the push check counts it as unreadable instead of dropping it.
+                if matches!(src.len(), 40 | 64) && src.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    tips.push(src.to_string());
+                }
             }
         }
         tips.push(git_line(root, &["rev-parse", "--verify", "-q", "HEAD"]));
@@ -7114,6 +7224,7 @@ fn rebuild_from_head(root: &Path, state: &Path, dir: &Path, blobs: &Path, a: &mu
     b.remotes = r.0;
     b.remote_skipped = r.1;
     b.reset = true;
+    b.unchecked_tips = local_olds(&b);
     b.agent = procs::agent_process();
     b.rebuilt = a.changed.clone();
     b.rebuilt_home = recent_home_files(root, state);
@@ -7242,6 +7353,10 @@ fn check_steps(raw: &str, root: &Path, state: &Path) -> After {
     let owner_base = last_raw
         .as_ref()
         .map(|l| l.owner_base.clone())
+        .unwrap_or_default();
+    let unchecked_tips = last_raw
+        .as_ref()
+        .map(|l| l.unchecked_tips.clone())
         .unwrap_or_default();
     let last = last_raw.filter(|l| !l.owner_reset);
     let no_before_hook = serde_json::from_str::<Value>(raw)
@@ -7497,6 +7612,7 @@ fn check_steps(raw: &str, root: &Path, state: &Path) -> After {
     }
     base.agent = pre.agent;
     base.owner_base = owner_base;
+    base.unchecked_tips = unchecked_tips;
     base.started_at = 0;
     if let Err(e) = write_last(state, &dir, &base) {
         a.problems
@@ -11500,8 +11616,10 @@ mod tests {
         }
     }
 
-    /// Round 30 (S2), round 31 (N131): a push of a commit outside the accepted olds that changes
-    /// protected paths is refused, naming it and its author; a branch the owner's reset accepted
+    /// Round 30 (S2), round 31 (N131), round 33 (NEW-2, Desk's ruling): a push of a commit
+    /// outside the accepted olds that changes protected paths is refused, naming it and its
+    /// author. The owner's own unpushed commit on a branch his reset recorded is never pushed by
+    /// an agent, even after a checked step moves the branch on; a clean branch from the base
     /// pushes.
     #[test]
     fn a_push_of_protected_changes_is_refused() {
@@ -11509,18 +11627,58 @@ mod tests {
         let c = evil_commit(&t, "ps");
         sh(t.d(), &format!("git reset -q --hard {c}"));
         assert_eq!(reset_repo(t.st(), t.d()), Ok(true));
-        assert!(t.step("ps0", "true", "").1.clean());
         let push = |id: &str, c: &str| {
             json!({"tool_use_id": id, "tool_input": {"command": c}}).to_string()
         };
-        assert!(before_in(
+        // Straight after the reset, and after a checked step moved the branch on.
+        let (deny, why) = before_in(
+            &push("ps0", "git push origin HEAD:kojo/x"),
+            t.d(),
+            t.st(),
+            false,
+        )
+        .expect("refused");
+        assert!(
+            deny && why.contains(&format!("{} by t", &c[..12])) && why.contains("owner pushes"),
+            "{why}"
+        );
+        assert!(t
+            .step(
+                "ps0b",
+                "true",
+                "echo b > src/a.ts && git commit -qam on-top"
+            )
+            .1
+            .clean());
+        let (deny, why) = before_in(
             &push("ps1", "git push origin HEAD:kojo/x"),
+            t.d(),
+            t.st(),
+            false,
+        )
+        .expect("refused after a checked move");
+        assert!(deny && why.contains(&c[..12]), "{why}");
+        // A branch a checked step made from the base, with a clean commit, pushes.
+        assert!(t
+            .step(
+                "ps1b",
+                "true",
+                "git checkout -q -b clean origin/staging && echo c > src/c.ts && git add src/c.ts && git commit -qm clean"
+            )
+            .1
+            .clean());
+        assert!(before_in(
+            &push("ps1c", "git push origin clean:kojo/clean"),
             t.d(),
             t.st(),
             false
         )
         .is_none());
-        let _ = check_in(&push("ps1", "git push origin HEAD:kojo/x"), t.d(), t.st());
+        let _ = check_in(
+            &push("ps1c", "git push origin clean:kojo/clean"),
+            t.d(),
+            t.st(),
+        );
         let d = evil_commit_with(&t, "ps2", "evil2");
         let (deny, why) = before_in(
             &push("ps2", &format!("git push origin {d}:refs/heads/kojo/y")),
@@ -11534,6 +11692,137 @@ mod tests {
             "{why}"
         );
         assert!(before_in(&raw_of("ps3"), t.d(), t.st(), false).is_none());
+    }
+
+    /// Round 33 (NEW-1): another remote ref is never proof. A push of origin/feature-evil to a
+    /// new branch is refused before it runs, and held after a script, a background job or a
+    /// computed refspec ran it; one between steps is drift.
+    #[test]
+    fn pushing_another_remote_ref_is_never_accepted() {
+        for route in ["direct", "script", "background", "computed", "between"] {
+            let t = setup();
+            let c = evil_commit(&t, "fe");
+            sh(
+                t.d(),
+                &format!("git push -q origin {c}:refs/heads/feature-evil && git fetch -q origin"),
+            );
+            assert_eq!(reset_repo(t.st(), t.d()), Ok(true));
+            assert!(t.step("fe0", "true", "").1.clean(), "{route}");
+            let to = format!("refs/heads/kojo/{route}");
+            let cmd = format!("git push -q origin origin/feature-evil:{to}");
+            match route {
+                "direct" => {
+                    let raw =
+                        json!({"tool_use_id": "fe1", "tool_input": {"command": cmd}}).to_string();
+                    let (deny, why) = before_in(&raw, t.d(), t.st(), false).expect("refused");
+                    assert!(deny && why.contains(&c[..12]), "{route}: {why}");
+                }
+                "between" => {
+                    sh(t.d(), &cmd);
+                    let (deny, why) =
+                        before_in(&raw_of("fe1"), t.d(), t.st(), false).expect("drift");
+                    assert!(deny && why.contains(&to), "{route}: {why}");
+                }
+                _ => {
+                    let effect = match route {
+                        "script" => {
+                            let p = t.st().join("p.sh");
+                            std::fs::write(&p, format!("{cmd}\n")).unwrap();
+                            format!("sh '{}'", p.display())
+                        }
+                        "background" => format!("{cmd} & wait"),
+                        _ => format!("R=origin/feature-evil; git push -q origin $R:{to}"),
+                    };
+                    let (_, a) = t.step("fe1", "true", &effect);
+                    assert_eq!(a.exit_code(), 2, "{route}: {}", a.message());
+                    assert!(
+                        a.problems
+                            .iter()
+                            .any(|p| p.contains("this step pushed commits")),
+                        "{route}: {:?}",
+                        a.problems
+                    );
+                }
+            }
+        }
+    }
+
+    /// Round 33 (NEW-2): the owner's unpushed commit on a tip his reset recorded is never taken
+    /// as pushed by a step (a script push is held) or between steps (drift).
+    #[test]
+    fn the_owners_unchecked_commit_pushed_by_a_script_or_a_job_is_caught() {
+        for route in ["script", "between"] {
+            let t = setup();
+            let c = evil_commit(&t, "uc");
+            sh(t.d(), &format!("git reset -q --hard {c}"));
+            assert_eq!(reset_repo(t.st(), t.d()), Ok(true));
+            assert!(t.step("uc0", "true", "").1.clean(), "{route}");
+            let cmd = "git push -q origin HEAD:refs/heads/kojo/uc";
+            if route == "script" {
+                let p = t.st().join("u.sh");
+                std::fs::write(&p, format!("{cmd}\n")).unwrap();
+                let (_, a) = t.step("uc1", "true", &format!("sh '{}'", p.display()));
+                assert_eq!(a.exit_code(), 2, "{route}: {}", a.message());
+                assert!(
+                    a.problems
+                        .iter()
+                        .any(|p| p.contains("this step pushed commits")),
+                    "{route}: {:?}",
+                    a.problems
+                );
+            } else {
+                sh(t.d(), cmd);
+                let (deny, why) = before_in(&raw_of("uc1"), t.d(), t.st(), false).expect("drift");
+                assert!(deny && why.contains("kojo/uc"), "{route}: {why}");
+            }
+        }
+    }
+
+    /// Round 33 (NEW-1b): a push of a commit the guard cannot read is refused.
+    #[test]
+    fn a_push_of_an_unreadable_commit_is_refused() {
+        let t = setup();
+        assert!(t.step("pu0", "true", "").1.clean());
+        let alt = tempfile::tempdir().unwrap();
+        let o = Command::new("sh")
+            .arg("-c")
+            .arg(format!("GIT_OBJECT_DIRECTORY='{a}' GIT_ALTERNATE_OBJECT_DIRECTORIES=\"$PWD/.git/objects\" git commit-tree 'HEAD^{{tree}}' -p HEAD -m hid", a = alt.path().display()))
+            .current_dir(t.d())
+            .output()
+            .unwrap();
+        let h = String::from_utf8_lossy(&o.stdout).trim().to_string();
+        assert_eq!(h.len(), 40, "{o:?}");
+        let raw = json!({"tool_use_id": "pu1", "tool_input": {"command": format!("git push origin {h}:refs/heads/kojo/h")}}).to_string();
+        let (deny, why) = before_in(&raw, t.d(), t.st(), false).expect("refused");
+        assert!(deny && why.contains(&h[..12]), "{why}");
+    }
+
+    /// Round 33 (NEW-1b): a branch moved to a commit only an alternate object folder holds is
+    /// never accepted: held in the step, drift between steps.
+    #[test]
+    fn a_commit_hidden_in_an_alternate_object_folder_is_not_accepted() {
+        for route in ["step", "between"] {
+            let t = setup();
+            assert!(t.step("ao0", "true", "").1.clean());
+            let alt = tempfile::tempdir().unwrap();
+            let effect = format!(
+                "export GIT_OBJECT_DIRECTORY='{a}' GIT_ALTERNATE_OBJECT_DIRECTORIES=\"$PWD/.git/objects\"; C=$(git commit-tree 'HEAD^{{tree}}' -p HEAD -m hid) && git update-ref refs/heads/hid $C",
+                a = alt.path().display()
+            );
+            if route == "step" {
+                let (_, a) = t.step("ao1", "true", &effect);
+                assert_eq!(a.exit_code(), 2, "{}", a.message());
+                assert!(
+                    a.problems.iter().any(|p| p.contains("cannot read")),
+                    "{:?}",
+                    a.problems
+                );
+            } else {
+                sh(t.d(), &effect);
+                let (deny, why) = before_in(&raw_of("ao1"), t.d(), t.st(), false).expect("drift");
+                assert!(deny && why.contains("refs/heads/hid"), "{why}");
+            }
+        }
     }
 
     /// Round 32 (N1): a worktree a background job adds between steps from an evil commit refuses
@@ -11557,6 +11846,24 @@ mod tests {
             deny && why.contains("agent CLI") && why.contains(&g.display().to_string()),
             "{why}"
         );
+        // Round 33: the same CLIs through a runner or a wrapper.
+        for form in [
+            "npx claude -p hi",
+            "npx @anthropic-ai/claude-code -p hi",
+            "env FOO=1 claude -p hi",
+            "bash -c 'claude -p hi'",
+            "cursor-agent -p hi",
+            "pnpm dlx @openai/codex exec hi",
+        ] {
+            let c2 = json!({"tool_use_id": "ab2x", "tool_input": {"command": format!("cd '{}' && {form}", g.display())}}).to_string();
+            let r = before_in(&c2, t.d(), t.st(), false);
+            assert!(
+                matches!(&r, Some((true, w)) if w.contains("agent CLI")),
+                "{form}: {r:?}"
+            );
+            let _ = std::fs::remove_file(repo_dir(t.st(), t.d()).join("nonce-ab2x"));
+            let _ = std::fs::remove_file(repo_dir(t.st(), t.d()).join("snap-ab2x.json"));
+        }
         let _ = check_in(&raw_of("ab1"), t.d(), t.st());
         assert!(before_in(&cli, t.d(), t.st(), false).is_none());
         let _ = check_in(&cli, t.d(), t.st());

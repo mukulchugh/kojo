@@ -129,6 +129,12 @@ Or in Claude Code, from the marketplace: `/plugin marketplace add <owner>/kojo`,
 - **For reviewers to confirm (design choice): `owner_base`.** An owner reset records origin staging as `owner_base`, and every checked record after it carries it. Another checkout of the same repo takes a move of origin staging to that commit as the owner's, not as drift. Without it, a main-only reset left every worktree refused. This was not in the Critic's list; please confirm or replace it.
 - **Test-only switch:** `LAST_AGENT_CHECK` (a thread-local, compiled only for tests) turns on the last-step agent check. Unit tests run under cargo, which the guard takes for the agent, so the check is off by default in tests and on in the one test that covers it. Release builds always check.
 
+**Round 33 changes.**
+- **Pushes and remote refs:** another remote ref is never proof. A push, in a step or between steps, counts only commits in the reviewed base or on a branch a checked step left. So pushing `origin/feature-evil` to a new branch is refused before it runs, held after a script, a background job or a computed refspec ran it, and drift between steps.
+- **Hidden objects:** the guard's git drops `GIT_ALTERNATE_OBJECT_DIRECTORIES` and `GIT_OBJECT_DIRECTORY`. A branch, HEAD or push source at a commit the guard cannot read counts as a protected change and is never accepted. Commands that set either variable are denied.
+- **Owner resets:** the branch heads and HEAD at an owner reset (or a rebuilt record) are recorded as unchecked. They count for a push only once a checked step moves the branch off them, and the owner's own commits beyond the reviewed base on them are never pushed by an agent: the refusal names `<sha> by <author>` and says the owner pushes it himself (Desk's ruling over N131).
+- **Lows:** `pkill` and `pgrep` with a pattern that matches every common process name (`[a-z]`) are denied. Agent CLIs are also found behind `npx`, `bunx`, `pnpx`, `pnpm dlx`, `yarn dlx`, `env` and `bash -c`, and `cursor-agent` counts. An evil worktree already present at the owner's reset stays in the held F3 bundle.
+
 ## Quickstart
 
 1. **Fork or clone** this repository for your team's factory configuration.

@@ -160,6 +160,10 @@ pub fn command(root: Option<&Path>) -> Command {
         .env_remove("GIT_EXEC_PATH")
         .env_remove("GIT_EXTERNAL_DIFF")
         .env_remove("GIT_PAGER")
+        // Round 33 (NEW-1b): objects only an alternate folder holds stay unreadable to the
+        // guard, so their tips count as unchecked.
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+        .env_remove("GIT_OBJECT_DIRECTORY")
         .args(SAFE_CONFIG);
     if let Some(r) = root {
         c.arg("-C").arg(r);
@@ -215,6 +219,16 @@ pub fn ls_files(root: &Path) -> Option<Vec<String>> {
 
 #[cfg(test)]
 mod tests {
+    /// Round 33 (NEW-1b): the guard's git never takes another object folder from the
+    /// environment.
+    #[test]
+    fn guard_git_drops_object_folder_variables() {
+        let c = super::command(None);
+        for k in ["GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_OBJECT_DIRECTORY"] {
+            assert!(c.get_envs().any(|(n, v)| n == k && v.is_none()), "{k}");
+        }
+    }
+
     #[test]
     fn a_pin_that_does_not_match_is_reported() {
         let git = trusted_tool("git").display().to_string();

@@ -2277,23 +2277,98 @@ fn round12_doctor_checks_the_folder_the_skills_went_into() {
         &[("HOME", home.path())],
     );
     assert_eq!(r.code, 0, "{}", r.out);
-    // Installed to ~/.agents/skills, but Claude reads ~/.claude/skills: say so, with the command.
+    // kojo install also links them where Claude reads (~/.claude/skills): doctor passes.
+    assert_eq!(check(home.path())["status"], "ok");
+    let link = home.path().join(".claude/skills");
+    let names: Vec<_> = std::fs::read_dir(home.path().join(".agents/skills"))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .map(|e| e.file_name())
+        .collect();
+    assert!(!names.is_empty());
+    for n in &names {
+        let m = std::fs::symlink_metadata(link.join(n)).unwrap();
+        assert!(m.file_type().is_symlink(), "{n:?}");
+    }
+    // Idempotent: a second install changes nothing and says so.
+    let again = kojo_env(
+        d.path(),
+        &[
+            "install",
+            "--harness",
+            "claude",
+            "--source",
+            plugin.to_str().unwrap(),
+        ],
+        "",
+        &[("HOME", home.path())],
+    );
+    assert_eq!(again.code, 0, "{}", again.out);
+    assert!(again.out.contains("linked 0 skill(s)"), "{}", again.out);
+    // Link missing: doctor warns and names the one command that fixes it.
+    std::fs::remove_dir_all(&link).unwrap();
     let c = check(home.path());
     assert_eq!(c["status"], "warn", "{c}");
     assert!(
-        c["detail"].as_str().unwrap().contains(".claude/skills"),
+        c["fix"]
+            .as_str()
+            .unwrap()
+            .contains("kojo install --harness claude"),
         "{c}"
     );
-    assert!(c["fix"].as_str().unwrap().contains("ln -s"), "{c}");
-    let link = home.path().join(".claude/skills");
-    std::fs::create_dir_all(&link).unwrap();
-    for e in std::fs::read_dir(home.path().join(".agents/skills"))
+    // A real folder at a skill's name is never clobbered.
+    std::fs::create_dir_all(link.join(&names[0])).unwrap();
+    std::fs::write(link.join(&names[0]).join("mine.txt"), "mine").unwrap();
+    let r = kojo_env(
+        d.path(),
+        &[
+            "install",
+            "--harness",
+            "claude",
+            "--source",
+            plugin.to_str().unwrap(),
+        ],
+        "",
+        &[("HOME", home.path())],
+    );
+    assert_eq!(r.code, 0, "{}", r.out);
+    assert!(r.out.contains("KEPT"), "{}", r.out);
+    assert_eq!(
+        std::fs::read_to_string(link.join(&names[0]).join("mine.txt")).unwrap(),
+        "mine"
+    );
+    assert!(!std::fs::symlink_metadata(link.join(&names[0]))
         .unwrap()
-        .flatten()
-    {
-        if e.path().is_dir() {
-            std::os::unix::fs::symlink(e.path(), link.join(e.file_name())).unwrap();
-        }
-    }
-    assert_eq!(check(home.path())["status"], "ok");
+        .file_type()
+        .is_symlink());
+    // kojo init links too, from a repo that can reach the plugin.
+    std::fs::remove_dir_all(&link).unwrap();
+    std::fs::remove_dir_all(home.path().join(".agents")).unwrap();
+    let w = tempfile::tempdir().unwrap();
+    git(w.path(), &["init", "-q", "-b", "staging"]);
+    write(w.path(), "package.json", r#"{"scripts":{"test":"vitest"}}"#);
+    commit_all(w.path(), "init");
+    let r = kojo_env(
+        w.path(),
+        &[
+            "init",
+            "--non-interactive",
+            "--team",
+            "ABC",
+            "--runtime",
+            "claude-code",
+        ],
+        "",
+        &[("HOME", home.path()), ("KOJO_PLUGIN_DIR", plugin.as_path())],
+    );
+    assert_eq!(r.code, 0, "{}", r.out);
+    assert!(
+        std::fs::symlink_metadata(link.join(&names[0]))
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "{}",
+        r.out
+    );
 }

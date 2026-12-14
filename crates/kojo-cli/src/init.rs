@@ -530,6 +530,7 @@ pub fn run(a: InitArgs) -> i32 {
         if !a.dry_run {
             wire_hooks(&root, &mut out);
             wire_mcp(&root, &mut out);
+            install_skills(&root, &mut out);
             if a.routines.is_some() {
                 install_routines(&root, a.routines.as_deref(), &mut out);
             }
@@ -607,6 +608,7 @@ pub fn run(a: InitArgs) -> i32 {
     fold_baseline(&root, &path, &mut proposed, &mut out);
     wire_hooks(&root, &mut out);
     wire_mcp(&root, &mut out);
+    install_skills(&root, &mut out);
     let routines_choice = choose_routines(
         &a,
         interactive,
@@ -690,6 +692,36 @@ fn install_routines(root: &Path, choice: Option<&str>, out: &mut Out) {
 
 fn runtimes(root: &Path) -> kojo_core::hooks::Runtimes {
     kojo_core::hooks::Runtimes::for_repo(root)
+}
+
+/// Installs the pinned skills for the repo's runtime and links them where it reads them, when a
+/// skills plugin is reachable from this repo (the repo's plugins/ or KOJO_PLUGIN_DIR). Idempotent;
+/// a skills plugin that is not here is not an error (an app repo has none).
+fn install_skills(root: &Path, out: &mut Out) {
+    let Some(p) = kojo_core::install::find_plugin(root) else {
+        return;
+    };
+    let kind = kojo_core::config::load(root)
+        .ok()
+        .and_then(|c| {
+            c.raw
+                .pointer("/adapters/runtime/kind")
+                .and_then(Value::as_str)
+                .map(String::from)
+        })
+        .unwrap_or_default();
+    let Some(h) = kojo_core::install::harness_for_runtime(&kind) else {
+        return;
+    };
+    let r = kojo_core::install::install(&p, h, None, false);
+    for l in r.lines.iter().filter(|l| !l.starts_with("FIX:")) {
+        out.line(format!("SKILLS {l}"));
+    }
+    if r.code != 0 {
+        out.line(format!(
+            "note  skills not installed; run kojo install --harness {h}"
+        ));
+    }
 }
 
 fn wire_mcp(root: &Path, out: &mut Out) {

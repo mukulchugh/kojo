@@ -459,6 +459,53 @@ pub fn skills_folders(p: &Plugin, harness: &str) -> Result<(PathBuf, Option<Path
     Ok((safe_target(&t)?, link))
 }
 
+/// The install harness for a kojo.json runtime kind (None for a runtime kojo install does not know).
+pub fn harness_for_runtime(kind: &str) -> Option<&'static str> {
+    match kind {
+        "claude-code" => Some("claude"),
+        "codex" => Some("codex"),
+        "grok" => Some("grok"),
+        "cursor" => Some("cursor"),
+        "pi" => Some("pi"),
+        _ => None,
+    }
+}
+
+/// Makes `link/<skill>` a symlink to `dir/<skill>` for each name, creating `link`. Idempotent: a
+/// link that already points there is left alone. A real folder, file or other link is never touched.
+/// Returns (linked, kept): the names newly linked, and the paths left alone.
+pub fn link_skills(
+    dir: &Path,
+    link: &Path,
+    names: &[String],
+    dry: bool,
+) -> std::io::Result<(Vec<String>, Vec<String>)> {
+    if dir == link {
+        return Ok((vec![], vec![]));
+    }
+    if !dry {
+        std::fs::create_dir_all(link)?;
+    }
+    let (mut linked, mut kept) = (Vec::new(), Vec::new());
+    for n in names {
+        let from = dir.join(n);
+        let at = link.join(n);
+        match std::fs::symlink_metadata(&at) {
+            Ok(m)
+                if m.file_type().is_symlink()
+                    && std::fs::read_link(&at).ok().as_deref() == Some(from.as_path()) => {}
+            Ok(_) => kept.push(at.display().to_string()),
+            Err(_) => {
+                if !dry {
+                    std::os::unix::fs::symlink(&from, &at)?;
+                }
+                linked.push(n.clone());
+            }
+        }
+    }
+    Ok((linked, kept))
+}
+
 /// How many pinned skills the Kojo manifest in `dir` lists (None when nothing was installed there).
 pub fn installed_count(dir: &Path) -> Option<usize> {
     let v: Value =
@@ -570,9 +617,23 @@ pub fn install(p: &Plugin, harness: &str, target: Option<&Path>, dry: bool) -> R
             return r.done(EXIT_FOREIGN);
         }
     }
+    // The folder the runtime reads, when the harness names one (link_target). Only for the
+    // default install folder: an explicit --target is the caller's own layout.
+    let link = if target.is_none() {
+        hcfg.as_ref()
+            .and_then(|h| h.get("link_target"))
+            .and_then(Value::as_str)
+            .and_then(|l| safe_target(l).ok())
+    } else {
+        None
+    };
+    let names: Vec<String> = controls.iter().map(|(n, _)| n.clone()).collect();
     if dry {
         for (n, _) in &controls {
             r.out(format!("would install {n} -> {}", tgt.join(n).display()));
+        }
+        if let Some(l) = &link {
+            r.out(format!("would link them into {}", l.display()));
         }
         return r.done(0);
     }
@@ -610,6 +671,30 @@ pub fn install(p: &Plugin, harness: &str, target: Option<&Path>, dry: bool) -> R
         controls.len(),
         tgt.display()
     ));
+    if let Some(l) = link {
+        match link_skills(&tgt, &l, &names, false) {
+            Ok((linked, kept)) => {
+                r.out(format!(
+                    "linked {} skill(s) into {} ({harness} reads that folder)",
+                    linked.len(),
+                    l.display()
+                ));
+                for k in kept {
+                    r.out(format!(
+                        "KEPT  {k} exists and is not Kojo's link; left alone"
+                    ));
+                }
+            }
+            Err(e) => {
+                r.out(format!("FAIL  cannot link into {}: {e}", l.display()));
+                r.fix(format!(
+                    "make {} writable, then rerun kojo install --harness {harness}",
+                    l.display()
+                ));
+                return r.done(1);
+            }
+        }
+    }
     r.done(0)
 }
 

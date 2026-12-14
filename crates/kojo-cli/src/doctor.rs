@@ -45,14 +45,7 @@ fn harness_of(root: &Path) -> Option<&'static str> {
             .and_then(Value::as_str)
             .map(String::from)
     })?;
-    match kind.as_str() {
-        "claude-code" => Some("claude"),
-        "codex" => Some("codex"),
-        "grok" => Some("grok"),
-        "cursor" => Some("cursor"),
-        "pi" => Some("pi"),
-        _ => None,
-    }
+    install::harness_for_runtime(&kind)
 }
 
 /// Checks the folder the skills actually went into (the harness install_target), and, when the
@@ -96,9 +89,8 @@ fn installed_skills_check(root: &Path, p: &install::Plugin) -> Check {
                         l.display()
                     ),
                     format!(
-                        "link them: mkdir -p {l} && for s in {d}/*/; do ln -s \"$s\" {l}/; done",
-                        l = l.display(),
-                        d = dir.display()
+                        "kojo install --harness {h}   (links them into {})",
+                        l.display()
                     ),
                 )
             }

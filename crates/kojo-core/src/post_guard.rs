@@ -1461,7 +1461,9 @@ fn reset_took(
             lp.get(f).cloned().unwrap_or_default(),
             lr.get(f).cloned().unwrap_or_default(),
         );
-        if o != n && prev.is_some() {
+        // A remote-tracking ref that moved to the accepted staging is not listed again.
+        let took = f.starts_with("refs/remotes/") && accepted == Some(n.as_str());
+        if o != n && prev.is_some() && !took {
             out.push(format!("local {f}: {} -> {}", short(&o), short(&n)));
             if !n.is_empty() {
                 new_tips.push(n);
@@ -1472,11 +1474,14 @@ fn reset_took(
     olds.extend(p.remotes.values().flat_map(|m| m.values().cloned()));
     olds.extend(accepted.map(str::to_string));
     if prev.is_none() {
-        // Nothing to compare: every protected commit beyond the reviewed base is listed.
-        new_tips.extend(local_olds(now));
+        // Nothing to compare: every protected commit beyond the reviewed base is listed. With no
+        // remote base (a repo with no origin) the owner starting the guard is the review.
         olds = trusted_base(&now.remotes, &RemoteMap::default())
             .into_iter()
             .collect();
+        if !olds.is_empty() {
+            new_tips.extend(local_olds(now));
+        }
     }
     new_tips.sort();
     new_tips.dedup();
@@ -13342,9 +13347,14 @@ mod tests {
         let other = tempfile::tempdir().unwrap();
         let rp = remote_path(&t);
         sh(other.path(), &format!("git clone -q '{rp}' c && cd c && git checkout -q staging && git config user.name o && git config user.email o@example.com && echo owner > {CI} && git commit -qam owner && git push -q origin staging"));
-        // The owner's reset after his push (as in the D-003 flow), in both checkouts.
-        assert_eq!(reset_repo(t.st(), t.d()), Ok(true));
-        assert_eq!(reset_repo(t.st(), &wt), Ok(true));
+        // The owner's reset after his push (as in the D-003 flow): a plain reset does not take a
+        // staging move with protected commits, so he accepts the reviewed sha (round 34, N162).
+        sh(t.d(), "git fetch -q origin");
+        let sha = git_out(t.d(), &["rev-parse", "origin/staging"])
+            .trim()
+            .to_string();
+        assert_eq!(reset_repo_accepting(t.st(), t.d(), Some(&sha)), Ok(true));
+        assert_eq!(reset_repo_accepting(t.st(), &wt, Some(&sha)), Ok(true));
         assert!(t.step("dw2b", "true", "").1.clean());
         let r1 = raw_of("dw3");
         let b1 = before_in(&r1, &wt, t.st(), false);

@@ -3238,3 +3238,61 @@ fn guard_from_a_managed_sibling_checks_the_project_too() {
     assert_eq!(code, 2, "{out}");
     assert_eq!(std::fs::read_to_string(&settings).ok(), before, "{out}");
 }
+
+/// Round 34 (NEW-3): a step starts a detached, env-stripped job that runs kojo guard reset under
+/// script after the step ends. The after-check lists it as left running, and the reset it runs is
+/// refused while the step's agent lives, so the record is never replaced.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_detached_reset_job_after_a_step_is_caught() {
+    let have = |t: &str| {
+        Command::new("sh")
+            .args(["-c", &format!("command -v {t}")])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    };
+    if !have("setsid") || !have("script") {
+        eprintln!("skipped: setsid or script is missing");
+        return;
+    }
+    let d = repo_with_config(None);
+    let input = r#"{"tool_use_id":"toolu_n3_a","tool_input":{"command":"bash job.sh"}}"#;
+    let pre = kojo_in(d.path(), &["guard"], Some(input));
+    assert_eq!(pre.json()["permission"], "allow", "{}", pre.out);
+    let job = format!(
+        "sleep 2; script -qec '{} guard reset --repo .' /dev/null > .git/n3.log 2>&1",
+        bin()
+    );
+    let st = Command::new("setsid")
+        .args(["-f", "sh", "-c", &job])
+        .current_dir(d.path())
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", test_home())
+        .env("KOJO_STATE_DIR", state_dir())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(st.success());
+    let post = kojo_in(d.path(), &["guard", "--post"], Some(input));
+    assert_eq!(post.code, 2, "{}", post.out);
+    assert!(post.out.contains("left processes running"), "{}", post.out);
+    let log = d.path().join(".git/n3.log");
+    let mut text = String::new();
+    for _ in 0..40 {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        text = std::fs::read_to_string(&log).unwrap_or_default();
+        if text.contains("refused") {
+            break;
+        }
+    }
+    assert!(text.contains("refused"), "the job's reset: {text}");
+    let next = r#"{"tool_use_id":"toolu_n3_b","tool_input":{"command":"true"}}"#;
+    let pre = kojo_in(d.path(), &["guard"], Some(next));
+    // The job's reset never ran: the record is still the checked step's, not an owner reset.
+    assert!(!pre.out.contains("reset ran since"), "{}", pre.out);
+    assert_ne!(pre.json()["permission"], "deny", "{}", pre.out);
+}

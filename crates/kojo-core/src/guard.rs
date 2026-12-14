@@ -1423,9 +1423,10 @@ fn tree_targets(c: &shell::SimpleCmd) -> Vec<String> {
 /// `kill` argv that names a pid of 0 or below (round 30, M1), after any signal flag or `--`.
 fn kill_hits_group(argv: &[String]) -> bool {
     let a: Vec<&str> = argv.iter().skip(1).map(String::as_str).collect();
-    // Round 31: a computed pid (`$((-1))`, `-$`, `$(pgrep ...)`) could be 0 or below.
+    // Round 31: a computed pid (`$((-1))`, `-$`, `$(pgrep ...)`) could be 0 or below. Round 32
+    // (N129): any word with $ (but $!, the last background job) or a backtick.
     if a.iter()
-        .any(|x| x.starts_with("-$") || x.contains("$SUBST") || x.contains("$(") || x.contains('`'))
+        .any(|x| x.contains('`') || (x.contains('$') && *x != "$!"))
     {
         return true;
     }
@@ -1493,29 +1494,105 @@ fn code_kills_group(code: &str) -> bool {
     false
 }
 
-/// pkill or killall with -u (every process of a user) or a pattern that matches everything
-/// (round 31).
+/// Git subcommands known to make no commits (round 32, N142). Anything else, an alias
+/// included, counts as making commits.
+fn git_sub_makes_no_commits(sub: &str) -> bool {
+    matches!(
+        sub,
+        "status"
+            | "log"
+            | "diff"
+            | "show"
+            | "fetch"
+            | "add"
+            | "rm"
+            | "mv"
+            | "restore"
+            | "checkout"
+            | "switch"
+            | "branch"
+            | "tag"
+            | "reset"
+            | "rev-parse"
+            | "ls-files"
+            | "ls-tree"
+            | "ls-remote"
+            | "cat-file"
+            | "blame"
+            | "grep"
+            | "describe"
+            | "shortlog"
+            | "rev-list"
+            | "for-each-ref"
+            | "show-ref"
+            | "merge-base"
+            | "name-rev"
+            | "remote"
+            | "config"
+            | "clone"
+            | "init"
+            | "worktree"
+            | "help"
+            | "version"
+            | "reflog"
+            | "clean"
+            | "gc"
+            | "fsck"
+            | "check-ignore"
+            | "check-attr"
+            | "diff-tree"
+            | "diff-files"
+            | "diff-index"
+            | "format-patch"
+            | "archive"
+            | "count-objects"
+            | "var"
+            | "apply"
+            | "sparse-checkout"
+    )
+}
+
+/// A pkill or killall pattern that matches the empty string matches every process (round 32,
+/// N141): '', '.*', 'a*', '^', '(x)?', 'x|'; one made only of regex signs ('.') matches any name.
+fn pattern_matches_all(p: &str) -> bool {
+    p.is_empty()
+        || p.chars().all(|ch| ".*+?^$|()[]{}".contains(ch))
+        || regex::Regex::new(p).is_ok_and(|r| r.is_match(""))
+}
+
+/// pkill or killall with -u (every process of a user), session or group 0 (this one), or a
+/// pattern that matches everything (round 31, round 32 N141).
 fn kills_by_user_or_all(argv: &[String]) -> bool {
     let a: Vec<&str> = argv.iter().skip(1).map(String::as_str).collect();
+    let pkill = argv.first().is_some_and(|n| shell::basename(n) == "pkill");
     // Round 32: an empty or match-everything -f pattern.
+    if a.iter()
+        .enumerate()
+        .any(|(i, w)| *w == "-f" && a.get(i + 1).is_some_and(|p| pattern_matches_all(p)))
+    {
+        return true;
+    }
+    // Round 32 (N141): -g 0 (and pkill -s 0) is this process group (session).
+    let zero_flag =
+        |f: &str| f == "-g" || f == "--pgroup" || (pkill && (f == "-s" || f == "--session"));
     if a.iter().enumerate().any(|(i, w)| {
-        *w == "-f"
-            && a.get(i + 1)
-                .is_some_and(|p| p.is_empty() || p.chars().all(|ch| ".*+?^$|()[]{}".contains(ch)))
+        (zero_flag(w) && a.get(i + 1).is_some_and(|v| v.split(',').any(|x| x == "0")))
+            || w.split_once('=')
+                .is_some_and(|(f, v)| zero_flag(f) && v.split(',').any(|x| x == "0"))
+            || *w == "-g0"
+            || (pkill && *w == "-s0")
     }) {
         return true;
     }
     a.iter().any(|w| {
-        *w == "-u"
-            || *w == "-U"
-            || w.starts_with("--uid")
+        w.starts_with("--uid")
             || w.starts_with("--euid")
             || w.starts_with("--user")
-            || (w.starts_with('-') && !w.starts_with("--") && w.contains('u') && w.len() <= 3)
+            || (w.starts_with('-') && !w.starts_with("--") && (w.contains('u') || w.contains('U')))
     }) || a
         .iter()
         .filter(|w| !w.starts_with('-'))
-        .any(|w| !w.is_empty() && w.chars().all(|ch| ".*+?^$|()[]{}".contains(ch)))
+        .any(|w| pattern_matches_all(w))
 }
 
 /// A step that runs a script file (round 31, M1): a command named by a path, an interpreter
@@ -3549,10 +3626,9 @@ fn structured(cmd: &str, paths: &Paths, v: &mut Verdicts) {
         if name == "git" {
             match shell::git_call(&c.argv).sub.as_deref() {
                 Some("push") => pushes = true,
-                Some(
-                    "commit" | "merge" | "rebase" | "cherry-pick" | "revert" | "am" | "pull"
-                    | "commit-tree" | "replace" | "filter-branch" | "update-ref",
-                ) => commits = true,
+                // Round 32 (N142): any subcommand not known to leave commits alone (an alias,
+                // a git-<name> helper on the PATH) counts as one that makes commits.
+                Some(s) if !git_sub_makes_no_commits(s) => commits = true,
                 _ => {}
             }
         }
@@ -4509,6 +4585,28 @@ mod tests {
             "pkill -f '.*'",
             "echo 1 | xargs kill -9",
             "timeout -s 9 1 kill -9 -1",
+            // Round 32 (N129, N141, N143).
+            "kill -9 \"$P\"",
+            "kill $PID",
+            "kill -TERM ${P}",
+            "pkill -xu box",
+            "pkill -nxu box",
+            "pkill -fxU 1000",
+            "pkill -nU 1000",
+            "pkill --user=box",
+            "pkill --user box",
+            "pkill --euid=1000",
+            "pkill -s 0",
+            "pkill -g 0",
+            "pkill --session=0",
+            "killall -g 0",
+            "pkill 'a*'",
+            "pkill '^'",
+            "pkill '(x)?'",
+            "pkill 'x|'",
+            "pkill -f '^'",
+            "killall --user box",
+            "killall --user=box",
         ] {
             assert_eq!(cmd(c), Permission::Deny, "{c}");
         }
@@ -4517,6 +4615,10 @@ mod tests {
             "node -e 'process.kill(4242)'",
             "pkill -f my-dev-server",
             "git log",
+            "sleep 9 & kill $!",
+            "pkill -s 4242",
+            "killall -s 0 node",
+            "pkill -x node",
         ] {
             assert_ne!(cmd(c), Permission::Deny, "{c}");
         }
@@ -4529,10 +4631,18 @@ mod tests {
             "./build.sh && git push",
             "bash deploy.sh; git push origin kojo/x",
             "git merge kojo/y && git push",
+            // Round 32 (N142): an alias or unknown subcommand counts as making commits.
+            "git ci -qam x && git push",
+            "git stash && git push",
+            "git notes add -m x && git push",
         ] {
             assert_eq!(cmd(c), Permission::Deny, "{c}");
         }
-        for c in ["git push origin kojo/x", "git status && git push"] {
+        for c in [
+            "git push origin kojo/x",
+            "git status && git push",
+            "git fetch && git add a && git push",
+        ] {
             assert_ne!(cmd(c), Permission::Deny, "{c}");
         }
     }

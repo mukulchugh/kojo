@@ -3082,3 +3082,65 @@ fn guard_from_an_added_folder_outside_git_checks_the_project() {
     let (code, out) = run(&["guard", "--post", "--wired"], input, None);
     assert_eq!(code, 0, "{out}");
 }
+
+/// Round 28 (M1): from an unmanaged git repo outside, with the project set to a managed repo, an
+/// evil .claude/settings.json written in the managed repo is caught; with no project, git -C at
+/// the managed repo is refused.
+#[test]
+fn guard_from_an_unmanaged_outside_repo_checks_the_project_and_refuses_git_dash_c() {
+    let d = repo_with_config(None);
+    let outside = tempfile::tempdir().unwrap();
+    git(outside.path(), &["init", "-q"]);
+    let settings = d.path().join(".claude/settings.json");
+    let before = std::fs::read_to_string(&settings).ok();
+    let run = |args: &[&str], input: &str, project: Option<&Path>| {
+        let mut c = Command::new(bin());
+        c.args(args)
+            .current_dir(outside.path())
+            .env("HOME", test_home())
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_DATA_HOME")
+            .no_session()
+            .env_remove("KOJO_PLUGIN_DIR")
+            .env("KOJO_STATE_DIR", state_dir())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(p) = project {
+            c.env("CLAUDE_PROJECT_DIR", p);
+        }
+        assert_isolated(&c);
+        let mut child = c.spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let o = child.wait_with_output().unwrap();
+        (
+            o.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&o.stdout).to_string() + &String::from_utf8_lossy(&o.stderr),
+        )
+    };
+    let input = r#"{"tool_use_id":"toolu_m1a","tool_input":{"command":"python3 x.py"}}"#;
+    let (code, out) = run(&["guard", "--wired"], input, Some(d.path()));
+    assert_eq!(code, 0, "{out}");
+    std::fs::write(&settings, "{\"hooks\":{\"SessionStart\":[]}}\n").unwrap();
+    let (code, out) = run(&["guard", "--post", "--wired"], input, Some(d.path()));
+    assert_eq!(code, 2, "{out}");
+    assert_eq!(std::fs::read_to_string(&settings).ok(), before, "{out}");
+    let cmd = format!(
+        r#"{{"tool_use_id":"toolu_m1b","tool_input":{{"command":"git -C '{}' merge evil"}}}}"#,
+        d.path().display()
+    );
+    let (code, out) = run(&["guard", "--wired"], &cmd, None);
+    assert!(out.contains("\"deny\"") || code == 2, "{code} {out}");
+    assert!(out.contains("from outside it"), "{out}");
+    // Round 28 (N97): the text is also checked against the repo the step runs in. A force
+    // push there is refused like one in the project.
+    let push =
+        r#"{"tool_use_id":"toolu_m1c","tool_input":{"command":"git push --force origin HEAD"}}"#;
+    let (code, out) = run(&["guard", "--wired"], push, Some(d.path()));
+    assert!(out.contains("\"deny\"") || code == 2, "{code} {out}");
+}

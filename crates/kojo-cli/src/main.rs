@@ -674,7 +674,27 @@ fn run_guard(verify: bool, post: bool, wired: bool, root_flag: Option<PathBuf>) 
             return d.exit_code();
         }
     }
+    // Round 28 (M1): git aimed at another repo kojo guards (-C, --git-dir, --work-tree) is refused.
+    if let Some(msg) = kojo_core::post_guard::foreign_git_target(&raw, &cwd, root.as_deref()) {
+        let d = guard::deny_with(&msg);
+        eprintln!("{msg}");
+        println!("{}", d.to_json());
+        return d.exit_code();
+    }
     let mut d = guard::decide(&raw, root.as_deref(), tamper);
+    // Round 28 (N97): a step whose cwd is in a repo of its own outside the project also gets the
+    // text checks against that repo (its own protected list, relative paths there), and the
+    // stronger verdict stands; the after-check stays the project's.
+    if let Some(g) = git_root
+        .as_deref()
+        .filter(|g| root.as_deref().is_some_and(|r| !g.starts_with(r)))
+    {
+        let here = guard::decide(&raw, Some(g), tamper);
+        if here.permission != guard::Permission::Allow {
+            let why = here.reason.clone().unwrap_or_default();
+            d = d.stronger(here.permission == guard::Permission::Deny, &why);
+        }
+    }
     if let Some(root) = root.as_deref() {
         if d.permission != guard::Permission::Deny {
             if let Some((deny, why)) =

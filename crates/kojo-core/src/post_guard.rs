@@ -146,6 +146,17 @@ struct Snapshot {
     /// `--accept-staging` refuses a staging that holds one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     step_pushed: Vec<String>,
+    /// Round 36 (N210): the shared step-pushed list existed when this record was written; from
+    /// then on a missing or altered list refuses every step and every accept.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    shared_list: bool,
+    /// Round 36 (N213): the one-time numbers of --accept-staging runs this checkout has seen.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    accepts_seen: Vec<String>,
+    /// Round 36 (N202): (pid, start time) of trees that left their parent during a step outside
+    /// the repo: watched, not a failure.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    watch: Vec<(u32, u64)>,
     /// Round 34 (NEW-3b): the step's own cgroup (before snapshot only), empty when the box does
     /// not let this user make one.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -386,7 +397,30 @@ fn seen_marker(state: &Path, dir: &Path) -> PathBuf {
 /// Round 35 (NEW-4): the confirmed record's file name in a repo's state folder.
 const CONFIRMED: &str = "confirmed.json";
 
+/// Round 36 (N194): a lock on <dir>/.lock, exclusive while the record and marker are written,
+/// shared while they are read. Released when the file is dropped.
+fn record_lock(dir: &Path, excl: bool) -> Option<std::fs::File> {
+    if excl {
+        mkdir_private(dir).ok()?;
+    } else if !dir.is_dir() {
+        return None;
+    }
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(".lock"))
+        .ok()?;
+    if excl {
+        f.lock().ok()?;
+    } else {
+        f.lock_shared().ok()?;
+    }
+    Some(f)
+}
+
 fn write_last(state: &Path, dir: &Path, snap: &Snapshot) -> Result<(), String> {
+    let _lock = record_lock(dir, true);
     let mut snap = snap.clone();
     if !snap.root.is_empty() {
         let root = PathBuf::from(&snap.root);
@@ -1540,7 +1574,7 @@ fn reset_took(
             ));
         }
     }
-    if prev.is_none() && full {
+    if prev.is_none() {
         // Round 35 (NEW-5): every protected repo file compared with HEAD by blob, ignored files
         // included (git status hides those).
         for f in now.files.keys().filter(|f| root.join(f).is_file()) {
@@ -1551,21 +1585,7 @@ fn reset_took(
                 out.push(format!("file {f} differs from HEAD"));
             }
         }
-        out.insert(0, "no confirmed record was there to compare with (a first start, or the record, the state folder or the marker was deleted before the reset)".into());
-        return out;
-    }
-    if prev.is_none() {
-        // Protected repo files that differ from HEAD (tracked edits and untracked files).
-        let st = git(root, &["status", "--porcelain", "-uall", "-z"]).unwrap_or_default();
-        for e in st.split('\0').filter(|e| e.len() > 3) {
-            let f = &e[3..];
-            if now.files.contains_key(f) {
-                out.push(format!("file {f} differs from HEAD"));
-            }
-        }
-        if !out.is_empty() {
-            out.insert(0, "no earlier signed record was there to compare with (it was deleted, or this is the first start)".into());
-        }
+        out.insert(0, "no confirmed record was there to compare with (a first start, the first reset after upgrading kojo, or the record, the state folder or the marker was deleted before the reset)".into());
         return out;
     }
     for f in p
@@ -1723,15 +1743,49 @@ fn shared_pushed(root: &Path, state: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn add_shared_pushed(root: &Path, state: &Path, add: &[String]) {
-    let mut all = shared_pushed(root, state);
+/// Round 36 (N210): the list is signed and readable.
+fn shared_ok(root: &Path, state: &Path) -> bool {
+    matches!(read_signed(state, &shared_pushed_file(root)), Ok(Some(_)))
+}
+
+/// Round 36 (N210): every checkout of the repo (the main one and each real worktree).
+fn checkouts(root: &Path) -> Vec<PathBuf> {
+    let gd = gitdir(root);
+    let mut v = vec![root.to_path_buf()];
+    v.extend(main_of_linked(root));
+    v.extend(
+        worktree_names(&gd)
+            .iter()
+            .filter_map(|n| real_worktree(&gd, n)),
+    );
+    let mut seen = BTreeSet::new();
+    v.retain(|p| seen.insert(std::fs::canonicalize(p).unwrap_or_else(|_| p.clone())));
+    v
+}
+
+/// Round 36 (N213): the signed note of the last --accept-staging, in the common git folder.
+fn accepted_file(root: &Path) -> PathBuf {
+    gitdir(root).join("kojo-accepted.json")
+}
+
+/// Adds to the shared list. A missing list is created only when `create` (no record of this
+/// checkout claimed it yet, or an owner reset); an altered one is left for the before-check
+/// to refuse, unless `force` (an owner reset rewrites it).
+fn add_shared_pushed(root: &Path, state: &Path, add: &[String], create: bool, force: bool) {
+    let f = shared_pushed_file(root);
+    let (mut all, missing) = match read_signed(state, &f) {
+        Ok(Some(s)) => (s.step_pushed, false),
+        Ok(None) if create || force => (Vec::new(), true),
+        Err(_) if force => (Vec::new(), true),
+        _ => return,
+    };
     let n = all.len();
     for c in add {
         if !all.contains(c) {
             all.push(c.clone());
         }
     }
-    if all.len() != n {
+    if all.len() != n || missing {
         let s = Snapshot {
             version: SNAPSHOT_VERSION,
             step_pushed: all,
@@ -1773,8 +1827,20 @@ fn verify_staging(state: &Path, root: &Path, sha: &str) -> Result<(Vec<String>, 
     // Round 36 (N201-D): the confirmed record's list too; a started repo with neither signed list
     // readable is refused.
     let conf = read_signed(state, &d.join(CONFIRMED)).ok().flatten();
-    if let Some(c) = &conf {
-        shared.extend(c.step_pushed.iter().cloned());
+    // Round 36 (N210): every checkout's signed records add theirs; a list a record names that is
+    // now missing or altered refuses.
+    let mut claimed = last.shared_list || conf.as_ref().is_some_and(|c| c.shared_list);
+    for w in checkouts(root) {
+        let wd = repo_dir(state, &w);
+        for f in ["last.json", CONFIRMED] {
+            if let Some(r) = read_signed(state, &wd.join(f)).ok().flatten() {
+                claimed |= r.shared_list;
+                shared.extend(r.step_pushed);
+            }
+        }
+    }
+    if claimed && !shared_ok(root, state) {
+        return Err(format!("the shared list of commits agent steps pushed ({}) is missing or altered while a checkout's record says it was made, so a staging move cannot be checked; nothing written. FIX: run kojo guard reset --repo . (plain) first, then accept again", shared_pushed_file(root).display()));
     }
     if conf.is_none() && !shared_pushed_file(root).is_file() && marker_used(root) {
         return Err("the guard's signed lists of commits agent steps pushed (confirmed.json and kojo-step-pushed.json) are both missing in a repo that was already started, so a staging move cannot be checked; nothing written. FIX: run kojo guard reset --repo . (plain), let one checked step run, then accept again".into());
@@ -1855,9 +1921,13 @@ pub fn reset_repo_accepting(
     }
     // Round 36 (NEW-6): no readable confirmed record is blind whatever the marker says (a deleted
     // marker looks like a first start); only a started repo takes the deny once.
-    let diff = confirmed.as_ref();
-    let blind = confirmed.is_none();
-    let deny_once = blind && used;
+    // Round 36 (N211): the confirmed record, else a step record (an upgrade from a version
+    // without confirmed.json); an owner reset's own record never counts.
+    let diff = confirmed
+        .as_ref()
+        .or(prev.as_ref().filter(|p| !p.owner_reset && !p.reset));
+    let blind = diff.is_none();
+    let deny_once = blind && (used || prev.is_some());
     write_owner_reset_full(
         state,
         &d,
@@ -1941,6 +2011,54 @@ fn write_owner_reset_full(
     if let Some(p) = prev {
         base.step_pushed = p.step_pushed.clone();
     }
+    if let Some(c) = diff {
+        for x in &c.step_pushed {
+            if !base.step_pushed.contains(x) {
+                base.step_pushed.push(x.clone());
+            }
+        }
+    }
+    // Round 36 (N210, N213, N202): the owner reset rebuilds the shared list, notes an accept for
+    // the other checkouts, and keeps watching live trees.
+    let mut accepts_seen = prev.map(|p| p.accepts_seen.clone()).unwrap_or_default();
+    let watch: Vec<(u32, u64)> = prev
+        .map(|p| p.watch.clone())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|w| procs::alive(w.0, w.1).is_some())
+        .collect();
+    let mut shared_list = false;
+    if let Some(r) = root {
+        add_shared_pushed(r, state, &base.step_pushed, true, true);
+        shared_list = shared_ok(r, state);
+        if let Some(a) = accept {
+            let was: Vec<String> = prev
+                .and_then(|p| trusted_base(&p.remotes, &RemoteMap::default()))
+                .into_iter()
+                .collect();
+            let prot = ProtectedSet::with_globs(r, &base.globs);
+            let took: Vec<String> = rev_list_new(r, &[a.to_string()], &was)
+                .into_iter()
+                .filter(|c| !commit_hits(r, &prot, c).is_empty())
+                .map(|c| format!("commit {}", &c[..c.len().min(12)]))
+                .collect();
+            let n = random_hex();
+            let note = Snapshot {
+                version: SNAPSHOT_VERSION,
+                reset_nonce: n.clone(),
+                reset_took: took,
+                ..Snapshot::default()
+            };
+            if write_signed(state, &accepted_file(r), &note).is_ok() {
+                accepts_seen.push(n);
+            }
+        } else if let Some(acc) = read_signed(state, &accepted_file(r)).ok().flatten() {
+            // A plain reset by the owner in this checkout counts as seeing the last accept.
+            if !acc.reset_nonce.is_empty() && !accepts_seen.contains(&acc.reset_nonce) {
+                accepts_seen.push(acc.reset_nonce);
+            }
+        }
+    }
     let owner_base = accept.map(str::to_string).unwrap_or_default();
     let unchecked_tips = local_olds(&base);
     let reset_nonce = random_hex();
@@ -1963,6 +2081,9 @@ fn write_owner_reset_full(
         owner_reset: true,
         reset_nonce,
         lingering: Vec::new(),
+        shared_list,
+        accepts_seen,
+        watch,
         ..base
     };
     write_last(state, dir, &rec)
@@ -2011,9 +2132,11 @@ pub fn reset_all(state: &Path) -> Result<usize, String> {
         let confirmed = read_signed(state, &p.join(CONFIRMED)).ok().flatten();
         let used = root.as_deref().is_some_and(marker_used);
         clear_record_dir(&p)?;
-        let diff = confirmed.as_ref();
-        let blind = confirmed.is_none();
-        let deny_once = blind && used;
+        let diff = confirmed
+            .as_ref()
+            .or(prev.as_ref().filter(|p| !p.owner_reset && !p.reset));
+        let blind = diff.is_none();
+        let deny_once = blind && (used || prev.is_some());
         write_owner_reset_full(
             state,
             &p,
@@ -3343,6 +3466,9 @@ mod procs {
         pub pid: u32,
         pub start: u64,
         pub comm: String,
+        /// Round 36 (N202): matched only as a tree that left its parent during the step (not in
+        /// the repo, not tied to the step): watched, not a failure.
+        pub weak: bool,
     }
 
     #[cfg(target_os = "linux")]
@@ -3359,6 +3485,8 @@ mod procs {
         uid: u32,
         /// Round 35 (N200): a kojo that runs this binary under the pinned hook shell.
         trusted_kojo: bool,
+        /// Round 36 (N213): a child of a hook wrapper that is not kojo or the pin check.
+        flag: bool,
     }
 
     /// Round 34 (N181): the kojo binary a hook wrapper must run (this process's own).
@@ -3453,6 +3581,62 @@ mod procs {
         None
     }
 
+    /// Round 36 (N202): a watched (pid, start) still alive.
+    pub fn watched_alive(watch: &[(u32, u64)]) -> Option<u32> {
+        watch
+            .iter()
+            .find(|(p, st)| alive(*p, *st).is_some())
+            .map(|w| w.0)
+    }
+
+    /// Round 36 (N202): live watched processes and their descendants whose folder is under one
+    /// of `dirs`.
+    #[cfg(target_os = "linux")]
+    pub fn watched_in(watch: &[(u32, u64)], dirs: &[std::path::PathBuf]) -> Vec<(u32, String)> {
+        let roots: BTreeSet<u32> = watch
+            .iter()
+            .filter(|(p, st)| alive(*p, *st).is_some())
+            .map(|w| w.0)
+            .collect();
+        if roots.is_empty() {
+            return Vec::new();
+        }
+        let dirs: Vec<std::path::PathBuf> = dirs
+            .iter()
+            .map(|d| std::fs::canonicalize(d).unwrap_or_else(|_| d.clone()))
+            .collect();
+        let mut out = Vec::new();
+        for pid in all_pids() {
+            let mut cur = pid;
+            let mut hit = false;
+            for _ in 0..64 {
+                if roots.contains(&cur) {
+                    hit = true;
+                    break;
+                }
+                match stat(cur) {
+                    Some((pp, ..)) if pp > 1 && pp != cur => cur = pp,
+                    _ => break,
+                }
+            }
+            if !hit {
+                continue;
+            }
+            let in_repo = std::fs::read_link(format!("/proc/{pid}/cwd"))
+                .is_ok_and(|c| dirs.iter().any(|d| c.starts_with(d)));
+            if in_repo {
+                let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
+                out.push((pid, comm.trim().to_string()));
+            }
+        }
+        out
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn watched_in(_watch: &[(u32, u64)], _dirs: &[std::path::PathBuf]) -> Vec<(u32, String)> {
+        Vec::new()
+    }
+
     /// `pid` is this process or one of its ancestors (round 29).
     #[cfg(target_os = "linux")]
     pub fn is_ancestor(pid: u32) -> bool {
@@ -3516,6 +3700,7 @@ mod procs {
                 inside,
                 idle_shell: false,
                 trusted_kojo: false,
+                flag: false,
                 uid: std::fs::metadata(format!("/proc/{pid}"))
                     .map(|m| std::os::unix::fs::MetadataExt::uid(&m))
                     .unwrap_or(u32::MAX),
@@ -3527,13 +3712,38 @@ mod procs {
         // Round 34 (N181): only a kojo that runs this very binary under a shell whose command line
         // is the pinned hook (it holds the pin check) counts; a name alone never does.
         let me = trusted_exe();
-        let wrappers: BTreeSet<u32> = v
+        let tk: BTreeSet<u32> = v
             .iter()
             .filter(|r| r.comm == "kojo")
             .filter(|r| {
                 me.is_some() && std::fs::canonicalize(format!("/proc/{}/exe", r.pid)).ok() == me
             })
+            .map(|r| r.pid)
+            .collect();
+        // Round 36 (N213): a wrapper is a shell of the agent's session or under the agent.
+        let agent = agent_process().map(|a| a.0);
+        let agent_sid = agent.and_then(stat).map(|s| s.2);
+        let reaches = |p: u32| {
+            let mut cur = p;
+            for _ in 0..64 {
+                if Some(cur) == agent {
+                    return true;
+                }
+                match v.iter().find(|q| q.pid == cur) {
+                    Some(q) if q.ppid > 1 && q.ppid != cur => cur = q.ppid,
+                    _ => return false,
+                }
+            }
+            false
+        };
+        let wrappers: BTreeSet<u32> = v
+            .iter()
+            .filter(|r| tk.contains(&r.pid))
             .map(|r| r.ppid)
+            .filter(|p| {
+                agent.is_some()
+                    && (v.iter().any(|q| q.pid == *p && Some(q.sid) == agent_sid) || reaches(*p))
+            })
             .filter(|p| {
                 v.iter().any(|q| {
                     q.pid == *p
@@ -3547,14 +3757,35 @@ mod procs {
             })
             .collect();
         for r in &mut v {
-            r.trusted_kojo = r.comm == "kojo" && wrappers.contains(&r.ppid);
+            r.trusted_kojo = tk.contains(&r.pid) && wrappers.contains(&r.ppid);
+            r.flag = wrappers.contains(&r.ppid)
+                && !r.trusted_kojo
+                && !matches!(r.comm.as_str(), "sha256sum" | "shasum" | "cut");
             r.idle_shell = (matches!(r.comm.as_str(), "bash" | "sh" | "zsh" | "dash" | "fish")
                 && !parents.contains(&r.pid))
                 || wrappers.contains(&r.pid)
                 || (wrappers.contains(&r.ppid)
-                    && matches!(r.comm.as_str(), "sha256sum" | "shasum"));
+                    && matches!(r.comm.as_str(), "sha256sum" | "shasum" | "cut"));
         }
         v
+    }
+
+    /// Round 36 (N213): (flag, trusted_kojo, comm, command line) of each process under `root`.
+    #[cfg(all(test, target_os = "linux"))]
+    pub fn scan_for_test(root: &Path) -> Vec<(bool, bool, String, String)> {
+        scan(root)
+            .into_iter()
+            .filter(|r| r.inside)
+            .map(|r| {
+                let a = std::fs::read(format!("/proc/{}/cmdline", r.pid)).unwrap_or_default();
+                (
+                    r.flag,
+                    r.trusted_kojo,
+                    r.comm,
+                    String::from_utf8_lossy(&a).replace('\0', " "),
+                )
+            })
+            .collect()
     }
 
     /// Round 33 (N171): two concurrent hook processes, each a real shell running a real
@@ -3708,7 +3939,7 @@ mod procs {
             .unwrap_or(u32::MAX - 1);
         let fp = fp.to_vec();
         let keep_out = keep_out.to_vec();
-        let pick = |all: &[Raw]| -> Vec<(u32, u64, String)> {
+        let pick = |all: &[Raw]| -> Vec<(u32, u64, String, bool)> {
             let mut skip = BTreeSet::new();
             let mut cur = std::process::id();
             while cur > 1 && skip.insert(cur) {
@@ -3798,21 +4029,27 @@ mod procs {
                 }
                 false
             };
+            let strong = |p: &Raw| {
+                p.inside
+                    || p.flag
+                    || sids.contains(&p.sid)
+                    || pgrps.contains(&p.pgrp)
+                    || (detached(p) && (carries(p.pid, &fp) || tied.contains(&p.pid)))
+            };
             let mut out: Vec<&Raw> = all
                 .iter()
                 .filter(|p| !skip.contains(&p.pid) && !before.contains(&p.pid))
                 .filter(|p| !under_agent(p))
                 // Round 35 (N200): a name alone never exempts a kojo.
-                .filter(|p| !p.idle_shell && !p.trusted_kojo)
+                // Round 36 (N213): a flagged wrapper child is never exempt.
+                .filter(|p| p.flag || (!p.idle_shell && !p.trusted_kojo))
                 .filter(|p| !own.contains(&p.pgrp) && !own.contains(&p.pid))
-                .filter(|p| {
-                    p.inside
-                        || sids.contains(&p.sid)
-                        || pgrps.contains(&p.pgrp)
-                        || (detached(p) && (carries(p.pid, &fp) || tied.contains(&p.pid)))
-                        || orphan(p)
-                })
+                .filter(|p| strong(p) || orphan(p))
                 .collect();
+            // Round 36 (N202): weak is an orphan-rule match only; its subtree is weak unless in
+            // the repo.
+            let mut weak: BTreeSet<u32> =
+                out.iter().filter(|p| !strong(p)).map(|p| p.pid).collect();
             // Round 35 (N200): the whole subtree of a flagged process.
             let mut ids: BTreeSet<u32> = out.iter().map(|p| p.pid).collect();
             loop {
@@ -3827,11 +4064,14 @@ mod procs {
                 }
                 for p in add {
                     ids.insert(p.pid);
+                    if weak.contains(&p.ppid) && !p.inside {
+                        weak.insert(p.pid);
+                    }
                     out.push(p);
                 }
             }
             out.iter()
-                .map(|p| (p.pid, p.start, p.comm.clone()))
+                .map(|p| (p.pid, p.start, p.comm.clone(), weak.contains(&p.pid)))
                 .collect()
         };
         let first = pick(&scan(root));
@@ -3842,8 +4082,13 @@ mod procs {
         let second = pick(&scan(root));
         first
             .into_iter()
-            .filter(|p| second.contains(p))
-            .map(|(pid, start, comm)| Proc { pid, start, comm })
+            .filter(|p| second.iter().any(|q| q.0 == p.0 && q.1 == p.1))
+            .map(|(pid, start, comm, weak)| Proc {
+                pid,
+                start,
+                comm,
+                weak,
+            })
             .collect()
     }
 
@@ -6764,6 +7009,8 @@ pub fn before_in(raw: &str, root: &Path, state: &Path, asked: bool) -> Option<(b
         .and_then(|m| m.modified())
         .ok();
     let no_parallel = !live_parallel(state, &dir, last_post);
+    // Round 36 (N194): the record and marker are read under the shared lock.
+    let read_lock = record_lock(&dir, false);
     let mut mk = marker_state(root, state);
     // Round 34 (N194): a record and marker read while a parallel step was writing them can
     // disagree for a moment: read both once more before calling it a put-back copy.
@@ -6777,12 +7024,14 @@ pub fn before_in(raw: &str, root: &Path, state: &Path, asked: bool) -> Option<(b
                     && marker_rec(body).is_some_and(|r| r != file_id(&dir.join("last.json")))))
     };
     let mut rec = read_signed(state, &dir.join("last.json"));
+    drop(read_lock);
     // Round 35 (N194): a few re-reads, so a concurrent writer is not taken for tampering.
     for _ in 0..4 {
         if !matches!(&rec, Ok(Some(l)) if bound_off(l, &mk)) {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(250));
+        let _lk = record_lock(&dir, false);
         mk = marker_state(root, state);
         rec = read_signed(state, &dir.join("last.json"));
     }
@@ -6805,7 +7054,7 @@ pub fn before_in(raw: &str, root: &Path, state: &Path, asked: bool) -> Option<(b
         // one with no repo path (no readable old record) cannot rename the marker's record
         // line, and stands on its one-time number alone.
         Ok(Some(last)) if bound_off(&last, &mk) => {
-            return Some((true, format!("the guard's marker in the git folder ({}) is signed but is not the file the record was written beside (its used reset numbers differ, or the record file it names was replaced: an older record or marker was put back, which would bring back used reset numbers), so it is refused. {}.", outside_marker(root).display(), clear(state))));
+            return Some((true, format!("the guard's record and its marker in the git folder ({}) do not match (a parallel step may have been writing them, or a copy was put back), so this step is refused. Run it again; if it repeats, the owner runs kojo guard reset --repo . from his own terminal.", outside_marker(root).display())));
         }
         Ok(Some(_)) if read_marker(root).is_none() => {
             return Some((true, missing_record(root, state, &dir, &format!("the guard's marker in the git folder ({}) is gone while the record is there: it was deleted (only the guard writes it), so the record can no longer be trusted", outside_marker(root).display()))));
@@ -6947,7 +7196,7 @@ pub fn before_in(raw: &str, root: &Path, state: &Path, asked: bool) -> Option<(b
                     let l: Vec<String> = last.reset_took.iter().take(20).cloned().collect();
                     format!(" What the reset took in: {}.", l.join("; "))
                 };
-                return Some((true, format!("{}{took}", missing_record(root, state, &dir, "kojo guard reset ran with no confirmed record to compare with (the record or the state folder was deleted first) in a repo that was already started, so what it took in was never checked"))));
+                return Some((true, format!("{}{took}", missing_record(root, state, &dir, "kojo guard reset ran with no confirmed record to compare with (the first reset after upgrading kojo, or the record, the state folder or the marker was deleted first) in a repo that was already started, so what it took in was never checked"))));
             }
             // Round 34 (NEW-3a): the first step after an owner reset asks with what it took in.
             if last.owner_reset && !last.reset_took.is_empty() {
@@ -7038,6 +7287,37 @@ pub fn before_in(raw: &str, root: &Path, state: &Path, asked: bool) -> Option<(b
                         _ => (false, msg),
                     });
                 }
+            }
+            // Round 36 (N210): once made, the shared list of step pushes must stay.
+            if last.shared_list && !shared_ok(root, state) {
+                return Some((true, format!("the shared list of commits agent steps pushed ({}) is missing or altered, so a staging move by an agent step could later be accepted. Every step is refused until the owner runs kojo guard reset --repo . from his own terminal", shared_pushed_file(root).display())));
+            }
+            let mut also = Vec::new();
+            // Round 36 (N213): an --accept-staging this checkout has not seen asks once.
+            if let Some(acc) = read_signed(state, &accepted_file(root)).ok().flatten() {
+                if !acc.reset_nonce.is_empty() && !last.accepts_seen.contains(&acc.reset_nonce) {
+                    let took = if acc.reset_took.is_empty() {
+                        "no protected commits listed".to_string()
+                    } else {
+                        acc.reset_took.join("; ")
+                    };
+                    also.push(format!("the owner accepted origin staging in another checkout ({took}); this checkout has not seen that accept, so this step needs the owner's yes once"));
+                }
+            }
+            // Round 36 (N202): a watched tree now working in a checkout or the git folder.
+            let mut dirs = checkouts(root);
+            dirs.push(gitdir(root));
+            let w = procs::watched_in(&last.watch, &dirs);
+            if !w.is_empty() {
+                let list: Vec<String> = w.iter().map(|(p, c)| format!("{p} ({c})")).collect();
+                also.push(format!("a process that left its parent during an earlier step is still running with its folder in this repo: {}. The owner checks it", list.join(", ")));
+            }
+            for msg in also {
+                verdict = Some(match verdict {
+                    Some((true, m)) => (true, m),
+                    Some((false, m)) => (false, format!("{m}. Also: {msg}")),
+                    None => (false, msg),
+                });
             }
         }
         Ok(None) => {
@@ -7299,6 +7579,14 @@ fn agent_env(vars: impl Iterator<Item = (String, String)>) -> Vec<String> {
 /// minutes old with no after-check yet, a nonce whose agent still runs, or (in release) the
 /// agent of the last checked step still running.
 fn reset_blocker(state: &Path, dir: &Path) -> Option<String> {
+    // Round 36 (N202): a watched tree (or one of its processes) still alive.
+    for f in ["last.json", CONFIRMED] {
+        if let Some(l) = read_signed(state, &dir.join(f)).ok().flatten() {
+            if let Some(p) = procs::watched_alive(&l.watch) {
+                return Some(format!("a process that left its parent during an earlier step (pid {p}) is still running and is watched"));
+            }
+        }
+    }
     for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = e.file_name().to_string_lossy().to_string();
         if let Some(id) = name
@@ -7378,7 +7666,11 @@ fn clear_record_dir(d: &Path) -> Result<(), String> {
     // Round 31 (N125): always kept, whatever the nonce files say.
     // Round 35 (NEW-4): the confirmed record too.
     let keep = |n: &str| {
-        n.starts_with("snap-") || n.starts_with("nonce-") || n == "blobs" || n == CONFIRMED
+        n.starts_with("snap-")
+            || n.starts_with("nonce-")
+            || n == "blobs"
+            || n == CONFIRMED
+            || n == ".lock"
     };
     for e in std::fs::read_dir(d).map_err(|e| e.to_string())?.flatten() {
         let n = e.file_name().to_string_lossy().to_string();
@@ -8738,6 +9030,19 @@ fn check_steps(raw: &str, root: &Path, state: &Path) -> After {
         }
         l
     };
+    // Round 36 (N202): a tree that only left its parent outside the repo is watched, not a failure.
+    let (watched, lingering): (Vec<procs::Proc>, Vec<procs::Proc>) =
+        lingering.into_iter().partition(|p| p.weak);
+    if !watched.is_empty() {
+        eprintln!(
+            "kojo guard: watching processes that left their parent during this step outside the repo: {}",
+            watched
+                .iter()
+                .map(|p| format!("{} ({})", p.pid, p.comm))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
     if !lingering.is_empty() {
         a.problems.push(format!(
             "this step left processes running: {}. The next step asks the owner while they run",
@@ -8836,6 +9141,7 @@ fn check_steps(raw: &str, root: &Path, state: &Path) -> After {
         base.outside_config = pre.outside_config.clone();
     }
     base.lingering = lingering.iter().map(|p| (p.pid, p.start)).collect();
+    base.watch = watched.iter().map(|p| (p.pid, p.start)).collect();
     // The record as it is now (a parallel step may have written since): keep its put-off
     // checks, add this step's when it was skipped, drop the ones this check ran.
     let mut def = deferred_now(state);
@@ -8863,7 +9169,25 @@ fn check_steps(raw: &str, root: &Path, state: &Path) -> After {
         }
     }
     // Round 35 (N201): shared with every checkout of the repo.
-    add_shared_pushed(root, state, &base.step_pushed);
+    // Round 36 (N210, N213, N202): the record as it is now says whether the shared list was made,
+    // which accepts this checkout saw, and which trees are still watched.
+    let cur = read_signed(state, &dir.join("last.json"))
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    add_shared_pushed(root, state, &base.step_pushed, !cur.shared_list, false);
+    base.shared_list = cur.shared_list || shared_ok(root, state);
+    base.accepts_seen = cur.accepts_seen.clone();
+    if let Some(acc) = read_signed(state, &accepted_file(root)).ok().flatten() {
+        if !acc.reset_nonce.is_empty() && !base.accepts_seen.contains(&acc.reset_nonce) {
+            base.accepts_seen.push(acc.reset_nonce);
+        }
+    }
+    for w in &cur.watch {
+        if procs::alive(w.0, w.1).is_some() && !base.watch.contains(w) {
+            base.watch.push(*w);
+        }
+    }
     for c in shared_pushed(root, state) {
         if !base.step_pushed.contains(&c) {
             base.step_pushed.push(c);
@@ -13680,7 +14004,16 @@ mod tests {
                 n += 1;
                 let r = raw_of(&format!("mop{round}{i}"));
                 let b = before_in(&r, wt, t.st(), false);
-                assert!(b.is_none(), "{round} {i}: {b:?}");
+                // Round 36 (N213): the main checkout's accept asks once in each worktree.
+                if round == 0 {
+                    let (deny, why) = b.expect("asks once");
+                    assert!(
+                        !deny && why.contains("accepted origin staging in another checkout"),
+                        "{i}: {why}"
+                    );
+                } else {
+                    assert!(b.is_none(), "{round} {i}: {b:?}");
+                }
                 if round == 0 {
                     sh(wt, "git pull -q --no-rebase origin staging");
                 }
@@ -14046,7 +14379,7 @@ mod tests {
         std::fs::write(&m, &old).unwrap();
         assert!(matches!(marker_state(t.d(), t.st()), Marker::Ok(_)));
         let (deny, why) = before_in(&raw_of("o1"), t.d(), t.st(), false).expect("denied");
-        assert!(deny && why.contains("not the file the record"), "{why}");
+        assert!(deny && why.contains("do not match"), "{why}");
     }
 
     /// Round 25 (N71): a link at the git-folder marker stops the reset before anything is
@@ -14426,7 +14759,7 @@ mod tests {
         std::fs::write(&last, &rec0).unwrap();
         std::fs::write(&m, &mk0).unwrap();
         let (deny, why) = before_in(&raw_of("p3"), t.d(), t.st(), false).expect("denied");
-        assert!(deny && why.contains("not the file the record"), "{why}");
+        assert!(deny && why.contains("do not match"), "{why}");
         // A saved copy renamed into place is refused the same way.
         let t = setup();
         let last = repo_dir(t.st(), t.d()).join("last.json");
@@ -14573,7 +14906,7 @@ mod tests {
         assert!(t.step("mm2", "true", "").1.clean());
         std::fs::rename(&km, &m).unwrap();
         let (deny, why) = before_in(&raw_of("mm3"), t.d(), t.st(), false).expect("denied");
-        assert!(deny && why.contains("not the file the record"), "{why}");
+        assert!(deny && why.contains("do not match"), "{why}");
         // A hard link made to the record itself changes its change time: refused at once (so a
         // record kept by a hard link can never be put back unnoticed).
         let t = setup();
@@ -14582,7 +14915,7 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(30));
         std::fs::hard_link(&last, t.home.path().join("rec")).unwrap();
         let (deny, why) = before_in(&raw_of("mm5"), t.d(), t.st(), false).expect("denied");
-        assert!(deny && why.contains("not the file the record"), "{why}");
+        assert!(deny && why.contains("do not match"), "{why}");
     }
 
     /// Round 27 (N85): after the main checkout has stepped, an owner merge on the remote that
@@ -15097,6 +15430,144 @@ mod tests {
         assert!(b.is_none(), "{b:?}");
     }
 
+    /// Round 36 (N213): a wrapper child other than kojo or the pin check is flagged; a forged
+    /// wrapper outside the agent's session and tree exempts nothing.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_forged_wrapper_flags_its_other_children() {
+        let bin = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink("/bin/sleep", bin.path().join("kojo")).unwrap();
+        let b = bin.path().display();
+        procs::TRUST_EXE.with(|t| *t.borrow_mut() = std::fs::canonicalize("/bin/sleep").ok());
+        let head = crate::hooks::CHECK_HEAD;
+        let mut k = Command::new("sh")
+            .arg("-c")
+            .arg(format!(
+                "{b}/kojo 4.0191 & sleep 4.0192 & wait; true # {head}"
+            ))
+            .current_dir(root.path())
+            .spawn()
+            .unwrap();
+        Command::new("setsid")
+            .arg("-f")
+            .arg("sh")
+            .arg("-c")
+            .arg(format!("{b}/kojo 4.0193 & wait; true # {head}"))
+            .current_dir(root.path())
+            .status()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        let v = procs::scan_for_test(root.path());
+        let _ = k.kill();
+        let _ = k.wait();
+        let _ = Command::new("pkill").args(["-f", "4.0193"]).status();
+        procs::TRUST_EXE.with(|t| *t.borrow_mut() = None);
+        let find = |pat: &str| {
+            v.iter()
+                .find(|r| r.2 != "sh" && r.3.contains(pat))
+                .unwrap_or_else(|| panic!("{pat}: {v:?}"))
+                .clone()
+        };
+        let (flag, trusted) = (find("4.0192").0, find("4.0191").1);
+        assert!(flag, "the sleep child is flagged");
+        assert!(
+            trusted && !find("4.0191").0,
+            "the agent's wrapper kojo is trusted"
+        );
+        assert!(
+            !find("4.0193").1,
+            "a setsid wrapper outside the agent's tree exempts nothing"
+        );
+    }
+
+    /// Round 36 (N194): the record is written under an exclusive lock and read under a shared
+    /// one, so a reader never sees half a write.
+    #[test]
+    fn the_record_is_written_and_read_under_the_lock() {
+        let t = setup();
+        let dir = repo_dir(t.st(), t.d());
+        let last = read_signed(t.st(), &dir.join("last.json"))
+            .unwrap()
+            .unwrap();
+        let held = record_lock(&dir, false).expect("shared lock");
+        let (st, d2) = (t.st().to_path_buf(), dir.clone());
+        let w = std::thread::spawn(move || write_last(&st, &d2, &last));
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        assert!(!w.is_finished(), "the writer waits for the reader");
+        drop(held);
+        assert!(w.join().unwrap().is_ok());
+        let held = record_lock(&dir, true).expect("exclusive lock");
+        let (st, root) = (t.st().to_path_buf(), t.d().to_path_buf());
+        let r = std::thread::spawn(move || before_in(&raw_of("lk1"), &root, &st, false));
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        assert!(!r.is_finished(), "the reader waits for the writer");
+        drop(held);
+        let _ = r.join().unwrap();
+    }
+
+    /// Round 36 (N211): with no confirmed record after an owner reset, a reset is blind and
+    /// refused once; a step record (an upgrade without confirmed.json) is compared against.
+    #[test]
+    fn a_reset_without_confirmed_after_a_reset_is_blind_but_a_step_record_counts() {
+        let t = setup();
+        let dir = repo_dir(t.st(), t.d());
+        std::fs::remove_file(dir.join(CONFIRMED)).unwrap();
+        let _ = std::fs::remove_file(outside_marker(t.d()));
+        assert_eq!(reset_repo(t.st(), t.d()), Ok(true));
+        let (deny, why) = before_in(&raw_of("nb1"), t.d(), t.st(), false).expect("refused once");
+        assert!(
+            deny && why.contains("the first reset after upgrading kojo"),
+            "{why}"
+        );
+        let t = setup();
+        assert!(t.step("nb2", "true", "").1.clean());
+        std::fs::remove_file(repo_dir(t.st(), t.d()).join(CONFIRMED)).unwrap();
+        assert_eq!(reset_repo(t.st(), t.d()), Ok(true));
+        let b = before_in(&raw_of("nb3"), t.d(), t.st(), false);
+        assert!(b.is_none(), "{b:?}");
+    }
+
+    /// Round 36 (N210): once made, a missing or altered shared step-pushed list refuses every
+    /// step until the owner resets (which rebuilds it).
+    #[test]
+    fn a_missing_shared_step_list_refuses_until_a_reset() {
+        let t = setup();
+        assert!(t.step("sl0", "true", "").1.clean());
+        assert!(shared_pushed_file(t.d()).is_file());
+        std::fs::remove_file(shared_pushed_file(t.d())).unwrap();
+        let (deny, why) = before_in(&raw_of("sl1"), t.d(), t.st(), false).expect("refused");
+        assert!(deny && why.contains("missing or altered"), "{why}");
+        std::fs::write(shared_pushed_file(t.d()), "{}").unwrap();
+        let (deny, why) = before_in(&raw_of("sl2"), t.d(), t.st(), false).expect("refused");
+        assert!(deny && why.contains("missing or altered"), "{why}");
+        assert_eq!(reset_repo(t.st(), t.d()), Ok(true));
+        assert!(shared_ok(t.d(), t.st()));
+        let b = before_in(&raw_of("sl3"), t.d(), t.st(), false);
+        assert!(!matches!(&b, Some((true, _))), "{b:?}");
+    }
+
+    /// Round 36 (N202): a watched tree that later works in the repo asks.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_watched_tree_that_moves_into_the_repo_asks() {
+        procs::WINDOW_CHECK.with(|c| c.set(true));
+        let t = setup();
+        assert!(t.step("wm0", "true", "").1.clean());
+        let job = format!("env -i PATH=/usr/bin:/bin setsid -f sh -c 'cd / && sleep 1.5 && cd {} && sleep 30.0176; true' >/dev/null 2>&1 </dev/null", t.d().display());
+        let (_, a) = t.step("wm1", "true", &job);
+        procs::WINDOW_CHECK.with(|c| c.set(false));
+        std::thread::sleep(std::time::Duration::from_millis(2500));
+        let b = before_in(&raw_of("wm2"), t.d(), t.st(), false);
+        let _ = Command::new("pkill").args(["-f", "sleep 30.0176"]).status();
+        let (deny, why) = b.expect("asks");
+        assert!(
+            !deny && why.contains("left its parent during an earlier step"),
+            "{why} {:?}",
+            a.problems
+        );
+    }
+
     /// Round 34 (NEW-3b): a job a step detached with env -i, setsid and cd / is found by its
     /// start time and uid (its parent is init); a new child of a process alive before the step
     /// is not.
@@ -15117,13 +15588,26 @@ mod tests {
                 .split_whitespace()
                 .map(|p| format!("{p} ("))
                 .collect();
+            // Round 36 (N202): a tree outside the repo that only left its parent is watched (no
+            // failure), and a reset is refused while it lives.
+            let dir = repo_dir(t.st(), t.d());
+            let last = read_signed(t.st(), &dir.join("last.json"))
+                .unwrap()
+                .unwrap();
+            let refused = reset_blocker(t.st(), &dir).is_some_and(|w| w.contains("watched"));
             let _ = Command::new("pkill").args(["-f", "sleep 30.0173"]).status();
             assert!(!ours.is_empty(), "{on}: {:?}", a.problems);
             // Other tests run detached jobs at the same time: only this job's pids count.
-            let found = a.problems.iter().any(|p| {
+            let failed = a.problems.iter().any(|p| {
                 p.contains("left processes running") && ours.iter().any(|o| p.contains(o.as_str()))
             });
-            assert_eq!(found, on, "{on}: {ours:?} {:?}", a.problems);
+            assert!(!failed, "{on}: {ours:?} {:?}", a.problems);
+            let found = last
+                .watch
+                .iter()
+                .any(|(p, _)| ours.contains(&format!("{p} (")));
+            assert_eq!(found, on, "{on}: {ours:?} {:?}", last.watch);
+            assert_eq!(refused, on, "{on}");
             // A normal child of this process (alive before the step) is not a leftover.
             let raw = raw_of("wd2");
             assert!(before_in(&raw, t.d(), t.st(), false).is_none());
@@ -15160,16 +15644,23 @@ mod tests {
             .split_whitespace()
             .map(|p| format!("{p} (kojo)"))
             .collect();
+        let last = read_signed(t.st(), &repo_dir(t.st(), t.d()).join("last.json"))
+            .unwrap()
+            .unwrap();
         let _ = Command::new("pkill").args(["-f", "30.0174"]).status();
         procs::WINDOW_CHECK.with(|c| c.set(false));
         assert!(!ours.is_empty());
         // Both the kojo-named root and the one under a flagged sh are listed.
         assert!(ours.len() >= 2, "{ours:?}");
+        // Round 36 (N202): listed as a failure or watched.
         for o in &ours {
+            let pid: u32 = o.split(' ').next().unwrap().parse().unwrap();
             assert!(
-                a.problems.iter().any(|p| p.contains(o.as_str())),
-                "{o} {:?}",
-                a.problems
+                a.problems.iter().any(|p| p.contains(o.as_str()))
+                    || last.watch.iter().any(|w| w.0 == pid),
+                "{o} {:?} {:?}",
+                a.problems,
+                last.watch
             );
         }
     }
@@ -15283,6 +15774,19 @@ mod tests {
         let e = reset_repo(t.st(), t.d());
         LAST_AGENT_CHECK.with(|c| c.set(false));
         assert!(matches!(&e, Err(m) if m.contains("still running")), "{e:?}");
+        // With the confirmed record gone too, a signed snapshot's agent counts.
+        let conf = read_signed(t.st(), &dir.join(CONFIRMED)).unwrap().unwrap();
+        std::fs::remove_file(dir.join(CONFIRMED)).unwrap();
+        let snap = Snapshot {
+            version: SNAPSHOT_VERSION,
+            agent: conf.agent,
+            ..Snapshot::default()
+        };
+        write_signed(t.st(), &dir.join("snap-rbz.json"), &snap).unwrap();
+        LAST_AGENT_CHECK.with(|c| c.set(true));
+        let e = reset_repo(t.st(), t.d());
+        LAST_AGENT_CHECK.with(|c| c.set(false));
+        assert!(matches!(&e, Err(m) if m.contains("still running")), "{e:?}");
     }
 
     /// Round 36 (N201-D): accept reads the confirmed record's list too, and in a started repo
@@ -15298,10 +15802,13 @@ mod tests {
         assert_eq!(a.exit_code(), 2, "{}", a.message());
         sh(t.d(), "git fetch -q origin");
         let dir = repo_dir(t.st(), t.d());
-        std::fs::remove_file(shared_pushed_file(t.d())).unwrap();
         std::fs::remove_file(dir.join("last.json")).unwrap();
         let e = staging_to_accept(t.st(), t.d(), &c).unwrap_err();
         assert!(e.contains("agent step pushed"), "{e}");
+        // Round 36 (N210): the shared list a record says was made is gone: refused.
+        std::fs::remove_file(shared_pushed_file(t.d())).unwrap();
+        let e = staging_to_accept(t.st(), t.d(), &c).unwrap_err();
+        assert!(e.contains("missing or altered"), "{e}");
         std::fs::remove_file(dir.join(CONFIRMED)).unwrap();
         let e = staging_to_accept(t.st(), t.d(), &c).unwrap_err();
         assert!(e.contains("both missing"), "{e}");

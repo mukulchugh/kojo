@@ -211,3 +211,13 @@ Desk -> Spec -> Maker -> Critic (+ Sentinel on flags) -> Witness -> Merge packet
 - **Leftover scan (N200).** A process named kojo is exempt only when it runs this binary under the pinned hook shell, and the whole subtree of a flagged process is listed.
 - **Staging (N200, N201).** The first step after an accept asks once with the protected commits in the accepted range. Commits an agent step pushed to origin staging are kept in a signed file in the common git folder and refused from every checkout, and the first step after an accept compares origin staging with the accepted base.
 - **Lows.** The record and marker are re-read up to four times on a mismatch. `kill $(echo -1)` and `kill $(echo 0)` are denied.
+
+## Round 36 changes
+
+- **Blind resets (NEW-6, N211).** A reset compares against the confirmed record, or else the last step record (the first reset after upgrading kojo). With neither, it is blind: every protected file is compared by blob, ignored files included, origin refs beyond the base are listed, and in a started repo or after an earlier reset the next step is refused once. A true first start asks once. With the record gone, a reset is refused while the agent named in the confirmed record or any signed snapshot still runs.
+- **Step pushes (N201-D, N210).** Accept reads the step-pushed lists of every checkout's signed records. Once the shared list in the common git folder exists, a missing or altered copy refuses every step and every accept until a plain owner reset rebuilds it. Commands that name `kojo-step-pushed.json` are refused.
+- **Hook wrappers (N213).** A shell counts as a hook wrapper only in the agent's session or under the agent. Any wrapper child other than kojo, sha256sum, shasum or cut is flagged with its subtree. An accept writes a signed note in the common git folder, and every checkout that has not seen it asks once with its list.
+- **Record lock (N194).** The record and marker are written under an exclusive lock on `.lock` in the record folder and read under a shared one.
+- **Watched trees (N202).** A tree that only left its parent during a step, outside the repo and not tied to the step, is watched instead of failing the step. Resets and accepts are refused while one lives, and a step asks when one works in a checkout or the git folder.
+- **Runners (L1b).** `env -C` and `--chdir` are followed. The script ask also covers python, python3, npx, npm, pnpm, yarn and make.
+- **Lows.** The kill echo check reads only the kill command's own text, folds spaces and covers printf.

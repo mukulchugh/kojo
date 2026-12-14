@@ -3144,7 +3144,11 @@ fn guard_from_an_added_folder_outside_git_checks_the_project() {
             format!(r#"{{"tool_use_id":"toolu_n90_{n}","tool_input":{{"command":"true"}}}}"#);
         let mut pre_args = vec!["guard", "--wired"];
         pre_args.extend(extra.iter().copied());
-        let (code, out) = run(&pre_args, &input, env);
+        let (mut code, mut out) = run(&pre_args, &input, env);
+        // Round 36 (N211): a second reset with no checked step between is refused once.
+        if n == 0 && out.contains("no confirmed record to compare with") {
+            (code, out) = run(&pre_args, &input, env);
+        }
         assert_eq!(code, 0, "{n}: {out}");
         std::fs::write(&ci, "evil\n").unwrap();
         let mut post_args = vec!["guard", "--post", "--wired"];

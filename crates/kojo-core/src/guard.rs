@@ -1437,6 +1437,48 @@ enum KillPid {
 /// Round 34: `lits` holds variables the command set to a literal number (N184, resolved and
 /// judged like the number); `arith` says the command has arithmetic expansion, so a
 /// substituted pid could be anything (a lone `$(cat app.pid)` otherwise asks, N195).
+/// Round 36: the raw text of each kill command in `cmd` (from the word kill to the next ;, &, |
+/// or line end) with spaces folded holds an echo or printf of -N or 0.
+fn kill_text_echoes_bad(cmd: &str) -> bool {
+    let b = cmd.as_bytes();
+    let mut out = false;
+    let mut i = 0;
+    while let Some(k) = cmd[i..].find("kill") {
+        let at = i + k;
+        i = at + 4;
+        let word_start =
+            at == 0 || matches!(b[at - 1], b' ' | b'\t' | b';' | b'&' | b'|' | b'(' | b'\n');
+        if !word_start || !matches!(b.get(at + 4), Some(b' ') | Some(b'\t')) {
+            continue;
+        }
+        let rest = &cmd[at + 4..];
+        let end = rest.find([';', '&', '|', '\n']).unwrap_or(rest.len());
+        let mut seg = rest[..end].split_whitespace().collect::<Vec<_>>().join(" ");
+        for (a, z) in [
+            ("$( ", "$("),
+            ("` ", "`"),
+            ("\"", ""),
+            ("'", ""),
+            ("-- ", ""),
+        ] {
+            seg = seg.replace(a, z);
+        }
+        out |= [
+            "$(echo -",
+            "$(echo 0)",
+            "$(printf -",
+            "$(printf 0)",
+            "`echo -",
+            "`printf -",
+            "`echo 0`",
+            "`printf 0`",
+        ]
+        .iter()
+        .any(|e| seg.contains(e));
+    }
+    out
+}
+
 fn kill_pids(
     argv: &[String],
     bang: &std::collections::BTreeSet<String>,
@@ -3878,15 +3920,8 @@ fn structured(cmd: &str, paths: &Paths, v: &mut Verdicts) {
         if name == "kill" {
             // Round 35: a literal echo of -1, a negative pid or 0 is that pid (the parser shows
             // only $SUBST).
-            let echo_bad = [
-                "$(echo -",
-                "$(echo \"-",
-                "$(echo '-",
-                "`echo -",
-                "$(echo 0)",
-            ]
-            .iter()
-            .any(|e| cmd.contains(e));
+            // Round 36: only the text of the kill command itself, spaces folded, printf too.
+            let echo_bad = kill_text_echoes_bad(cmd);
             let k = if echo_bad {
                 KillPid::Group
             } else {
@@ -4833,9 +4868,15 @@ mod tests {
             "kill -9 $(echo -1)",
             "kill $(echo 0)",
             "kill $(echo \"-1\")",
+            // Round 36: spaces folded, printf too.
+            "kill $( echo -1)",
+            "kill  -9   $(printf -- -1)",
+            "kill `printf -1`",
         ] {
             assert_eq!(cmd(c), Permission::Deny, "{c}");
         }
+        // Round 36: an echo elsewhere in the command is not the kill's pid.
+        assert_eq!(cmd("echo '$(echo -1)'; kill 123"), Permission::Allow);
         assert_eq!(cmd("P=123; kill -9 $P"), Permission::Allow);
         for c in [
             "P=-1; kill $P",

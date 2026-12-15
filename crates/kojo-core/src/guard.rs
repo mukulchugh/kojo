@@ -427,7 +427,7 @@ fn decide_inner(raw: &str, repo_root: Option<&Path>, tamper: Tamper) -> Decision
                 (t.contains("kojo-") && t.contains("accepted"))
                     // Round 40 (L-c2): a path built from decoded text (hex, base64, chr codes)
                     // next to a file call.
-                    || (["fromhex", "unhexlify", "b64decode", "base64", "atob(", "chr(", "fromcharcode", "pack("]
+                    || (["fromhex", "unhexlify", "b64decode", "base64", "atob(", "chr(", "fromcharcode", "pack(", "bytes(", "\\x", "codecs"]
                         .iter()
                         .any(|k| t.contains(k))
                         && ["open(", "remove", "unlink", "rename", "rmsync", "writefile", "rmdir", "truncate", "os.", "fs.", "shutil", "path"]
@@ -7199,6 +7199,10 @@ mod tests {
             "python3 -c \"import base64; open(base64.b64decode('eA==').decode(),'w')\"",
             "python3 -c \"open(''.join(chr(c) for c in [46,103]),'w')\"",
             "node -e \"require('fs').unlinkSync(Buffer.from('eA==','base64').toString())\"",
+            // Round 41 (optional Low): bytes(), \x escapes and codecs.decode.
+            "python3 -c \"import os; os.remove(bytes([46,103]).decode())\"",
+            "python3 -c \"open('\\x2egit/x','w')\"",
+            "python3 -c \"import codecs,os; os.remove(codecs.decode('2e67','hex').decode())\"",
         ] {
             assert_eq!(cmd(c), Permission::Ask, "{c}");
         }

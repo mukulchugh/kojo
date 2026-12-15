@@ -49,7 +49,7 @@ In a configured project, run [`/kojo-intake`](plugins/kojo-skills/commands/kojo-
 From the root of a clone, verify the skill hashes and validate the sample configuration.
 
 ```sh
-uv run --no-project plugins/kojo-skills/scripts/kojo-install.py --verify
+kojo install --verify
 uv run --no-project plugins/kojo-skills/scripts/kojo-check.py config plugins/kojo-skills/schemas/starter.kojo.json
 ```
 
@@ -289,3 +289,11 @@ Or in Claude Code, from the marketplace: `/plugin marketplace add <owner>/kojo`,
 - **Naming origin staging (doc).** `--accept-commit=<staging sha>` (origin staging itself) clears every unnamed protected commit, not only the paths the tree check finds; the owner uses it only after reviewing the whole tree at origin staging. Agent-pushed commits still refuse.
 - **Clean merges (N1).** A clean 2-parent merge counts only the protected paths where it differs from git's own merge of its parents (`git merge-tree --write-tree`), so a stale src-only branch merged after a protected change lists nothing. Conflicted merges and merges with 3 or more parents still compare against every parent. The base-to-staging tree check stays.
 - **Through limit (T1).** `--accept-through` is refused at origin staging itself and past the staging the guard saw at its start.
+
+### Round 41 changes
+
+- **Wiped or blind start (N243).** The guard records origin staging at the blind reset. `--accept-through` never covers a commit at or below it: each is listed by sha and paths with its own `--accept-commit`, since after a wipe the guard cannot tell an agent's push from the owner's. A first start looks the same as a wiped one, so over long history (more than 40 commits) the printed route is one pasteable command that names origin staging alone after a whole-tree review. Naming origin staging alone still takes every unnamed commit, including an agent's from before the wipe; telling those apart needs a store an agent cannot roll back.
+- **Merge drivers (N245).** The clean-merge check runs `git merge-tree` in a throwaway bare git folder (no hooks, no repo config, no info/attributes, attributes from the empty tree) that reads the repo's objects through an alternate, so a merge driver planted in the repo's config or `.gitattributes` never runs inside an owner's reset or a step's after-check.
+- **README commands (B1).** `kojo lint skills` checks that every repo file a command in a README code block names exists.
+- **Staging move deny (L2).** The drift deny for a staging move prints the flags accept asks for.
+- **More runners and decoders.** cargo check, clippy, doc and install count as running code (build scripts). `bytes(`, `\x` escapes and `codecs` count as decoded paths.

@@ -711,7 +711,7 @@ fn stale() -> Vec<(Regex, &'static str)> {
             "old 5-lane cap (no lane cap; WIP cap of 5 PRs, G10)",
         ),
         (
-            rx(r"KOJO-<|kojo/KOJO-"),
+            rx(r"KOJO-<|kojo/KOJO-|KJO-<|kojo/KJO-"),
             "hardcoded team key (use <KEY>-<id>)",
         ),
         (

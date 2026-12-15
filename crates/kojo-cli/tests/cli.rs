@@ -3376,3 +3376,99 @@ fn a_detached_reset_job_after_a_step_is_caught() {
     assert!(!pre.out.contains("reset ran since"), "{}", pre.out);
     assert_ne!(pre.json()["permission"], "deny", "{}", pre.out);
 }
+// ---------- team key comes from config ----------
+
+/// The retired fixed tracker team key, built at run time so this file never spells it.
+fn retired_team_key() -> String {
+    ["DE", "SK"].concat()
+}
+
+#[test]
+fn init_writes_the_given_team_key_and_branch_names_use_it() {
+    let d = repo();
+    let r = kojo(
+        d.path(),
+        &[
+            "init",
+            "--non-interactive",
+            "--tracker",
+            "linear",
+            "--team",
+            "KJO",
+            "--tracker-url",
+            &http_ok(1),
+        ],
+    );
+    assert_eq!(r.code, 0, "{}", r.out);
+    let cfg = read_json(&d.path().join("kojo.json"));
+    assert_eq!(cfg["repo"]["issueKeyPattern"], "^KJO-[0-9]+$");
+    assert_eq!(cfg["adapters"]["tracker"]["kind"], "linear");
+    let ok = kojo(d.path(), &["check", "branch-name", "kojo/KJO-12-slug"]);
+    assert_eq!(ok.code, 0, "{}", ok.out);
+    let old = format!("kojo/{}-12-slug", retired_team_key());
+    let bad = kojo(d.path(), &["check", "branch-name", &old]);
+    assert_eq!(
+        bad.code, 1,
+        "the key is read from kojo.json, not fixed in code"
+    );
+    assert!(
+        bad.out.contains("FIX: git branch -m kojo/KJO-"),
+        "{}",
+        bad.out
+    );
+}
+
+#[test]
+fn the_kjo_example_sets_the_team_key_in_config_only() {
+    let p = repo_root().join("examples/team-kjo/kojo.json");
+    let cfg = read_json(&p);
+    assert_eq!(cfg["repo"]["issueKeyPattern"], "^KJO-[0-9]+$");
+    assert_eq!(cfg["adapters"]["tracker"]["kind"], "linear");
+    assert_eq!(
+        cfg["adapters"]["tracker"]["options"]["teamId"],
+        "66068fa1-ede8-431c-a7e8-f1dd65c82e97"
+    );
+    let d = repo_with_config(Some(&p));
+    assert_eq!(kojo(d.path(), &["config"]).code, 0);
+    assert_eq!(
+        kojo(d.path(), &["check", "branch-name", "kojo/KJO-12-slug"]).code,
+        0
+    );
+    assert_eq!(
+        kojo(d.path(), &["check", "branch-name", "kojo/ABC-12-slug"]).code,
+        1
+    );
+}
+
+#[test]
+fn no_tracked_file_hardcodes_the_retired_team_key() {
+    let root = repo_root();
+    let o = Command::new("git")
+        .args(["ls-files", "-z"])
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "git ls-files failed");
+    let needle = retired_team_key();
+    let mut hits: Vec<String> = Vec::new();
+    for rel in String::from_utf8_lossy(&o.stdout)
+        .split('\0')
+        .filter(|s| !s.is_empty())
+    {
+        let Ok(text) = std::fs::read_to_string(root.join(rel)) else {
+            continue; // binary or missing
+        };
+        for (i, _) in text.match_indices(&needle) {
+            let b = text.as_bytes();
+            let before = i > 0 && b[i - 1].is_ascii_alphanumeric();
+            let after = b
+                .get(i + needle.len())
+                .is_some_and(u8::is_ascii_alphanumeric);
+            if !before && !after {
+                hits.push(rel.to_string());
+                break;
+            }
+        }
+    }
+    assert!(hits.is_empty(), "hardcoded team key in: {hits:?}");
+}

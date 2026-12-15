@@ -1,0 +1,142 @@
+{
+  "schemaVersion": "2.0.0",
+  "notes": [
+    "Linear-tracked instance. The team key lives only in repo.issueKeyPattern; every gate, the try run and kojo init read it from there.",
+    "Copy this file to kojo.json at the repo root, then set repo.name, repo.ownerHandle and repo.defaultBaseBranch."
+  ],
+  "repo": {
+    "name": "your-org/your-repo",
+    "defaultBaseBranch": "main",
+    "branchPrefix": "kojo/",
+    "issueKeyPattern": "^KJO-[0-9]+$",
+    "ownerHandle": "your-handle",
+    "maxWipPrs": 5,
+    "maxSliceLines": 1000,
+    "requireRebaseOnBase": true,
+    "allowAutoMerge": false
+  },
+  "adapters": {
+    "runtime": {
+      "kind": "manual"
+    },
+    "vcs": {
+      "kind": "git"
+    },
+    "tracker": {
+      "kind": "linear",
+      "envVars": [
+        "LINEAR_API_KEY"
+      ],
+      "options": {
+        "teamId": "66068fa1-ede8-431c-a7e8-f1dd65c82e97"
+      }
+    },
+    "preview": {
+      "kind": "none"
+    },
+    "queue": {
+      "kind": "local"
+    },
+    "signals": {
+      "kind": "none"
+    }
+  },
+  "docs": {
+    "agentsGuide": "AGENTS.md",
+    "designGuide": null,
+    "decisionsDir": "docs/decisions",
+    "decisionsIndex": "docs/decisions/README.md",
+    "platformLimits": "docs/decisions/platform-limits.md",
+    "qualityFile": "quality.md",
+    "proceduresDir": null,
+    "prTemplate": null,
+    "guideBudgetCommand": null
+  },
+  "commands": {
+    "install": null,
+    "typecheck": null,
+    "lint": null,
+    "unitTest": null,
+    "integrationTest": null,
+    "e2eTest": null,
+    "a11yTest": null,
+    "build": null,
+    "designTokenCheck": null,
+    "deadCodeCheck": null
+  },
+  "boundaries": {
+    "protectedPaths": [
+      "kojo.json",
+      ".github/workflows/**"
+    ],
+    "riskPaths": {
+      "blast": [],
+      "complexity": [],
+      "damage": []
+    },
+    "tier0EligiblePaths": [
+      "**/*.md"
+    ],
+    "tier0BlockedPaths": [
+      "kojo.json",
+      ".github/**",
+      "**/migrations/**",
+      "**/auth/**",
+      "**/infra/**",
+      "**/*.proto",
+      "**/billing/**",
+      "**/audit/**"
+    ],
+    "primitiveDirs": [],
+    "forbiddenPatterns": []
+  },
+  "design": {
+    "tokenSourcePaths": [],
+    "componentLibraryPaths": [],
+    "wcagLevel": "AA",
+    "viewports": [
+      {
+        "name": "mobile",
+        "width": 390,
+        "height": 844
+      },
+      {
+        "name": "desktop",
+        "width": 1440,
+        "height": 900
+      }
+    ],
+    "themes": [
+      "light"
+    ],
+    "allowArbitraryColors": false,
+    "motionReducedCheck": true,
+    "allowedArbitraryValues": [],
+    "allowedColors": [],
+    "warnPatterns": []
+  },
+  "preview": {
+    "provider": "none",
+    "urlPattern": null,
+    "bypassHeaderEnvVar": null,
+    "smokePaths": [],
+    "healthEndpoint": null
+  },
+  "ratchet": {
+    "blockNewSkips": true,
+    "blockNewSuppressions": true,
+    "blockDeletedTests": true,
+    "trackedMetrics": [
+      "skippedTests",
+      "typeSuppressions",
+      "lintSuppressions",
+      "a11yViolations",
+      "guideBudgetViolations"
+    ],
+    "baseline": null
+  },
+  "signals": {
+    "proactiveDailyCardCap": 3,
+    "readOnlySources": []
+  }
+}

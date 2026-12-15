@@ -256,7 +256,7 @@ pub fn sample_issue_key(cfg: &KojoConfig) -> Result<String, String> {
             cands.push(format!("{t}-1"));
         }
         None => {
-            for c in ["TRY-1", "TRY-0", "KOJO-1", "AB-1"] {
+            for c in ["TRY-1", "TRY-0", "AB-1"] {
                 cands.push(c.into());
             }
         }

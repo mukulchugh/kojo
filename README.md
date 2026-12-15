@@ -195,6 +195,7 @@ Desk -> Spec -> Maker -> Critic (+ Sentinel on flags) -> Witness -> Merge packet
 | [`stations/`](stations/) | 11 station cards (`desk`, `spec`, `maker`, `critic`, `sentinel`, `witness`, `recorder`, `foreman`, `inquiry`, `watch`, `scribe`) |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | How changes to this factory configuration are proposed, reviewed, and merged |
 | [`examples/sample-app/`](examples/sample-app/README.md) | sample-org wiring (`your-org/sample-app`, Linear team `KEY`, decisions log) |
+| [`examples/team-kjo/`](examples/team-kjo/README.md) | Linear team `KJO` instance: the team key is set in `repo.issueKeyPattern`, never in code |
 
 ## Round 34 changes
 

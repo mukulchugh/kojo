@@ -9,7 +9,7 @@
 # writes it only when absent and never overwrites it; --baseline changes only ratchet.baseline.
 set -euo pipefail
 
-ROOT="."; TEAM="KOJO"; TEAM_SET=0; BASE=""; OWNER=""; REMOTE=1; PROTECT=0; DRY=0; MODE="full"; RUNCMDS=1
+ROOT="."; TEAM=""; TEAM_SET=0; BASE=""; OWNER=""; REMOTE=1; PROTECT=0; DRY=0; MODE="full"; RUNCMDS=1
 while [ $# -gt 0 ]; do
   case "$1" in
     --repo-root) ROOT="$2"; shift 2 ;;
@@ -33,7 +33,7 @@ CHANGES=0
 changed() { CHANGES=$((CHANGES + 1)); }
 
 # Inputs are written into JSON and Markdown, so keep them to safe characters.
-printf '%s' "$TEAM" | grep -Eq '^[A-Z][A-Z0-9]{1,9}$' || { echo "--team must be 2 to 10 uppercase letters or digits, got: $TEAM" >&2; exit 2; }
+[ -z "$TEAM" ] || printf '%s' "$TEAM" | grep -Eq '^[A-Z][A-Z0-9]{1,9}$' || { echo "--team must be 2 to 10 uppercase letters or digits, got: $TEAM" >&2; exit 2; }
 [ -z "$BASE" ] || printf '%s' "$BASE" | grep -Eq '^[A-Za-z0-9._/-]+$' || { echo "--base has unsafe characters: $BASE" >&2; exit 2; }
 [ -z "$OWNER" ] || printf '%s' "$OWNER" | grep -Eq '^[A-Za-z0-9-]+$' || { echo "--owner must be a GitHub login, got: $OWNER" >&2; exit 2; }
 run() { if [ "$DRY" = 1 ]; then say "  [dry-run] $*"; else "$@"; fi; }
@@ -146,6 +146,7 @@ if [ "$TEAM_SET" = 0 ]; then
   K="$(python3 -c 'import json,re,sys;m=re.match(r"^\^?([A-Z][A-Z0-9]{1,9})-",(json.load(open(sys.argv[1])).get("repo") or {}).get("issueKeyPattern",""));print(m.group(1) if m else "")' "$CFG" 2>/dev/null || true)"
   [ -z "$K" ] || TEAM="$K"
 fi
+[ -n "$TEAM" ] || { echo "no team key: pass --team KEY or set repo.issueKeyPattern in kojo.json (for example ^ABC-[0-9]+$)" >&2; exit 2; }
 
 LABELS="route:bug|1d76db|Kojo route: bug fix
 route:small|1d76db|Kojo route: small feature

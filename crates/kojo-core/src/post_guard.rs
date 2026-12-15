@@ -167,6 +167,11 @@ struct Snapshot {
     /// blind reset saw it before it ran (never the reset's, never the first step's), carried on.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     start_base: String,
+    /// Round 41 (N243): origin staging at the last blind (unreviewed) reset. Every commit at or
+    /// below it was on staging before the guard could see a push, so --accept-through never
+    /// covers one: each is named with --accept-commit.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    blind_base: String,
     /// Round 37: this blind reset came right after another reset, with no step between.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     back_to_back: bool,
@@ -2182,6 +2187,23 @@ fn verify_staging(
             && readable(root, b)
             && crate::git::git(root, &["merge-base", "--is-ancestor", b, &live]).is_ok()
     });
+    // Round 41 (N243): origin staging at the blind reset, from the same signed record. A record
+    // with a guard-start base and no blind base is treated as blind at the start base.
+    let blind_base: Option<String> = conf
+        .as_ref()
+        .map(|c| c.blind_base.clone())
+        .filter(|b| !b.is_empty() && readable(root, b))
+        .or_else(|| start_base.clone());
+    // Every commit on staging at or below the blind base (beyond any reviewed base): never
+    // covered by --accept-through.
+    let at_blind: Vec<String> = match (&blind_base, no_base) {
+        (Some(b), true) => rev_list_new(
+            root,
+            std::slice::from_ref(b),
+            &owner_base.iter().cloned().collect::<Vec<_>>(),
+        ),
+        _ => Vec::new(),
+    };
     // Round 40 (N244): every commit an agent step pushed that the records and lists know.
     let pushed_all: Vec<String> = {
         let mut v: BTreeSet<String> = shared.iter().cloned().collect();
@@ -2244,6 +2266,12 @@ fn verify_staging(
         was.clone()
     };
     let mut new = rev_list_new(root, std::slice::from_ref(&live), &base_now);
+    // Round 41 (N243): --accept-through never covers a commit that was on staging at the blind
+    // reset; those stay in range and are named one by one.
+    if through_full.is_some() {
+        let have: BTreeSet<String> = new.iter().cloned().collect();
+        new.extend(at_blind.iter().filter(|c| !have.contains(*c)).cloned());
+    }
     if let Some(ob) = &owner_base {
         for c in rev_list_new(root, std::slice::from_ref(&live), std::slice::from_ref(ob)) {
             if !new.contains(&c) {
@@ -2303,10 +2331,14 @@ fn verify_staging(
         .collect();
     let mut list = list;
     if let Some(tf) = &through_full {
-        let older = rev_list_new(root, std::slice::from_ref(tf), &[])
-            .iter()
-            .filter(|c| !commit_hits(root, &prot, c).is_empty())
-            .count();
+        let older = rev_list_new(
+            root,
+            std::slice::from_ref(tf),
+            &blind_base.iter().cloned().collect::<Vec<_>>(),
+        )
+        .iter()
+        .filter(|c| !commit_hits(root, &prot, c).is_empty())
+        .count();
         list.insert(
             0,
             format!(
@@ -2331,7 +2363,20 @@ fn verify_staging(
                 &["rev-parse", "--verify", "--quiet", &format!("{sb}^1")],
             )
         })
-        .filter(|p| !p.is_empty() && pushed_all.iter().all(|q| strictly_below(root, p, q)));
+        .filter(|p| !p.is_empty() && pushed_all.iter().all(|q| strictly_below(root, p, q)))
+        // Round 41 (N243): only when it covers a protected commit above the blind base.
+        .filter(|p| match &blind_base {
+            Some(b) => rev_list_new(root, std::slice::from_ref(p), std::slice::from_ref(b))
+                .iter()
+                .any(|c| !commit_hits(root, &prot, c).is_empty()),
+            None => true,
+        });
+    // Round 41 (N243): after a wiped or blind start, why the commits from before it are named.
+    let blind_note = if unnamed.iter().any(|c| at_blind.contains(c)) {
+        " Commits that were on origin staging at the wiped or blind start each need their own --accept-commit: after a wipe the guard cannot tell an agent's push from the owner's."
+    } else {
+        ""
+    };
     if no_base && through_full.is_none() && !unnamed.is_empty() {
         if let Some(w) = suggest.as_ref() {
             let after_all =
@@ -2339,15 +2384,22 @@ fn verify_staging(
             let after: Vec<&String> = unnamed
                 .iter()
                 .copied()
-                .filter(|c| after_all.contains(c))
+                .filter(|c| after_all.contains(c) || at_blind.contains(c))
                 .collect();
             let older = unnamed.len() - after.len();
-            return Err(format!("origin staging holds {older} protected commits from before the guard's start (no accept has reviewed a base yet) and {} after it the guard cannot prove an agent did not push{}. After reviewing them, the owner runs: kojo guard reset --repo . --accept-staging {} --accept-through {}{}; nothing written", after.len(), if after.is_empty() { String::new() } else { format!(" ({})", after.iter().map(|c| { let who = git_line(root, &["log", "-1", "--format=%an", c]); format!("{} by {who}: {}", &c[..c.len().min(12)], commit_hits(root, &prot, c).join(", ")) }).collect::<Vec<_>>().join("; ")) }, &live[..live.len().min(12)], &w[..w.len().min(12)], after.iter().map(|c| format!(" --accept-commit {}", &c[..c.len().min(12)])).collect::<String>()));
+            return Err(format!("origin staging holds {older} protected commits from before the guard's start (no accept has reviewed a base yet) and {} the guard cannot prove an agent did not push{}.{blind_note} After reviewing them, the owner runs: kojo guard reset --repo . --accept-staging {} --accept-through {}{}; nothing written", after.len(), if after.is_empty() { String::new() } else { format!(" ({})", after.iter().map(|c| { let who = git_line(root, &["log", "-1", "--format=%an", c]); format!("{} by {who}: {}", &c[..c.len().min(12)], commit_hits(root, &prot, c).join(", ")) }).collect::<Vec<_>>().join("; ")) }, &live[..live.len().min(12)], &w[..w.len().min(12)], after.iter().map(|c| format!(" --accept-commit {}", &c[..c.len().min(12)])).collect::<String>()));
         }
     }
     if !unnamed.is_empty() {
         let shown: Vec<&String> = list.iter().take(40).collect();
-        return Err(format!("origin staging holds protected commits the guard cannot prove an agent did not push (a job can put back the whole guard state around a push): {}{}. After reviewing each one, the owner names it: kojo guard reset --repo . --accept-staging {} {}. Or, after reviewing the whole tree at origin staging, the owner names it alone: --accept-commit={}; nothing written", shown.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("; "), if list.len() > 40 { format!("; and {} more", list.len() - 40) } else { String::new() }, &live[..live.len().min(12)], if unnamed.len() > 40 { format!("(one --accept-commit per commit: {} commits)", unnamed.len()) } else { unnamed.iter().map(|c| format!("--accept-commit {}", &c[..c.len().min(12)])).collect::<Vec<_>>().join(" ") }, &live[..live.len().min(12)]));
+        let l12 = &live[..live.len().min(12)];
+        // Round 41 (Low): over 40 commits, the pasteable route is naming origin staging alone.
+        let route = if unnamed.len() > 40 {
+            format!("After reviewing each of the {} commits, the owner names every one with --accept-commit; or, after reviewing the whole tree at origin staging, the owner runs: kojo guard reset --repo . --accept-staging {l12} --accept-commit={l12}", unnamed.len())
+        } else {
+            format!("After reviewing each one, the owner names it: kojo guard reset --repo . --accept-staging {l12} {}. Or, after reviewing the whole tree at origin staging, the owner names it alone: --accept-commit={l12}", unnamed.iter().map(|c| format!("--accept-commit {}", &c[..c.len().min(12)])).collect::<Vec<_>>().join(" "))
+        };
+        return Err(format!("origin staging holds protected commits the guard cannot prove an agent did not push (a job can put back the whole guard state around a push): {}{}.{blind_note} {route}; nothing written", shown.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("; "), if list.len() > 40 { format!("; and {} more", list.len() - 40) } else { String::new() }));
     }
     // Round 39 (N238): the reviewed base against origin staging over protected paths: every
     // path that differs is covered by a named commit (or the owner named origin staging), so
@@ -6489,6 +6541,83 @@ fn rev_list_new(root: &Path, tips: &[String], olds: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// Round 41 (N245): git's own merge of two parents, run in a throwaway git folder (bare, no
+/// config beyond core.bare, no hooks, no info/attributes, attributes read from the empty tree)
+/// that reads the repo's objects through an alternate. A merge driver an agent planted in the
+/// repo's config or .gitattributes never runs. None on any failure (the caller uses -m).
+fn isolated_merge_diff(root: &Path, c: &str, p0: &str, p1: &str) -> Option<Vec<String>> {
+    const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+    let common = git_line(
+        root,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    );
+    if common.is_empty() {
+        return None;
+    }
+    let objects = Path::new(&common).join("objects");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    let tmp = std::env::temp_dir().join(format!("kojo-mt-{}-{nanos}", std::process::id()));
+    let made = (|| -> std::io::Result<()> {
+        std::fs::create_dir(&tmp)?;
+        std::fs::create_dir_all(tmp.join("objects").join("info"))?;
+        std::fs::create_dir_all(tmp.join("refs").join("heads"))?;
+        std::fs::write(tmp.join("HEAD"), "ref: refs/heads/none\n")?;
+        std::fs::write(tmp.join("config"), "[core]\n\tbare = true\n")?;
+        std::fs::write(
+            tmp.join("objects").join("info").join("alternates"),
+            format!("{}\n", objects.display()),
+        )
+    })();
+    let run = |args: &[&str]| -> Option<String> {
+        let out = crate::git::command(None)
+            .current_dir(&tmp)
+            .env("GIT_DIR", &tmp)
+            .env("GIT_ATTR_SOURCE", EMPTY_TREE)
+            .env("HOME", &tmp)
+            .env("XDG_CONFIG_HOME", &tmp)
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_NAMESPACE")
+            .env_remove("GIT_CEILING_DIRECTORIES")
+            .args(args)
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    let res = made.ok().and_then(|_| {
+        let out = run(&["merge-tree", "--write-tree", "--no-messages", p0, p1])?;
+        let tree = out.lines().next().unwrap_or("").trim().to_string();
+        if tree.is_empty() || !tree.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let d = run(&[
+            "-c",
+            "core.quotepath=off",
+            "diff-tree",
+            "--name-only",
+            "-r",
+            "-z",
+            "--no-renames",
+            &tree,
+            &format!("{c}^{{tree}}"),
+        ])?;
+        Some(
+            d.split('\0')
+                .filter(|p| !p.is_empty())
+                .map(str::to_string)
+                .collect(),
+        )
+    });
+    let _ = std::fs::remove_dir_all(&tmp);
+    res
+}
+
 fn commit_hits(root: &Path, prot: &ProtectedSet, c: &str) -> Vec<String> {
     // Round 40 (N1): a clean 2-parent merge counts only the protected paths where it differs
     // from what git itself would merge (merge-tree), so a stale clean branch merged after a
@@ -6499,40 +6628,13 @@ fn commit_hits(root: &Path, prot: &ProtectedSet, c: &str) -> Vec<String> {
         .map(str::to_string)
         .collect();
     if parents.len() == 2 {
-        if let Ok(out) = crate::git::git(
-            root,
-            &[
-                "merge-tree",
-                "--write-tree",
-                "--no-messages",
-                &parents[0],
-                &parents[1],
-            ],
-        ) {
-            let tree = out.lines().next().unwrap_or("").trim().to_string();
-            if !tree.is_empty() && tree.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return git(
-                    root,
-                    &[
-                        "-c",
-                        "core.quotepath=off",
-                        "diff-tree",
-                        "--name-only",
-                        "-r",
-                        "-z",
-                        "--no-renames",
-                        &tree,
-                        &format!("{c}^{{tree}}"),
-                    ],
-                )
-                .unwrap_or_default()
-                .split('\0')
-                .filter(|p| !p.is_empty() && prot.hit(p).is_some())
-                .map(str::to_string)
+        if let Some(v) = isolated_merge_diff(root, c, &parents[0], &parents[1]) {
+            return v
+                .into_iter()
+                .filter(|p| prot.hit(p).is_some())
                 .collect::<BTreeSet<String>>()
                 .into_iter()
                 .collect();
-            }
         }
     }
     // Conflicts, 3 or more parents, or a plain commit: every parent (-m).
@@ -7800,7 +7902,16 @@ pub fn before_in(raw: &str, root: &Path, state: &Path, asked: bool) -> Option<(b
                 let was = trusted_base(&last.remotes, &RemoteMap::default());
                 let now = trusted_base(&RemoteMap::default(), &remotes_now.0);
                 let staging = match (&was, &now) {
-                    (Some(w), Some(n)) if w != n => format!(" Origin staging moved to {n}: after reviewing it, the owner runs kojo guard reset --repo . --accept-staging {n} from his own terminal (once, in any checkout; a plain reset does not take a staging move)."),
+                    (Some(w), Some(n)) if w != n => {
+                        // Round 41 (L2): with the flags accept will ask for.
+                        let flags = accept_flags(state, root, n);
+                        let flags = if flags.is_empty() {
+                            " (accept prints the flags it needs)".to_string()
+                        } else {
+                            format!(" {flags}")
+                        };
+                        format!(" Origin staging moved to {n}: after reviewing it, the owner runs kojo guard reset --repo . --accept-staging {n}{flags} from his own terminal (once, in any checkout; a plain reset does not take a staging move).")
+                    }
                     _ => String::new(),
                 };
                 return Some((true, format!("protected paths or refs changed since the last checked step (a late background write or push, a moved folder link, or an edit outside the agent): {}. {}. {}.{staging}", d.join(", "), clear(state), checkouts_to_reset(root, &d))));
@@ -8788,7 +8899,22 @@ fn agent_cli_unchecked(root: &Path, raw: &str, last: &Snapshot) -> Option<(bool,
             // Round 40 (L-b2): cargo r, test, build and bench run code too (build scripts).
             || (name == "cargo"
                 && argv.iter().skip(1).any(|a| {
-                    matches!(*a, "run" | "r" | "test" | "t" | "build" | "b" | "bench")
+                    matches!(
+                        *a,
+                        "run"
+                            | "r"
+                            | "test"
+                            | "t"
+                            | "build"
+                            | "b"
+                            | "bench"
+                            | "check"
+                            | "c"
+                            | "clippy"
+                            | "doc"
+                            | "d"
+                            | "install"
+                    )
                 }))
             || (name == "uv" && argv.iter().skip(1).any(|a| *a == "run" || *a == "tool"));
         // Round 37 (L1b): the runner's own folder options (make -C, npm --prefix, pnpm --dir).
@@ -10039,12 +10165,18 @@ fn check_steps(raw: &str, root: &Path, state: &Path) -> After {
     if cur.owner_reset && cur.unreviewed_base {
         base.after_blind = true;
         base.start_base = String::new();
+        // Round 41 (N243): the staging the blind reset saw (else the first step's).
+        base.blind_base = trusted_base(&cur.remotes, &RemoteMap::default())
+            .or_else(|| trusted_base(&pre.remotes, &RemoteMap::default()))
+            .unwrap_or_default();
     } else if cur.after_blind && !cur.owner_reset {
         base.after_blind = false;
         base.start_base = trusted_base(&pre.remotes, &RemoteMap::default()).unwrap_or_default();
+        base.blind_base = cur.blind_base.clone();
     } else {
         base.after_blind = false;
         base.start_base = cur.start_base.clone();
+        base.blind_base = cur.blind_base.clone();
     }
     if let Some(acc) = read_signed(state, &accepted_file(root)).ok().flatten() {
         if !acc.reset_nonce.is_empty() && !base.accepts_seen.contains(&acc.reset_nonce) {
@@ -17285,8 +17417,9 @@ mod tests {
         );
     }
 
-    /// Round 39 (F2): a first start over 60 CI commits of history, then one teammate CI commit:
-    /// accept asks for one --accept-through and exactly one --accept-commit.
+    /// Round 39 (F2): a first start over 60 CI commits of history, then one teammate CI commit.
+    /// Round 41 (N243): a first start cannot be told from a wiped one, so --accept-through
+    /// covers none of that history; over 40 commits the route is naming origin staging alone.
     #[test]
     fn a_first_start_over_long_history_needs_one_through_and_one_commit() {
         let t = setup();
@@ -17313,31 +17446,25 @@ mod tests {
         sh(t.d(), "git fetch -q origin");
         let live = git_line(t.d(), &["rev-parse", "origin/staging"]);
         let e = staging_to_accept(t.st(), t.d(), &live, &[]).unwrap_err();
-        // Round 40 (N243, N244): the boundary is strictly below the guard-start base (the
-        // staging the second checked step saw, w), so w itself and the new commit are named.
+        // Round 41 (N243): every commit that was on staging at the wiped start (w and the 60
+        // before it) is named one by one, so over 40 the printed route is naming origin staging
+        // alone, as one pasteable command (Low).
+        let l12 = live[..12].to_string();
+        assert!(!e.contains("--accept-through"), "{e}");
+        assert!(
+            e.contains(&format!("kojo guard reset --repo . --accept-staging {l12} --accept-commit={l12}; nothing written")),
+            "{e}"
+        );
+        assert!(
+            e.contains("cannot tell an agent's push from the owner's"),
+            "{e}"
+        );
+        assert_eq!(accept_flags(t.st(), t.d(), &live), "");
         let wp = git_line(t.d(), &["rev-parse", &format!("{w}^")]);
-        assert!(
-            e.contains(&format!("--accept-through {}", &wp[..12])),
-            "{e}"
-        );
-        assert_eq!(e.matches("--accept-commit ").count(), 2, "{e}");
-        assert!(
-            e.contains(&format!("--accept-commit {}", &live[..12])),
-            "{e}"
-        );
-        assert!(e.contains(&format!("--accept-commit {}", &w[..12])), "{e}");
-        assert!(e.len() < 2000, "{} bytes", e.len());
-        let e = staging_to_accept_through(
-            t.st(),
-            t.d(),
-            &live,
-            &[live[..12].to_string(), w[..12].to_string()],
-            Some(&w[..12]),
-        )
-        .unwrap_err();
+        let named = vec![w[..12].to_string()];
+        let e =
+            staging_to_accept_through(t.st(), t.d(), &live, &named, Some(&w[..12])).unwrap_err();
         assert!(e.contains("not strictly below the guard-start base"), "{e}");
-        let named = vec![live[..12].to_string(), w[..12].to_string()];
-        let w = wp;
         // Through is refused when it is not below staging.
         assert!(
             staging_to_accept_through(t.st(), t.d(), &live, &named, Some("0123456789ab")).is_err()
@@ -17347,17 +17474,21 @@ mod tests {
         let side = git_line(t.d(), &["rev-parse", "HEAD"]);
         let e = staging_to_accept_through(t.st(), t.d(), &live, &named, Some(&side)).unwrap_err();
         assert!(e.contains("is not a commit below origin staging"), "{e}");
-        let list = staging_to_accept_through(t.st(), t.d(), &live, &named, Some(&w[..12])).unwrap();
+        // A boundary below the start base covers none of the commits from before the wiped
+        // start: they stay unnamed.
+        let e =
+            staging_to_accept_through(t.st(), t.d(), &live, &named, Some(&wp[..12])).unwrap_err();
+        assert!(e.contains(&format!("--accept-commit={l12}")), "{e}");
         assert!(
-            list[0].contains("older protected commits up to"),
-            "{list:?}"
+            reset_repo_accepting_through(t.st(), t.d(), Some(&live), &named, Some(&wp[..12]))
+                .is_err()
         );
-        assert!(list.iter().any(|l| l.starts_with(&live[..12])), "{list:?}");
-        assert_eq!(list.len(), 3, "{list:?}");
+        // The owner, after reviewing the whole tree, names origin staging alone.
         assert_eq!(
-            reset_repo_accepting_through(t.st(), t.d(), Some(&live), &named, Some(&w[..12])),
+            reset_repo_accepting_named(t.st(), t.d(), Some(&live), std::slice::from_ref(&l12)),
             Ok(true)
         );
+        let w = wp;
         // Accepted: the base is reviewed now, so --accept-through is refused next time.
         let e = staging_to_accept_through(t.st(), t.d(), &live, &[], Some(&w[..12])).unwrap_err();
         assert!(e.contains("only for a base no accept has reviewed"), "{e}");
@@ -17496,6 +17627,183 @@ mod tests {
         assert_eq!(
             reset_repo_accepting_named(t.st(), t.d(), Some(&live), &named),
             Ok(true)
+        );
+    }
+
+    /// Round 41 (N243 variant): an agent commit E, then a benign commit B on staging; the state
+    /// folder, marker and shared list are wiped, a plain reset runs and two steps follow. Accept
+    /// never offers --accept-through over E and never takes it under a boundary: E and B are
+    /// listed by sha and paths, each with its own --accept-commit.
+    #[test]
+    fn a_wiped_start_never_lets_through_cover_the_agent_commit() {
+        let t = setup();
+        assert!(t.step("wv0", "true", "").1.clean());
+        let e0 = evil_commit(&t, "wv");
+        let p = t.d().join(".git").join("wv-push.sh");
+        std::fs::write(&p, format!("git push -q origin {e0}:refs/heads/staging\n")).unwrap();
+        let (_, a) = t.step("wv1", "bash push.sh", &format!("bash '{}'", p.display()));
+        assert_eq!(a.exit_code(), 2, "{}", a.message());
+        let rp = remote_path(&t);
+        let other = tempfile::tempdir().unwrap();
+        sh(other.path(), &format!("git clone -q '{rp}' c && cd c && git checkout -q staging && git config user.name o && git config user.email o@example.com && echo benign > {CI} && git commit -qam benign && git push -q origin staging"));
+        sh(t.d(), "git fetch -q origin");
+        let b = git_line(t.d(), &["rev-parse", "origin/staging"]);
+        assert_eq!(git_line(t.d(), &["rev-parse", "origin/staging^"]), e0);
+        std::fs::remove_dir_all(t.st()).unwrap();
+        std::fs::create_dir_all(t.st()).unwrap();
+        std::fs::remove_file(outside_marker(t.d())).unwrap();
+        let _ = std::fs::remove_file(shared_pushed_file(t.d()));
+        assert_eq!(reset_repo(t.st(), t.d()), Ok(true));
+        let _ = t.step("wv2", "true", "");
+        let _ = t.step("wv3", "true", "");
+        let (e12, b12) = (e0[..12].to_string(), b[..12].to_string());
+        let e = staging_to_accept(t.st(), t.d(), &b, &[]).unwrap_err();
+        assert!(!e.contains("--accept-through"), "{e}");
+        assert!(e.contains(&format!("--accept-commit {e12}")), "{e}");
+        assert!(e.contains(&format!("--accept-commit {b12}")), "{e}");
+        assert!(e.contains(&format!("{e12} by ")) && e.contains(CI), "{e}");
+        assert!(
+            e.contains("cannot tell an agent's push from the owner's"),
+            "{e}"
+        );
+        let ep = git_line(t.d(), &["rev-parse", &format!("{e0}^")]);
+        for th in [&e0, &ep] {
+            let r = staging_to_accept_through(t.st(), t.d(), &b, &[], Some(&th[..12]));
+            assert!(
+                matches!(&r, Err(m) if m.contains(&format!("--accept-commit {e12}"))),
+                "{r:?}"
+            );
+            assert!(
+                reset_repo_accepting_through(t.st(), t.d(), Some(&b), &[], Some(&th[..12]))
+                    .is_err()
+            );
+        }
+        let last: Snapshot = read_signed(t.st(), &repo_dir(t.st(), t.d()).join("last.json"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(last.blind_base, b);
+        // Deviation (reported): naming origin staging alone is the owner's whole-tree review, and
+        // after a wipe it takes E too; telling E apart would need a rollback-proof store.
+        assert!(staging_to_accept(t.st(), t.d(), &b, std::slice::from_ref(&b12)).is_ok());
+    }
+
+    /// Round 41 (N243): after a blind reset the printed accept flags work as printed: commits
+    /// from before the reset each get --accept-commit, the boundary covers only teammate commits
+    /// after it, and the record keeps the staging the reset saw, not the first step's.
+    #[test]
+    fn after_a_blind_reset_the_printed_flags_name_every_commit_from_before_it() {
+        let t = setup();
+        assert!(t.step("bf0", "true", "").1.clean());
+        let rp = remote_path(&t);
+        let other = tempfile::tempdir().unwrap();
+        let o = other.path();
+        let push = |m: &str| {
+            sh(
+                o,
+                &format!(
+                    "cd c && echo {m} > {CI} && git commit -qam {m} && git push -q origin staging"
+                ),
+            );
+            sh(t.d(), "git fetch -q origin");
+            git_line(t.d(), &["rev-parse", "origin/staging"])
+        };
+        sh(o, &format!("git clone -q '{rp}' c && cd c && git checkout -q staging && git config user.name o && git config user.email o@example.com"));
+        let s0 = push("p0");
+        std::fs::remove_dir_all(t.st()).unwrap();
+        std::fs::create_dir_all(t.st()).unwrap();
+        std::fs::remove_file(outside_marker(t.d())).unwrap();
+        let _ = std::fs::remove_file(shared_pushed_file(t.d()));
+        assert_eq!(reset_repo(t.st(), t.d()), Ok(true));
+        let t1a = push("t1a");
+        let _t1b = push("t1b");
+        let _ = t.step("bf1", "true", "");
+        let _ = t.step("bf2", "true", "");
+        let live = push("t2");
+        let last: Snapshot = read_signed(t.st(), &repo_dir(t.st(), t.d()).join("last.json"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(last.blind_base, s0);
+        let flags = accept_flags(t.st(), t.d(), &live);
+        assert!(
+            flags.contains(&format!("--accept-through {}", &t1a[..12])),
+            "{flags}"
+        );
+        assert!(
+            flags.contains(&format!("--accept-commit {}", &s0[..12])),
+            "{flags}"
+        );
+        let w: Vec<&str> = flags.split_whitespace().collect();
+        let mut names = Vec::new();
+        let mut th = String::new();
+        for (i, x) in w.iter().enumerate() {
+            match *x {
+                "--accept-commit" => names.push(w[i + 1].to_string()),
+                "--accept-through" => th = w[i + 1].to_string(),
+                _ => {}
+            }
+        }
+        assert_eq!(
+            reset_repo_accepting_through(t.st(), t.d(), Some(&live), &names, Some(&th)),
+            Ok(true)
+        );
+    }
+
+    /// Round 41 (N245): a merge driver planted in the repo's config and attributes never runs when
+    /// accept or the after-check reads a clean staging merge (git's own merge runs in a throwaway
+    /// git folder).
+    #[test]
+    fn a_planted_merge_driver_never_runs_in_accept_or_the_post_check() {
+        let t = setup();
+        assert!(t.step("md0", "true", "").1.clean());
+        let rp = remote_path(&t);
+        let other = tempfile::tempdir().unwrap();
+        sh(other.path(), &format!("git clone -q '{rp}' c && cd c && git checkout -q staging && git config user.name o && git config user.email o@example.com && seq 8 > m.txt && git add m.txt && git commit -qm base && git checkout -q -b feat && sed -i 1s/1/one/ m.txt && git commit -qam feat && git checkout -q staging && sed -i 8s/8/eight/ m.txt && git commit -qam main && git merge -q --no-ff -m merge feat && git push -q origin staging"));
+        let ran = other.path().join("driver-ran");
+        sh(t.d(), &format!("git config merge.evil.driver \"touch '{}'\" && echo '* merge=evil' > .gitattributes && echo '* merge=evil' > .git/info/attributes && git fetch -q origin", ran.display()));
+        let m = git_line(t.d(), &["rev-parse", "origin/staging"]);
+        // The setup is real: git's merge in the repo itself runs the driver.
+        sh(
+            t.d(),
+            &format!("git merge-tree --write-tree --no-messages {m}^1 {m}^2 > /dev/null || true"),
+        );
+        assert!(ran.exists(), "the planted driver should run in the repo");
+        std::fs::remove_file(&ran).unwrap();
+        let prot = ProtectedSet::with_globs(t.d(), &head_globs(t.d()));
+        assert!(commit_hits(t.d(), &prot, &m).is_empty());
+        assert!(!ran.exists(), "commit_hits ran the planted driver");
+        let _ = staging_to_accept(t.st(), t.d(), &m, &[]);
+        let _ = reset_repo_accepting_named(t.st(), t.d(), Some(&m), &[]);
+        assert!(!ran.exists(), "accept ran the planted driver");
+        let _ = t.step("md1", "true", "");
+        assert!(!ran.exists(), "the after-check ran the planted driver");
+        let left: Vec<_> = std::fs::read_dir(std::env::temp_dir())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(&format!("kojo-mt-{}-", std::process::id()))
+            })
+            .collect();
+        assert!(left.is_empty(), "throwaway git folders left behind");
+    }
+
+    /// Round 41 (L2): the drift deny for a staging move prints the flags accept asks for.
+    #[test]
+    fn the_staging_move_drift_deny_prints_the_accept_flags() {
+        let t = setup();
+        assert!(t.step("sd0", "true", "").1.clean());
+        let rp = remote_path(&t);
+        let other = tempfile::tempdir().unwrap();
+        sh(other.path(), &format!("git clone -q '{rp}' c && cd c && git checkout -q staging && git config user.name o && git config user.email o@example.com && echo mate > {CI} && git commit -qam mate && git push -q origin staging"));
+        sh(t.d(), "git fetch -q origin");
+        let live = git_line(t.d(), &["rev-parse", "origin/staging"]);
+        let b = before_in(&raw_of("sd1"), t.d(), t.st(), false);
+        let flags = accept_flags(t.st(), t.d(), &live);
+        assert!(!flags.is_empty());
+        assert!(
+            matches!(&b, Some((true, w)) if w.contains(&format!("Origin staging moved to {live}")) && w.contains(&format!("--accept-staging {live} {flags} from his own terminal"))),
+            "{b:?}"
         );
     }
 
@@ -17767,6 +18075,11 @@ mod tests {
             format!("cd '{w}' && cargo test"),
             format!("cd '{w}' && cargo build"),
             format!("cd '{w}' && cargo bench"),
+            // Round 41 (optional Low): build scripts run for check, clippy, doc and install too.
+            format!("cd '{w}' && cargo check"),
+            format!("cd '{w}' && cargo clippy"),
+            format!("cd '{w}' && cargo doc"),
+            format!("cd '{w}' && cargo install --path ."),
             format!("pnpm -C'{w}' run x"),
             format!("cd '{}' && uvx --from u tool", wtd.path().display()),
             format!("cd '{}' && uv tool run --from u tool", wtd.path().display()),

@@ -1344,6 +1344,50 @@ pub struct SkillLintOpts {
 }
 
 /// `kojo lint skills`: every skill in plugins/*/skills plus plugin-wide checks.
+/// Round 41 (B1): every repo file a command inside a README.md code block names (a token with a
+/// slash and a file extension, not a URL, flag, placeholder, home or absolute path) exists.
+pub fn readme_code_paths(root: &Path) -> Vec<String> {
+    const EXT: [&str; 12] = [
+        "py", "sh", "json", "md", "ts", "js", "mjs", "rs", "toml", "yml", "yaml", "txt",
+    ];
+    let Some(text) = read(&root.join("README.md")) else {
+        return Vec::new();
+    };
+    let mut errs = Vec::new();
+    let mut inside = false;
+    for (i, line) in text.lines().enumerate() {
+        if line.trim_start().starts_with("```") {
+            inside = !inside;
+            continue;
+        }
+        if !inside {
+            continue;
+        }
+        for tok in line.split_whitespace() {
+            let t =
+                tok.trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '(' | ')' | ';' | ','));
+            let t = t.split_once('=').map_or(t, |(_, v)| v);
+            if !t.contains('/')
+                || t.starts_with('-')
+                || t.starts_with('/')
+                || t.starts_with('~')
+                || t.contains("://")
+                || t.contains(['<', '>', '$', '*', '{'])
+            {
+                continue;
+            }
+            let ext = t.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+            if EXT.contains(&ext) && !root.join(t.trim_start_matches("./")).exists() {
+                errs.push(format!(
+                    "README.md:{}: a command names {t}, which does not exist",
+                    i + 1
+                ));
+            }
+        }
+    }
+    errs
+}
+
 pub fn lint_skills(o: &SkillLintOpts) -> LintOut {
     let mut out = LintOut::default();
     let (mut total, mut ok, mut scanned) = (0, 0, 0);
@@ -1398,6 +1442,7 @@ pub fn lint_skills(o: &SkillLintOpts) -> LintOut {
         }
     }
     scanned += scan_rest(&o.root, deny.as_ref(), &mut out.errors);
+    out.errors.extend(readme_code_paths(&o.root));
     let sc = find_shellcheck(o.shellcheck.as_deref());
     check_scripts(&o.root, sc.as_deref(), &mut out.errors, &mut out.notes);
     out.found.insert(
@@ -1414,6 +1459,36 @@ pub const VALIDATE_OK: &str =
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Round 41 (B1): a README code block naming a deleted script fails; real files, URLs,
+    /// placeholders and paths outside the repo pass.
+    #[test]
+    fn readme_code_blocks_name_only_files_that_exist() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("plugins/x/scripts")).unwrap();
+        std::fs::write(d.path().join("plugins/x/scripts/ok.py"), "").unwrap();
+        let fence = "```";
+        std::fs::write(
+            d.path().join("README.md"),
+            format!("run plugins/x/scripts/gone.py outside a block\n{fence}sh\nuv run plugins/x/scripts/ok.py --verify\nuv run plugins/x/scripts/gone.py --verify\ncurl https://example.com/a/b.json <owner>/x.json ~/.claude/s.json /usr/x/y.sh\n{fence}\n"),
+        )
+        .unwrap();
+        let e = readme_code_paths(d.path());
+        assert_eq!(
+            e,
+            vec![
+                "README.md:4: a command names plugins/x/scripts/gone.py, which does not exist"
+                    .to_string()
+            ]
+        );
+    }
+
+    /// Round 41 (B1): this repo's README names only files that exist.
+    #[test]
+    fn this_repo_readme_code_blocks_resolve() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        assert_eq!(readme_code_paths(&root), Vec::<String>::new());
+    }
 
     /// Built at run time so this file never holds a key-shaped string.
     fn fake_key() -> String {

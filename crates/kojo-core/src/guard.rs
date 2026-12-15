@@ -427,7 +427,7 @@ fn decide_inner(raw: &str, repo_root: Option<&Path>, tamper: Tamper) -> Decision
                 (t.contains("kojo-") && t.contains("accepted"))
                     // Round 40 (L-c2): a path built from decoded text (hex, base64, chr codes)
                     // next to a file call.
-                    || (["fromhex", "unhexlify", "b64decode", "base64", "atob(", "chr(", "fromcharcode", "pack(", "bytes(", "\\x", "\\u", "\\0", "codecs.decode", "fromcodepoint", "decodeuri"]
+                    || (["fromhex", "unhexlify", "b64decode", "base64", "atob(", "chr(", "fromcharcode", "pack(", "bytes(", "\\x", "\\u00", "\\0", "codecs.decode", "fromcodepoint", "decodeuri"]
                         .iter()
                         .any(|k| t.contains(k))
                         && ["open(", "remove", "unlink", "rename", "rmsync", "writefile", "rmdir", "truncate", "os.", "fs.", "shutil", "path"]
@@ -7212,6 +7212,11 @@ mod tests {
             assert_eq!(cmd(c), Permission::Ask, "{c}");
         }
         assert_eq!(cmd("python3 -c \"print(chr(65))\""), Permission::Allow);
+        // Round 43 (low): a non-ASCII \u escape next to os. is not a built path.
+        assert_eq!(
+            cmd("python3 -c \"import os; print('\\u2713', os.getcwd())\""),
+            Permission::Allow
+        );
         // Round 42 (Low): codecs.open is a plain file open, not a decoder.
         assert_eq!(
             cmd("python3 -c \"import codecs; print(codecs.open('a.txt').read())\""),

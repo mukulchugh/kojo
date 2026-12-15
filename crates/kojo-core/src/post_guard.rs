@@ -16726,8 +16726,9 @@ mod tests {
         // Round 39 (L2): once fetched, one --accept-commit per protected commit.
         sh(t.d(), "git fetch -q origin");
         let r = before_in(&raw_of("ob1b"), t.d(), t.st(), false);
+        let own = git_line(t.d(), &["rev-parse", "origin/staging"]);
         assert!(
-            matches!(&r, Some((true, w)) if w.contains("--accept-staging") && w.matches("--accept-commit ").count() >= 1),
+            matches!(&r, Some((true, w)) if w.contains(&format!("--accept-commit {}", &own[..12]))),
             "{r:?}"
         );
         sh(t.d(), "git fetch -q origin");
@@ -17185,6 +17186,11 @@ mod tests {
         assert!(
             staging_to_accept_through(t.st(), t.d(), &live, &named, Some("0123456789ab")).is_err()
         );
+        // A real commit that is not below origin staging is refused too.
+        sh(t.d(), "git commit -q --allow-empty -m side");
+        let side = git_line(t.d(), &["rev-parse", "HEAD"]);
+        let e = staging_to_accept_through(t.st(), t.d(), &live, &named, Some(&side)).unwrap_err();
+        assert!(e.contains("is not a commit below origin staging"), "{e}");
         let list = staging_to_accept_through(t.st(), t.d(), &live, &named, Some(&w[..12])).unwrap();
         assert!(
             list[0].contains("older protected commits up to"),

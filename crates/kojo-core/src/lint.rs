@@ -711,10 +711,6 @@ fn stale() -> Vec<(Regex, &'static str)> {
             "old 5-lane cap (no lane cap; WIP cap of 5 PRs, G10)",
         ),
         (
-            rx(r"KOJO-<|kojo/KOJO-"),
-            "hardcoded team key (use <KEY>-<id>)",
-        ),
-        (
             rx(r#"merge --auto|autoMerge"?\s*:\s*true|auto-merge:\s*true|--admin\b"#),
             "auto-merge or admin merge",
         ),
@@ -723,6 +719,57 @@ fn stale() -> Vec<(Regex, &'static str)> {
             "claimed tier:0 (G7: computed only)",
         ),
     ]
+}
+
+/// Team keys a doc, fixture or test may use as a placeholder. Any other key is a hardcoded team.
+const PLACEHOLDER_KEYS: &[&str] = &["ABC", "APP", "KEY", "OPS", "SHOP", "TRY", "XYZ"];
+
+/// Capital words that look like a card id (SHA-256) but are standards, not tracker keys.
+const NOT_KEYS: &[&str] = &[
+    "AES", "CVE", "CWE", "DEC", "GPT", "HTTP", "HTTPS", "ISO", "PEP", "PR", "RFC", "SHA", "TLS",
+    "UTF", "WCAG",
+];
+
+/// Patterns that name a concrete tracker team key. Group 1 is the key. Core holds no team key
+/// of its own: the key is a config value, so any key found here, whatever its case or form
+/// (card id, branch, issue pattern, TEAM= assignment, JSON field), is flagged unless it is a
+/// placeholder.
+fn team_key_patterns() -> &'static [Regex] {
+    static P: std::sync::OnceLock<Vec<Regex>> = std::sync::OnceLock::new();
+    P.get_or_init(|| {
+        [
+            r"(?i)\bkojo/([a-z][a-z0-9]{1,9})-(?:[0-9]+|<|\{)",
+            r"(?i)\b([a-z][a-z0-9]{1,9})-(?:<(?:id|n|num|number)>|\{(?:id|n|num|number)\})",
+            r"\b([A-Z][A-Z0-9]{1,9})-[0-9]+\b",
+            r"(?i)\^([a-z][a-z0-9]{1,9})-\[0-9",
+            r#"\b(?:TEAM|TEAM_KEY|KEY)=["']?([A-Za-z][A-Za-z0-9]{1,9})\b"#,
+            r#"(?i)"team_?key"\s*:\s*"([a-z][a-z0-9]{1,9})""#,
+            r"\bteam (?:key )?[*`]*([A-Z][A-Z0-9]{1,9})\b",
+        ]
+        .iter()
+        .map(|p| rx(p))
+        .collect()
+    })
+}
+
+/// Every concrete team key a text hardcodes, uppercased and sorted, placeholders left out.
+pub fn hardcoded_team_keys(text: &str) -> Vec<String> {
+    let mut found = BTreeSet::new();
+    for re in team_key_patterns() {
+        for c in re.captures_iter(text) {
+            let Some(k) = c.get(1) else { continue };
+            // A character class such as A-Z0-9 is not a card id, and a shell variable such as
+            // $TEAM-<id> is the config value, not a key.
+            if k.start() > 0 && matches!(text.as_bytes()[k.start() - 1], b'-' | b'$') {
+                continue;
+            }
+            let key = k.as_str().to_ascii_uppercase();
+            if !PLACEHOLDER_KEYS.contains(&key.as_str()) && !NOT_KEYS.contains(&key.as_str()) {
+                found.insert(key);
+            }
+        }
+    }
+    found.into_iter().collect()
 }
 
 fn supply() -> Vec<(Regex, &'static str)> {
@@ -1269,6 +1316,16 @@ fn scan_tree(proot: &Path, agnostic: Option<&DenyNames>, errors: &mut Vec<String
                 }
             }
         }
+        let keyed = [".md", ".mdc", ".sh", ".json"]
+            .iter()
+            .any(|e| r.ends_with(e));
+        if keyed && !r.ends_with("skills.lock.json") {
+            for k in hardcoded_team_keys(&t) {
+                errors.push(format!(
+                    "{r}: hardcoded team key {k} (the key is config: use <KEY>-<id>, or a placeholder like ABC, APP or KEY)"
+                ));
+            }
+        }
     }
     n
 }
@@ -1586,5 +1643,75 @@ mod tests {
         let mut errs = Vec::new();
         scan_tree(d.path(), None, &mut errs);
         assert!(errs.iter().any(|e| e.contains("likely secret")), "{errs:?}");
+    }
+
+    /// Round 2 (F2): Core names no team key. Any concrete key is flagged, in any case or form;
+    /// placeholders, character classes and standards are not.
+    #[test]
+    fn any_concrete_team_key_is_flagged_in_every_form() {
+        let k = "ZED".to_string();
+        let lower = k.to_lowercase();
+        let capital = format!("{}{}", &k[..1], &lower[1..]);
+        let bad = [
+            format!("see {k}-12 for the card"),
+            format!("branch kojo/{lower}-<id>-slug"),
+            format!("branch kojo/{lower}-12"),
+            format!("{capital}-<id>"),
+            format!("{k}-{{id}}"),
+            format!("pattern ^{k}-[0-9]+$"),
+            format!("TEAM=\"{k}\""),
+            format!("TEAM={k}"),
+            format!("{{\"teamKey\": \"{k}\"}}"),
+            format!("{{\"team_key\": \"{lower}\"}}"),
+            format!("Cards live on Linear team {k}"),
+            format!("Cards live on Linear team **{k}**"),
+            "kojo/ZZZ-1-anything".to_string(),
+            "ship KOJO-<id> today".to_string(),
+        ];
+        for t in &bad {
+            assert!(!hardcoded_team_keys(t).is_empty(), "not flagged: {t}");
+        }
+        let ok = [
+            "<KEY>-<id> and kojo/<KEY>-<id>-slug",
+            "kojo/APP-12-fix and APP-12",
+            "kojo/ABC-1-x, ^ABC-[0-9]+$, TEAM=\"ABC\"",
+            "SHA-256 and UTF-8 and ^[A-Z][A-Z0-9]+-[0-9]+$",
+            "HTTP-2, GPT-4, CVE-2024-1234 and PR-8",
+            "TEAM=\"$2\" then KEY=\"$K\"",
+            "kojo/app-12",
+        ];
+        for t in ok {
+            let got = hardcoded_team_keys(t);
+            assert!(got.is_empty(), "wrongly flagged {t}: {got:?}");
+        }
+        let two = hardcoded_team_keys(&format!("{k}-1 and kojo/{lower}-2 and Q{k}-3"));
+        let mut want = vec![k.clone(), format!("Q{k}")];
+        want.sort();
+        assert_eq!(two, want);
+    }
+
+    /// Round 2 (F2): the plugin scan covers .md, .sh and .json, not only .md.
+    #[test]
+    fn the_plugin_scan_flags_a_hardcoded_key_in_md_sh_and_json() {
+        let k = "ZED".to_string();
+        let d = tempfile::tempdir().unwrap();
+        fs::write(d.path().join("a.md"), format!("card {k}-12\n")).unwrap();
+        fs::write(d.path().join("b.sh"), format!("TEAM=\"{k}\"\n")).unwrap();
+        fs::write(
+            d.path().join("c.json"),
+            format!("{{\"issueKeyPattern\": \"^{k}-[0-9]+$\"}}\n"),
+        )
+        .unwrap();
+        fs::write(d.path().join("d.md"), "card APP-1 and <KEY>-<id>\n").unwrap();
+        let mut errs = Vec::new();
+        scan_tree(d.path(), None, &mut errs);
+        for f in ["a.md", "b.sh", "c.json"] {
+            assert!(
+                errs.iter()
+                    .any(|e| e.starts_with(f) && e.contains("hardcoded team key")),
+                "{f}: {errs:?}"
+            );
+        }
+        assert!(!errs.iter().any(|e| e.starts_with("d.md")), "{errs:?}");
     }
 }

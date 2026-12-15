@@ -24,7 +24,7 @@ pub struct InitArgs {
     /// Refresh ONLY ratchet.baseline in the existing kojo.json.
     #[arg(long)]
     pub baseline: bool,
-    /// Tracker team key, for example ABC (issue keys ABC-123).
+    /// Tracker team key, 2 to 10 capitals or digits, for example ABC (issue keys ABC-123). Anything else is refused. Without it a repo with no tracker keeps an any-key pattern.
     #[arg(long)]
     pub team: Option<String>,
     /// The one human who merges.
@@ -359,6 +359,23 @@ pub fn run(a: InitArgs) -> i32 {
         json: a.json,
         lines: Vec::new(),
     };
+    // A team key is checked before anything else, whatever the tracker: it becomes the issue key
+    // pattern every branch gate reads. With no --team a no-tracker repo keeps an any-key pattern.
+    if let Some(t) = a.team.as_deref() {
+        if !team_key_ok(t) {
+            let mut out = out;
+            out.line(format!(
+                "ERROR --team {t} is not a team key (2 to 10 capitals or digits, like ABC)"
+            ));
+            let fix =
+                "pass --team <KEY>, for example --team ABC (cards look like ABC-123)".to_string();
+            out.line(format!("FIX: {fix}"));
+            return out.finish(
+                2,
+                json!({"status": "error", "errors": [format!("--team {t} is not a team key")], "fixes": [fix]}),
+            );
+        }
+    }
     if a.baseline {
         return run_baseline(&root, &a, out);
     }

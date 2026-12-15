@@ -317,4 +317,9 @@ Or in Claude Code, from the marketplace: `/plugin marketplace add <owner>/kojo`,
 - **A command that clears (Critic B1).** When a protected commit other than the tip has control or direction characters, every refusal prints a full `kojo guard reset` command. The whole-tree command names origin staging, each such commit with `--accept-commit`, and `--accept-wiped-history` when other commits from before the start are still open. Commands keep the commits already named, so two refusals never alternate. Step-deny flags name the same commits.
 - **The staging tip (Sentinel L3).** The tip is taken when the owner names it by sha, even with control characters. Any refusal that offers `--accept-wiped-history` lists the tip escaped (sha, author, protected paths).
 - **No refused route offered (Sentinel L2).** A refusal never offers `--accept-commit=<staging> --accept-wiped-history` alone while a flagged commit is open; it prints the full command instead.
-- **Lows.** `\u{` (the JS code point escape) counts as a decoder. Zero-width characters (U+200B to U+200D, U+2060, U+FEFF) and the direction marks U+200E, U+200F and U+061C are escaped too.
+- **Lows.** `\u{` (the JS code point escape) counts as a decoder. Zero-width characters (U+200B to U+200D, U+2060, U+FEFF) and the direction marks U+200E, U+200F and U+061C are escaped too, and a commit with one in its author or a protected path must be named by sha like any other flagged commit.
+
+### Round 45 changes
+
+- **A command names a flagged commit only after listing it (N248).** Every refusal whose printed command names a commit with control or direction characters first lists each such commit in full (sha, author, protected paths, escaped), never under the 40 cap. Step-deny flags never name one, since the deny does not list it; pasting them prints a refusal that lists it and then a command that clears.
+- **A full command when there is no recorded start.** The `--accept-through` refusal with no guard-start base prints `kojo guard reset --repo . --accept-staging <sha> --accept-commit=<sha>`, which names no flagged commit; accept then lists anything still to name.

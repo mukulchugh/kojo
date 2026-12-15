@@ -2437,8 +2437,9 @@ fn verify_staging(
     }
     // Round 43 (N247-2): a protected commit whose author or protected path holds a terminal
     // control or direction character is never taken by naming origin staging alone or by
-    // --accept-wiped-history: the owner names each one.
-    if names_live || wiped_ok {
+    // --accept-wiped-history: the owner names each one. (--accept-wiped-history only does anything
+    // together with naming origin staging alone, so names_live is the whole gate.)
+    if names_live {
         let ctl: Vec<&String> = prot_new
             .iter()
             .filter(|c| !is_named(c) && commit_has_term_ctl(root, &prot, c))

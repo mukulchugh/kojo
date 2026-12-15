@@ -10,7 +10,7 @@ Follow these steps in order to stand up a new Kojo instance for your team.
 - [ ] Copy `examples/sample-app/` to `examples/<your-org>/` and update:
   - Target application repository (`<org>/<app-repo>`)
   - Target base branch (`staging`) and production branch (`main`)
-  - Linear workspace and team key (`<LINEAR_TEAM>`)
+  - Linear workspace and team key (`<LINEAR_TEAM>`). The key lives only in `repo.issueKeyPattern` (`kojo init --team KEY` writes it); see [`examples/team-kjo/`](examples/team-kjo/README.md)
   - Human Owner name and escalation rules
   - Any protected paths or modules
 - [ ] Verify GitHub Actions is enabled so `.github/workflows/check.yml` runs on every push and PR.

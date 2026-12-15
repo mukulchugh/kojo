@@ -497,6 +497,22 @@ mod tests {
         assert_eq!(team_key_of("^ABC-[0-9]+$").as_deref(), Some("ABC"));
         assert_eq!(team_key_of("^[A-Z]+-[0-9]+$"), None);
     }
+    #[test]
+    fn team_key_is_read_from_the_configured_pattern() {
+        assert_eq!(team_key_of("^KJO-[0-9]+$").as_deref(), Some("KJO"));
+        assert_eq!(team_key_of("KJO-[0-9]+").as_deref(), Some("KJO"));
+        let c = KojoConfig::from_value(
+            serde_json::json!({"repo": {"issueKeyPattern": "^KJO-[0-9]+$"}}),
+            "kojo.json",
+        );
+        assert_eq!(c.team_key().as_deref(), Some("KJO"));
+        let none = KojoConfig::from_value(serde_json::json!({"repo": {}}), "kojo.json");
+        assert_eq!(
+            none.team_key(),
+            None,
+            "no team key is assumed when the config has none"
+        );
+    }
 
     #[test]
     fn effective_fills_adapters() {

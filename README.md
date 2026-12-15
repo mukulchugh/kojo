@@ -321,5 +321,5 @@ Or in Claude Code, from the marketplace: `/plugin marketplace add <owner>/kojo`,
 
 ### Round 45 changes
 
-- **A command names a flagged commit only after listing it (N248).** Every refusal whose printed command names a commit with control or direction characters first lists each such commit in full (sha, author, protected paths, escaped), never under the 40 cap. Step-deny flags never name one, since the deny does not list it; pasting them prints a refusal that lists it and then a command that clears.
+- **A command names a flagged commit only after listing it (N248).** Every refusal whose printed command names a commit with control or direction characters first lists each such commit in full (sha, author, protected paths, escaped), never under the 40 cap. Step-deny flags never name one (nor a flagged staging tip, not even as origin staging alone), since the deny does not list it; pasting them prints a refusal that lists it and then a command that clears.
 - **A full command when there is no recorded start.** The `--accept-through` refusal with no guard-start base prints `kojo guard reset --repo . --accept-staging <sha> --accept-commit=<sha>`, which names no flagged commit; accept then lists anything still to name.

@@ -297,3 +297,10 @@ Or in Claude Code, from the marketplace: `/plugin marketplace add <owner>/kojo`,
 - **README commands (B1).** `kojo lint skills` checks that every repo file a command in a README code block names exists.
 - **Staging move deny (L2).** The drift deny for a staging move prints the flags accept asks for.
 - **More runners and decoders.** cargo check, clippy, doc and install count as running code (build scripts). `bytes(`, `\x` escapes and `codecs` count as decoded paths.
+
+### Round 42 changes
+
+- **Nothing from a wiped start is hidden (N246).** When any unnamed protected commit was on origin staging at the wiped or blind start, every one of them is printed in full and never capped. Up to 40, each sha comes with its author and protected paths. Over 40, each protected path comes with every commit that changes it. The "and N more" cap covers only the other commits.
+- **Naming origin staging alone after a wipe (N246).** `--accept-commit=<staging sha>` no longer takes commits from before a wiped or blind start that were not named one by one. The refusal lists them all with the wipe warning, and only `--accept-wiped-history` (owner only, printed only in a refusal that showed them) takes them. Step denies print `--accept-commit=<staging sha>` without that flag, so pasting one shows the list first. This supersedes the Round 41 note that naming staging alone takes every unnamed commit.
+- **Over 40 with a boundary (Critic B1).** The `--accept-through` refusal uses the same whole-tree route over 40 unnamed commits (with `--accept-wiped-history` when commits from a wiped start are listed). Counts are singular when 1, and there is no "0 older" line.
+- **Lows.** cargo fix, rustc, rustdoc, package and publish count as running code. `\u` and octal escapes, `fromCodePoint` and `decodeURIComponent` count as decoders. `codecs.open` no longer asks. Step denies keep the `--accept-commit=<sha>` form.

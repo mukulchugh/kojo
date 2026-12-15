@@ -1,6 +1,6 @@
 # Linear label setup
 
-Create a label group named **`factory`** on your designated Linear team (for example, `DESK`). Do not modify your team's existing workflow states (`Triage`, `Backlog`, `Todo`, `In Progress`, `Done`, `Canceled`, `Duplicate`).
+Create a label group named **`factory`** on your designated Linear team (for example, `KEY`). Do not modify your team's existing workflow states (`Triage`, `Backlog`, `Todo`, `In Progress`, `Done`, `Canceled`, `Duplicate`).
 
 ## Label taxonomy
 

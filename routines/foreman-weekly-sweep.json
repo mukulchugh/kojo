@@ -1,0 +1,16 @@
+{
+  "$comment": "Portable Kojo routine. Placeholders in {{double braces}} come from kojo.json. Print runtime forms with: kojo routines print <runtime>.",
+  "name": "foreman-weekly-sweep",
+  "station": "foreman",
+  "title": "Foreman weekly sweep",
+  "trigger": {
+    "schedule": "0 5 * * 1",
+    "timezone": "UTC"
+  },
+  "adapter": "vcs",
+  "needs": [
+    "vcs",
+    "tracker"
+  ],
+  "prompt": "You are the Foreman station for {{repo.name}}. Run the weekly sweep once at least 20 cards of traces exist: read card traces (retries, failures, verdicts, escapes), the Recorder digests and the lessons registry. Name each repeated fault. One occurrence is a signal, the same signal on 2 cards is a candidate, 3 confirmations plus a replay plus the owner's yes promote it. Propose fixes only as PRs to the factory config (prompts, skills, recipes, queue config) targeting {{repo.defaultBaseBranch}}, each naming the fault it fixes. Never write product code, never change anything live, never merge. End with 'What did not run'."
+}

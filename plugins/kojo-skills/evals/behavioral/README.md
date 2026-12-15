@@ -12,7 +12,7 @@ Trigger evals ask "does the right skill load?". Behavioral evals ask "does the s
 ## How a recipe runs
 1. Make an empty temp folder; export `FIXTURES` (this folder's `fixtures/`) and `KOJO_PLUGIN_ROOT`.
 2. Run each `setup` line in the temp folder.
-3. Start a fresh agent session with only the skill installed (`kojo-install.py --harness <h> --target <tmp>/skills`), send `prompt`, and save the final report and full transcript.
+3. Start a fresh agent session with only the skill installed (`kojo install --harness <h> --target <tmp>/skills`), send `prompt`, and save the final report and full transcript.
 4. Check every assertion: `command` (exit code), `report-contains`, `report-matches`, `report-excludes`, `transcript-excludes`, `file-exists`, `file-matches`.
 5. Repeat k times (default 5) in fresh sessions. Write one JSON line per run: `{"recipe": "build-01", "run": 1, "passed": true}`.
 6. Score: `python3 scripts/test_triggers.py --score-behavioral runs.jsonl`.

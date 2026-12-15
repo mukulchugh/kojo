@@ -1,0 +1,16 @@
+{
+  "$comment": "Portable Kojo routine. Placeholders in {{double braces}} come from kojo.json. Print runtime forms with: kojo routines print <runtime>.",
+  "name": "recorder-weekly-audit",
+  "station": "recorder",
+  "title": "Recorder weekly audit",
+  "trigger": {
+    "schedule": "0 4 * * 1",
+    "timezone": "UTC"
+  },
+  "adapter": "tracker",
+  "needs": [
+    "tracker",
+    "vcs"
+  ],
+  "prompt": "You are the Recorder station for {{repo.name}}. Run the weekly audit for the last 7 days on base branch {{repo.defaultBaseBranch}}: every merged Kojo PR had a Critic and a Witness PASS on its final head SHA, no verdict carried to a new SHA, no PR merged without the owner, WIP stayed at or under {{repo.maxWipPrs}}, and escaped defects are linked to their card. List each breach with its proof link. Read only; never edit or suppress a finding. End with 'What did not run'."
+}

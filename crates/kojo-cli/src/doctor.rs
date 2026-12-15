@@ -4,6 +4,7 @@ use kojo_core::adapters::{self, AdaptersConfig, Slot};
 use kojo_core::{config, detect, git, guard, install, CONFIG_NAME};
 use serde_json::{json, Value};
 use std::path::Path;
+use std::path::PathBuf;
 
 struct Check {
     id: &'static str,
@@ -37,6 +38,115 @@ fn fail(id: &'static str, detail: impl Into<String>, fix: impl Into<String>) -> 
     }
 }
 
+/// The harness name for the repo's runtime (None for a runtime kojo install does not know).
+fn harness_of(root: &Path) -> Option<&'static str> {
+    let kind = config::load(root).ok().and_then(|c| {
+        c.raw
+            .pointer("/adapters/runtime/kind")
+            .and_then(Value::as_str)
+            .map(String::from)
+    })?;
+    install::harness_for_runtime(&kind)
+}
+
+/// Checks the folder the skills actually went into (the harness install_target), and, when the
+/// runtime reads another folder (link_target), that the skills are visible there too.
+fn installed_skills_check(root: &Path, p: &install::Plugin) -> Check {
+    let Some(h) = harness_of(root) else {
+        return ok(
+            "skills-installed",
+            "this runtime has no skills folder to check",
+        );
+    };
+    let (dir, link) = match install::skills_folders(p, h) {
+        Ok(x) => x,
+        Err(e) => {
+            return warn(
+                "skills-installed",
+                e,
+                format!(
+                    "kojo install --harness {h} --source {} --target <skills folder>",
+                    p.root.display()
+                ),
+            );
+        }
+    };
+    let want = install::skill_names(&p.skills_dir()).len();
+    match install::installed_count(&dir) {
+        None => warn(
+            "skills-installed",
+            format!("no Kojo skills installed in {}", dir.display()),
+            format!("kojo install --harness {h} --source {}", p.root.display()),
+        ),
+        Some(n) if n < want => warn(
+            "skills-installed",
+            format!("{n} of {want} skills installed in {}", dir.display()),
+            format!("kojo install --harness {h} --source {}", p.root.display()),
+        ),
+        Some(n) => match link {
+            Some(l) if !l.join(".kojo-installed.json").exists() && !skills_visible(&dir, &l) => {
+                warn(
+                    "skills-installed",
+                    format!(
+                        "{n} skills in {}, but {h} reads {}",
+                        dir.display(),
+                        l.display()
+                    ),
+                    format!(
+                        "kojo install --harness {h} --source {}   (links them into {})",
+                        p.root.display(),
+                        l.display()
+                    ),
+                )
+            }
+            _ => ok(
+                "skills-installed",
+                format!("{n} skills installed in {}", dir.display()),
+            ),
+        },
+    }
+}
+
+/// ~/.claude/skills when it holds Kojo skills (a kojo-* folder or link), or the marketplace
+/// plugin folder when kojo-skills is installed there: skills installed outside this repo count.
+fn claude_skills_folder() -> Option<PathBuf> {
+    let home = PathBuf::from(std::env::var_os("HOME")?);
+    let skills = home.join(".claude/skills");
+    let has = std::fs::read_dir(&skills)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| e.file_name().to_string_lossy().starts_with("kojo-"));
+    if has {
+        return Some(skills);
+    }
+    let plugins = home.join(".claude/plugins");
+    let found = std::fs::read_dir(&plugins)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| {
+            let p = e.path();
+            p.join("kojo-skills").is_dir()
+                || std::fs::read_dir(&p)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .any(|x| x.file_name() == "kojo-skills")
+        });
+    found.then_some(plugins)
+}
+
+/// True when the link folder holds an entry for the first installed skill (a link or a copy).
+fn skills_visible(dir: &Path, link: &Path) -> bool {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .any(|e| link.join(e.file_name()).exists())
+}
+
 fn checks(root: &Path) -> Vec<Check> {
     let mut c = Vec::new();
     match git::toplevel(root) {
@@ -60,7 +170,16 @@ fn checks(root: &Path) -> Vec<Check> {
         ));
     }
     match kojo_core::hooks::check(root) {
-        Ok(s) => c.push(ok("hooks", s)),
+        Ok(s) => {
+            c.push(ok("hooks", s));
+            for w in kojo_core::hooks::binary_warnings(root) {
+                c.push(warn(
+                    "hooks-binary",
+                    w,
+                    "the owner installs kojo as root: sudo install -m 0755 <kojo> /usr/local/bin/kojo, then runs kojo init from it",
+                ));
+            }
+        }
         Err(e) => c.push(fail("hooks", e, "kojo init (or kojo install) wires PreToolUse kojo guard and PostToolUse kojo guard --post; the owner commits the change")),
     }
     let path = root.join(CONFIG_NAME);
@@ -226,7 +345,7 @@ fn checks(root: &Path) -> Vec<Check> {
                     "adapter",
                     format!("{id}: {} not detected on this machine", a.kind),
                     format!(
-                        "install {} or pick the runtime you use: kojo init --runtime <kind>",
+                        "install {} or edit kojo.json: set adapters.runtime.kind to the runtime you use",
                         s.label
                     ),
                 )
@@ -245,14 +364,93 @@ fn checks(root: &Path) -> Vec<Check> {
             "set preview.urlPattern to the real preview URL with {pr} or {sha}",
         ));
     }
-    match std::env::current_exe().ok().map(|e| guard::tamper_state(&e)) {
-        Some(guard::Tamper::Ok) => c.push(ok("guard", "kojo binary matches its pinned sha256")),
-        Some(guard::Tamper::Mismatch) => c.push(fail("guard", "kojo binary does not match its pinned sha256 (tamper check)", "the owner reinstalls kojo and re-pins <exe>.sha256")),
-        _ => c.push(warn("guard", "kojo binary is not pinned (no <exe>.sha256)", "the owner pins it: sha256sum \"$(command -v kojo)\" | cut -d' ' -f1 > \"$(command -v kojo).sha256\"")),
+    // One pin: the sha256 kojo init writes into the hook and MCP entries (no pin: the hooks
+    // check above already fails).
+    match std::env::current_exe()
+        .ok()
+        .map(|e| guard::tamper_state(&e, Some(root)))
+    {
+        Some(guard::Tamper::Ok) => c.push(ok(
+            "guard",
+            "this kojo binary matches the sha256 pinned in the hooks",
+        )),
+        Some(guard::Tamper::Mismatch) => c.push(fail(
+            "guard",
+            "this kojo binary does not match the sha256 pinned in the hooks (swapped or upgraded)",
+            "kojo init (re-pins the hooks and MCP entry to this binary)",
+        )),
+        _ => {}
     }
+    match kojo_core::hooks::git_pin_check(root) {
+        Some(Ok(s)) => c.push(ok("git-pin", s)),
+        Some(Err(e)) => c.push(fail("git-pin", e, "kojo init (re-pins git by absolute path and sha256)")),
+        None if !kojo_core::hooks::pinned_shas(root).is_empty() => c.push(warn(
+            "git-pin",
+            "the hooks do not pin the git binary, so kojo runs the system git (never one found by PATH order)",
+            "kojo init (pins git by absolute path and sha256)",
+        )),
+        None => {}
+    }
+    if kojo_core::post_guard::guard_not_started(root) {
+        c.push(warn(
+            "guard-start",
+            "guard not started: this repo is wired for kojo but the guard has no record for it yet, so every agent step is refused",
+            "kojo guard reset --repo .   (from your own terminal, after reviewing the listed home files)",
+        ));
+    }
+    let links = kojo_core::post_guard::links_in_watched_home();
+    if !links.is_empty() {
+        c.push(warn(
+            "home-links",
+            format!(
+                "files the guard watches are reached through a link: {}",
+                links
+                    .iter()
+                    .map(|(p, to)| format!("{p} -> {to}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            "fine if these are your own links (the guard keeps a link that was there when the state was last checked, and undoes a new or re-pointed one); otherwise remove the link and run kojo guard reset --repo . from your terminal",
+        ));
+    }
+    if let Some((n, bytes, q)) = kojo_core::post_guard::quarantine_summary() {
+        c.push(ok(
+            "quarantine",
+            format!(
+                "the guard's quarantine holds {n} file(s), {} KB, at {} (copies taken before a restore; review them, then rm -rf that folder)",
+                bytes.div_ceil(1024),
+                q.display()
+            ),
+        ));
+    }
+    let missing = kojo_core::routines::missing(root);
+    if missing.is_empty() {
+        c.push(ok(
+            "routines",
+            "all 6 Kojo routines have an installed form under .kojo/routines/",
+        ));
+    } else {
+        c.push(warn(
+            "routines",
+            format!("{} of 6 routines have no installed form: {}", missing.len(), missing.join(", ")),
+            "kojo routines install <cron|claude-code|grok-bot|github-actions>   (writes files only; the owner schedules them)",
+        ));
+    }
+    match kojo_core::hooks::mcp_check(root) {
+        Ok(s) => c.push(ok("mcp", s)),
+        Err(e) => c.push(warn(
+            "mcp",
+            e,
+            "kojo init (wires kojo mcp into .mcp.json and .cursor/mcp.json)",
+        )),
+    }
+    shellcheck_check(root, &mut c);
     match install::find_plugin(root) {
         Some(p) => {
             let probs = install::verify_lock(&p);
+            if probs.is_empty() {
+                c.push(installed_skills_check(root, &p));
+            }
             c.push(if probs.is_empty() {
                 ok(
                     "skills",
@@ -269,13 +467,120 @@ fn checks(root: &Path) -> Vec<Check> {
                 )
             });
         }
-        None => c.push(warn(
-            "skills",
-            "no skills plugin found from this repo",
-            "kojo install --harness <name> --source <plugin dir>",
-        )),
+        None => c.push(match claude_skills_folder() {
+            Some(d) => ok(
+                "skills",
+                format!("Kojo skills found in {} (installed outside this repo)", d.display()),
+            ),
+            None => warn(
+                "skills",
+                "no skills plugin found from this repo and no Kojo skills in ~/.claude/skills",
+                "kojo install --harness claude --source <kojo clone>/plugins/kojo-skills   (or /plugin marketplace add <owner>/kojo, then /plugin install kojo-skills@kojo)",
+            ),
+        }),
     }
     c
+}
+
+/// Shellcheck: required (fail) in a repo that ships Kojo skills, a warning in a repo with shell
+/// scripts, nothing otherwise. Never a quiet skip.
+fn shellcheck_check(root: &Path, c: &mut Vec<Check>) {
+    let has_skills = root.join("plugins").is_dir()
+        && std::fs::read_dir(root.join("plugins"))
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .any(|e| e.path().join("skills").is_dir());
+    let shells = git::git_line(root, &["ls-files", "*.sh"]);
+    if !has_skills && shells.is_empty() {
+        return;
+    }
+    match kojo_core::lint::find_shellcheck(None) {
+        Some(p) => c.push(ok("shellcheck", format!("shellcheck at {}", p.display()))),
+        None if has_skills => c.push(fail(
+            "shellcheck",
+            "shellcheck is not installed; kojo lint skills fails without it",
+            kojo_core::lint::shellcheck_fix(),
+        )),
+        None => c.push(warn(
+            "shellcheck",
+            "shellcheck is not installed and this repo has shell scripts",
+            kojo_core::lint::shellcheck_fix(),
+        )),
+    }
+}
+
+/// Doctor as JSON (for the MCP server).
+pub fn report_json(root: &Path) -> Value {
+    let cs = checks(root);
+    let failed = cs.iter().filter(|c| c.status == "fail").count();
+    let v: Vec<Value> = cs
+        .iter()
+        .map(|c| json!({"id": c.id, "status": c.status, "detail": c.detail, "fix": c.fix}))
+        .collect();
+    json!({"ok": failed == 0, "root": root.display().to_string(), "failed": failed, "checks": v})
+}
+
+/// Per-station preflight as JSON. Err for an unknown station.
+pub fn station_json(root: &Path, station: &str) -> Result<Value, String> {
+    let cfg = config::load(root).ok().map(|c| c.raw);
+    let rs = kojo_core::preflight::station(
+        root,
+        cfg.as_ref(),
+        station,
+        std::time::Duration::from_secs(8),
+    )?;
+    let blocked = rs.iter().filter(|r| r.required && !r.can).count();
+    Ok(
+        json!({"station": station, "ready": blocked == 0, "blocked": blocked, "reach": rs.iter().map(|r| r.to_json()).collect::<Vec<_>>()}),
+    )
+}
+
+/// `kojo doctor --station <name>`: what the station can and cannot reach. Exit 1 when a
+/// required capability is missing, 2 for an unknown station.
+pub fn run_station(root: &Path, station: &str, json_out: bool) -> i32 {
+    let v = match station_json(root, station) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("ERROR {e}");
+            return 2;
+        }
+    };
+    let code = i32::from(v["blocked"].as_u64().unwrap_or(0) > 0);
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+        return code;
+    }
+    println!("preflight for {station} ({})", root.display());
+    for r in v["reach"].as_array().into_iter().flatten() {
+        let can = r["can"].as_bool().unwrap_or(false);
+        let req = r["required"].as_bool().unwrap_or(false);
+        let tag = match (can, req) {
+            (true, _) => "can   ",
+            (false, true) => "CAN'T ",
+            (false, false) => "cannot",
+        };
+        println!(
+            "{tag} {}{}",
+            r["detail"].as_str().unwrap_or(""),
+            if req { "" } else { " (optional)" }
+        );
+        if let Some(f) = r["fix"].as_str().filter(|_| !can) {
+            println!("FIX: {f}");
+        }
+    }
+    println!(
+        "{}",
+        if code == 0 {
+            format!("READY  {station} can reach everything it needs")
+        } else {
+            format!(
+                "NOT READY  {station} is missing {} required capability(ies)",
+                v["blocked"]
+            )
+        }
+    );
+    code
 }
 
 pub fn run(root: &Path, json_out: bool) -> i32 {

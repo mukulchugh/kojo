@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, rmSync } from "node:fs";
 import { mkdtemp, mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -15,8 +15,22 @@ export function testSecret(): string {
   return ["t", randomBytes(16).toString("hex")].join("-");
 }
 
+/** Every folder tmp() made in this test process; removed when the process exits. */
+const made: string[] = [];
+process.on("exit", () => {
+  for (const d of made) {
+    try {
+      rmSync(d, { recursive: true, force: true });
+    } catch {
+      // already gone
+    }
+  }
+});
+
 export async function tmp(prefix = "kojo-edge-"): Promise<string> {
-  return mkdtemp(join(tmpdir(), prefix));
+  const d = await mkdtemp(join(tmpdir(), prefix));
+  made.push(d);
+  return d;
 }
 
 /** The real compiled kojo binary: KOJO_BIN, else target/release/kojo at the repo top. */

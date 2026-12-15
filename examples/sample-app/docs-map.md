@@ -1,6 +1,6 @@
-# quivly-app doc map (for Scribe)
+# sample-app doc map (for Scribe)
 
-**Source:** `quivly/quivly-app` on `staging`, read 2026-12-12. Read-only. If the repo changes this layout, the repo wins: re-read `docs/README.md` and `AGENTS.md` before each docs PR.
+**Source:** `your-org/sample-app` on `staging`, read 2026-12-12. Read-only. If the repo changes this layout, the repo wins: re-read `docs/README.md` and `AGENTS.md` before each docs PR.
 
 ## Where each kind of doc lives
 
@@ -11,7 +11,7 @@
 | Procedures and deep detail | `.claude/docs/*.md` (for example `architecture.md`, `engineering-rules.md`, `testing.md`, `gotchas.md`, `slack-coverage.md`) | Never `@`-import. Overflow from a full guide goes here with a "read before you change" pointer. |
 | Decisions that are hard to reverse | `docs/decisions/NNNN-<slug>.md`, indexed in `docs/decisions/README.md` | ADRs. Latest at read time: 0085. |
 | Platform limits found along the way | `docs/decisions/platform-limits.md` | One line per limit, append only. |
-| Feature and domain docs | `docs/*.md`, `apps/quivly-app/docs/*.md` | Each has a "read when" line in `docs/README.md`. |
+| Feature and domain docs | `docs/*.md`, `apps/sample-app/docs/*.md` | Each has a "read when" line in `docs/README.md`. |
 | Retired docs | `docs/archive/` | Mirrors the original paths. |
 | UI rules and tokens | `DESIGN.md` | Read when building UI. |
 | Terms | `GLOSSARY.md` | |
@@ -44,7 +44,7 @@ Rules from the repo:
 - The person who asked for the work confirms a new or superseding ADR before merge.
 - Guides state current truth only: no dates, "in progress", status, pinned versions or counts. Status goes in the PR, decisions in `docs/decisions/`, history in git.
 - Facts (paths, names, closed gaps) are fixed directly. A new or changed rule is proposed under "Guide changes" and applied after confirmation.
-- Size budgets (test `apps/quivly-app/gate-baseline/agent-guides.test.ts`): root 10,000 characters, app guide 5,000, other guides 8,000, pointer guides 600, each chain under 24,000 bytes.
+- Size budgets (test `apps/sample-app/gate-baseline/agent-guides.test.ts`): root 10,000 characters, app guide 5,000, other guides 8,000, pointer guides 600, each chain under 24,000 bytes.
 
 ## What Scribe did before D-036 (checked on #5009, #5006, #4997)
 

@@ -240,3 +240,8 @@ Desk -> Spec -> Maker -> Critic (+ Sentinel on flags) -> Witness -> Merge packet
 - **Unreviewed base (L-a).** A blind reset (no record to compare with) marks its base unreviewed until an accept. Accept then lists every protected commit past the last accepted base, or the whole history when there is none, never an empty list.
 - **Runners (L-b).** `run` anywhere in cargo or uv args counts as running a script, and `--project` joins the folder options next to `-C`.
 - **Inline scripts (L-c).** `python -c`, `node -e` and the like whose text names both `kojo-` and `accepted` ask.
+- **Put-back copies (N231).** The signed main marker also names the shared list's file id (`shared` line, written under the main lock with the list). Accept and every step refuse a list that is not the copy the guard last wrote, and accept refuses when any checkout's signed marker and record do not match each other. A rollback that keeps every file id needs the held signing-key work.
+- **Pushed lines (N232).** `pushed` lines count only from a signed marker. A reset keeps an unsigned line only when a signed list also has it, and prints the dropped ones.
+- **Leftover jobs (N223F).** Reset and accept are refused while a process an earlier step left running is alive, or when the reset runs under one.
+- **Unrelated processes (U2).** A watched process refuses a reset only when its folder, an open file or a variable ties it to this repo or its git folder; the next step still asks about the rest.
+- **Lock test (N194).** The parallel test now rewrites the marker and the shared list too, with two readers at once, and fails on any deny.

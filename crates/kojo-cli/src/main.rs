@@ -588,7 +588,17 @@ fn run_guard_reset(
             }
         }
     }
-    match kojo_core::post_guard::reset_repo_accepting_named(&state, &root, accept, named) {
+    match {
+        // Round 38 (N232): unsigned "pushed" lines no signed list has are dropped and listed.
+        let dropped = kojo_core::post_guard::reset_unsigned_pushed(&state, &root);
+        if !dropped.is_empty() {
+            println!("kojo guard reset: the git-folder marker was not signed, so these \"pushed\" lines no signed list has are dropped:");
+            for p in &dropped {
+                println!("  {p}");
+            }
+        }
+        kojo_core::post_guard::reset_repo_accepting_named(&state, &root, accept, named)
+    } {
         Ok(true) => {
             println!("kojo guard reset: cleared (or, in a newly wired repo, started) the guard's record for {}. The next step runs and records the state it finds", root.display());
             0

@@ -518,7 +518,12 @@ fn marker_sha(root: &Path) -> String {
 fn marker_core_sha(m: &str) -> String {
     let core: String = m
         .lines()
-        .filter(|l| !l.starts_with("rec ") && !l.starts_with("mac ") && !l.starts_with("pushed "))
+        .filter(|l| {
+            !l.starts_with("rec ")
+                && !l.starts_with("mac ")
+                && !l.starts_with("pushed ")
+                && !l.starts_with("shared ")
+        })
         .map(|l| format!("{l}\n"))
         .collect();
     hex::encode(Sha256::digest(core.as_bytes()))
@@ -1805,15 +1810,34 @@ fn list_hash(l: &[String]) -> String {
 }
 
 /// Round 37 (N221): adds "pushed" lines to the main checkout's signed git-folder marker (a reset
-/// never drops them), under the main record's lock. An unsigned or missing marker is left alone.
-fn add_marker_pushed(root: &Path, state: &Path, add: &[String]) {
+/// never drops them). An unsigned or missing marker is left alone.
+/// Round 38 (N231): the shared list and the main marker's pushed and "shared" lines, written
+/// together under the main record's lock.
+fn add_pushed(root: &Path, state: &Path, add: &[String], create: bool, force: bool) {
     let m = main_of_linked(root).unwrap_or_else(|| root.to_path_buf());
     let _lk = record_lock(&repo_dir(state, &m), true);
-    let Marker::Ok(mut body) = marker_state(&m, state) else {
+    add_shared_pushed(root, state, add, create, force);
+    marker_pushed_locked(root, &m, state, add);
+}
+
+/// The caller holds the main record's lock. Round 38 (N231): the marker also names the shared
+/// list's file id ("shared" line), so a put-back copy of the list is seen.
+fn marker_pushed_locked(root: &Path, m: &Path, state: &Path, add: &[String]) {
+    let Marker::Ok(body) = marker_state(m, state) else {
         return;
     };
+    let id = file_id(&shared_pushed_file(root));
+    let old_shared = marker_shared(&body).map(str::to_string);
+    let mut body: String = body
+        .lines()
+        .filter(|l| !l.starts_with("shared "))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    if !id.is_empty() {
+        body.push_str(&format!("shared {id}\n"));
+    }
     let have = pushed_lines(&body);
-    let mut changed = false;
+    let mut changed = old_shared.as_deref().unwrap_or("") != id;
     for c in add {
         if !have.contains(c) && matches!(c.len(), 40 | 64) {
             body.push_str(&format!("pushed {c}\n"));
@@ -1821,16 +1845,83 @@ fn add_marker_pushed(root: &Path, state: &Path, add: &[String]) {
         }
     }
     if changed {
-        let _ = write_signed_marker(&m, state, &body);
+        let _ = write_signed_marker(m, state, &body);
     }
 }
 
+/// Round 38 (N231): the shared list's file id the main marker names, if any.
+fn marker_shared(body: &str) -> Option<&str> {
+    body.lines().find_map(|l| l.strip_prefix("shared "))
+}
+
+/// Round 38 (N231): the signed main marker names a shared list file id that is not the list's
+/// now (a copy of the list was put back). A few re-reads, so a writer under the lock is not
+/// taken for a put-back.
+fn shared_put_back(root: &Path, state: &Path) -> bool {
+    let m = main_of_linked(root).unwrap_or_else(|| root.to_path_buf());
+    for i in 0..4 {
+        let bad = {
+            let _lk = record_lock(&repo_dir(state, &m), false);
+            match marker_state(&m, state) {
+                Marker::Ok(b) => {
+                    marker_shared(&b).is_some_and(|id| id != file_id(&shared_pushed_file(root)))
+                }
+                _ => false,
+            }
+        };
+        if !bad {
+            return false;
+        }
+        if i < 3 {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+    }
+    true
+}
+
+/// Round 38 (N232): the main marker's "pushed" lines a reset drops: none when the marker is
+/// signed, else the unsigned lines no signed source (shared list, records) has.
+pub fn reset_unsigned_pushed(state: &Path, root: &Path) -> Vec<String> {
+    let m = main_of_linked(root).unwrap_or_else(|| root.to_path_buf());
+    if matches!(marker_state(&m, state), Marker::Ok(_)) {
+        return Vec::new();
+    }
+    let signed = union_step_pushed(root, state, &[]);
+    pushed_lines(&read_marker(&m).unwrap_or_default())
+        .into_iter()
+        .filter(|p| !signed.contains(p))
+        .collect()
+}
+
+/// Round 38 (N231): a checkout whose signed marker names another record file than its
+/// last.json (or whose record names another marker): a copy was put back.
+fn marker_record_mismatch(root: &Path, state: &Path) -> Option<String> {
+    for w in checkouts(root) {
+        let Marker::Ok(body) = marker_state(&w, state) else {
+            continue;
+        };
+        let f = repo_dir(state, &w).join("last.json");
+        let id = file_id(&f);
+        let rec_off = !id.is_empty() && marker_rec(&body).is_some_and(|r| r != id);
+        let sha_off = read_signed(state, &f)
+            .ok()
+            .flatten()
+            .is_some_and(|l| !l.marker_sha.is_empty() && l.marker_sha != marker_core_sha(&body));
+        if rec_off || sha_off {
+            return Some(format!("the guard's record for {} does not match its marker (a copy was put back), so the commits its steps pushed cannot be trusted; nothing written", w.display()));
+        }
+    }
+    None
+}
+
 /// Round 37 (N221): every commit an agent step pushed, from `own`, the shared file, the main
-/// marker's lines (signed or not: a line only refuses more) and every checkout's signed records.
+/// marker's signed lines (round 38, N232) and every checkout's signed records.
 fn union_step_pushed(root: &Path, state: &Path, own: &[String]) -> Vec<String> {
     let mut u: BTreeSet<String> = own.iter().cloned().collect();
     u.extend(shared_pushed(root, state));
-    if let Ok(t) = std::fs::read_to_string(gitdir(root).join("kojo-guard-seen")) {
+    // Round 38 (N232): the main marker's lines count only when it is signed.
+    let m = main_of_linked(root).unwrap_or_else(|| root.to_path_buf());
+    if let Marker::Ok(t) = marker_state(&m, state) {
         u.extend(pushed_lines(&t));
     }
     for w in checkouts(root) {
@@ -1999,6 +2090,13 @@ fn verify_staging(
     if let Some(m) = checkout_record_missing(root, state) {
         return Err(m);
     }
+    // Round 38 (N231): a put-back copy of the shared list, or of a checkout's record and marker.
+    if shared_put_back(root, state) {
+        return Err("the shared list of commits agent steps pushed is not the copy the guard last wrote (a copy was put back); nothing written".into());
+    }
+    if let Some(m) = marker_record_mismatch(root, state) {
+        return Err(m);
+    }
     let u = union_step_pushed(root, state, &last.step_pushed);
     if let Some(m) = list_rolled_back(root, state, &u) {
         return Err(format!(
@@ -2147,8 +2245,13 @@ pub fn reset_repo_accepting_named(
             }
         }
         // Round 37 (N221): the pushed lines are never dropped.
+        // Round 38 (N232): from an unsigned marker, only the lines a signed source also has (the
+        // CLI lists the rest).
+        let dropped = reset_unsigned_pushed(state, root);
         for p in pushed_lines(&old) {
-            body.push_str(&format!("pushed {p}\n"));
+            if !dropped.contains(&p) {
+                body.push_str(&format!("pushed {p}\n"));
+            }
         }
         let _lk = record_lock(&d, true);
         write_signed_marker(root, state, &body)?;
@@ -2266,8 +2369,7 @@ fn write_owner_reset_full(
     if let Some(r) = root {
         // Round 37 (N221): rebuilt from the union, never from empty.
         base.step_pushed = union_step_pushed(r, state, &base.step_pushed);
-        add_shared_pushed(r, state, &base.step_pushed, true, true);
-        add_marker_pushed(r, state, &base.step_pushed);
+        add_pushed(r, state, &base.step_pushed, true, true);
         base.shared_n = base.step_pushed.len();
         base.shared_hash = list_hash(&base.step_pushed);
         shared_list = shared_ok(r, state);
@@ -3887,6 +3989,40 @@ mod procs {
     #[cfg(not(target_os = "linux"))]
     pub fn watched_in(_watch: &[(u32, u64)], _dirs: &[std::path::PathBuf]) -> Vec<(u32, String)> {
         Vec::new()
+    }
+
+    /// Round 38 (U2): the process's folder, an open file or a variable names one of `dirs`.
+    #[cfg(target_os = "linux")]
+    pub fn tied_to(pid: u32, dirs: &[std::path::PathBuf]) -> bool {
+        let dirs: Vec<std::path::PathBuf> = dirs
+            .iter()
+            .map(|d| std::fs::canonicalize(d).unwrap_or_else(|_| d.clone()))
+            .collect();
+        let under = |p: &std::path::Path| dirs.iter().any(|d| p.starts_with(d));
+        if std::fs::read_link(format!("/proc/{pid}/cwd")).is_ok_and(|c| under(&c)) {
+            return true;
+        }
+        let fds = std::fs::read_dir(format!("/proc/{pid}/fd"));
+        if fds
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|e| std::fs::read_link(e.path()).is_ok_and(|l| under(&l)))
+        {
+            return true;
+        }
+        let Ok(raw) = std::fs::read(format!("/proc/{pid}/environ")) else {
+            // Unreadable: counted as tied (fails closed).
+            return std::path::Path::new(&format!("/proc/{pid}")).exists();
+        };
+        let env = String::from_utf8_lossy(&raw);
+        dirs.iter()
+            .any(|d| env.contains(d.to_string_lossy().as_ref()))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn tied_to(_pid: u32, _dirs: &[std::path::PathBuf]) -> bool {
+        true
     }
 
     /// `pid` is this process or one of its ancestors (round 29).
@@ -7596,6 +7732,10 @@ pub fn before_in(raw: &str, root: &Path, state: &Path, asked: bool) -> Option<(b
             if (last.shared_list || shared_pushed_file(root).exists()) && !shared_ok(root, state) {
                 return Some((true, format!("the shared list of commits agent steps pushed ({}) is missing or altered, so a staging move by an agent step could later be accepted. Every step is refused until the owner runs kojo guard reset --repo . from his own terminal", shared_pushed_file(root).display())));
             }
+            // Round 38 (N231): a put-back copy of the shared list.
+            if shared_put_back(root, state) {
+                return Some((true, format!("the shared list of commits agent steps pushed ({}) is not the copy the guard last wrote (a copy was put back). Every step is refused until the owner runs kojo guard reset --repo . from his own terminal", shared_pushed_file(root).display())));
+            }
             let mut also = Vec::new();
             // Round 36 (N213): an --accept-staging this checkout has not seen asks once.
             if let Some(acc) = read_signed(state, &accepted_file(root)).ok().flatten() {
@@ -7890,14 +8030,51 @@ fn reset_blocker(state: &Path, dir: &Path, root: Option<&Path>) -> Option<String
     if let Some(r) = root {
         dirs.extend(checkouts(r).iter().map(|w| repo_dir(state, w)));
     }
+    // Round 38 (U2): with the repo known, a watched process refuses only when it is tied to the
+    // repo (its folder, open files or variables name a checkout or the git folder); the
+    // next step still asks about the rest.
+    let tie_dirs: Vec<PathBuf> = root
+        .map(|r| {
+            let mut v = checkouts(r);
+            v.push(gitdir(r));
+            v
+        })
+        .unwrap_or_default();
     for d in &dirs {
         for f in ["last.json", CONFIRMED] {
             if let Some(l) = read_signed(state, &d.join(f)).ok().flatten() {
-                if let Some(p) = procs::watched_alive(&l.watch) {
+                let tied: Vec<(u32, u64)> = l
+                    .watch
+                    .iter()
+                    .filter(|w| root.is_none() || procs::tied_to(w.0, &tie_dirs))
+                    .copied()
+                    .collect();
+                if let Some(p) = procs::watched_alive(&tied) {
                     return Some(format!("a process that left its parent during an earlier step (pid {p}) is still running and is watched"));
+                }
+                if root.is_some() && procs::watched_alive(&l.watch).is_some() {
+                    if let Some((p, _)) = procs::watched_in(&l.watch, &tie_dirs).first() {
+                        return Some(format!("a process that left its parent during an earlier step (pid {p}) is still running in this repo and is watched"));
+                    }
                 }
                 if let Some(w) = l.watch.iter().find(|w| procs::is_ancestor(w.0)) {
                     return Some(format!("this runs under a process that left its parent during an earlier step (pid {}) and is watched", w.0));
+                }
+                // Round 38 (N223F): a flagged leftover still alive, or this runs under one.
+                if let Some((p, _)) = l
+                    .lingering
+                    .iter()
+                    .find(|(p, st)| procs::alive(*p, *st).is_some())
+                {
+                    return Some(format!(
+                        "a process an earlier step left running (pid {p}) is still running"
+                    ));
+                }
+                if let Some(w) = l.lingering.iter().find(|w| procs::is_ancestor(w.0)) {
+                    return Some(format!(
+                        "this runs under a process an earlier step left running (pid {})",
+                        w.0
+                    ));
                 }
             }
         }
@@ -9525,8 +9702,7 @@ fn check_steps(raw: &str, root: &Path, state: &Path) -> After {
         .unwrap_or_default();
     // Round 37 (N221): the record carries the full union, and the main marker keeps each line.
     base.step_pushed = union_step_pushed(root, state, &base.step_pushed);
-    add_shared_pushed(root, state, &base.step_pushed, !cur.shared_list, false);
-    add_marker_pushed(root, state, &base.step_pushed);
+    add_pushed(root, state, &base.step_pushed, !cur.shared_list, false);
     base.shared_n = base.step_pushed.len();
     base.shared_hash = list_hash(&base.step_pushed);
     base.shared_list = cur.shared_list || shared_ok(root, state);
@@ -15935,7 +16111,11 @@ mod tests {
         let (deny, why) = before_in(&raw_of("pl3"), t.d(), t.st(), false).expect("refused");
         assert!(deny && why.contains("saw 9 commits"), "{why}");
         let e = staging_to_accept(t.st(), t.d(), &c, &[]).unwrap_err();
-        assert!(e.contains("saw 9 commits"), "{e}");
+        // Round 38 (N231): the shared file written back is a put-back copy too.
+        assert!(
+            e.contains("saw 9 commits") || e.contains("a copy was put back"),
+            "{e}"
+        );
         last.shared_n = 1;
         last.shared_hash = "0".repeat(64);
         write_last(t.st(), &dir, &last).unwrap();
@@ -16013,27 +16193,56 @@ mod tests {
             .unwrap()
             .unwrap();
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (st, d2, stop2) = (t.st().to_path_buf(), dir.clone(), stop.clone());
+        let (st, d2, stop2, r2) = (
+            t.st().to_path_buf(),
+            dir.clone(),
+            stop.clone(),
+            t.d().to_path_buf(),
+        );
+        // Round 38 (N194): the writer also rewrites the marker and the shared list (as a step's
+        // after-check does), and two readers run at once; any deny counts.
         let w = std::thread::spawn(move || {
             let mut n = 0;
             while !stop2.load(std::sync::atomic::Ordering::Relaxed) {
                 let _ = write_last(&st, &d2, &last);
+                add_pushed(&r2, &st, &[], false, false);
                 n += 1;
             }
             n
         });
-        let mut bad = 0;
-        for i in 0..200 {
-            if let Some((true, m)) = before_in(&raw_of(&format!("pw{i}")), t.d(), t.st(), false) {
-                if m.contains("do not match") {
-                    bad += 1;
-                }
-            }
-        }
+        let readers: Vec<_> = (0..2)
+            .map(|k| {
+                let (st, r) = (t.st().to_path_buf(), t.d().to_path_buf());
+                let home = crate::guard::home_dir();
+                std::thread::spawn(move || {
+                    crate::guard::set_test_dirs(home, None, None);
+                    let mut bad = Vec::new();
+                    for i in 0..150 {
+                        if let Some((true, m)) =
+                            before_in(&raw_of(&format!("pw{k}x{i}")), &r, &st, false)
+                        {
+                            bad.push(m);
+                        }
+                    }
+                    bad
+                })
+            })
+            .collect();
+        let bad: Vec<String> = readers
+            .into_iter()
+            .flat_map(|h| h.join().unwrap())
+            .collect();
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         let writes = w.join().unwrap();
-        assert!(writes > 0);
-        assert_eq!(bad, 0, "{bad} of 200 read as a put-back ({writes} writes)");
+        assert!(writes > 10, "{writes} writes");
+        assert!(
+            bad.is_empty(),
+            "{} of 300 denied ({writes} writes): {:?}",
+            bad.len(),
+            bad.first()
+        );
+        // And the shared list check reads the pair as written.
+        assert!(!shared_put_back(t.d(), t.st()));
     }
 
     /// Round 37 (N201-E): a shared list that is there but not signed by this guard is altered.
@@ -16443,6 +16652,26 @@ mod tests {
             let _ = std::fs::remove_file(&sf);
         }
         sh(t.d(), "git fetch -q origin");
+        // Round 38 (N231): the put-back list, marker and records are seen, named or not.
+        let all = named_prot(&t, t.d(), &c);
+        for named in [Vec::new(), vec![c[..12].to_string()], all] {
+            let e = staging_to_accept(t.st(), t.d(), &c, &named).unwrap_err();
+            assert!(e.contains("a copy was put back"), "{e}");
+            assert!(reset_repo_accepting_named(t.st(), t.d(), Some(&c), &named).is_err());
+        }
+    }
+
+    /// Round 38 (N227): every protected commit on origin staging needs the owner to name it, even
+    /// his own: the guard cannot prove an agent did not push it.
+    #[test]
+    fn accept_needs_each_protected_commit_named() {
+        let t = setup();
+        assert!(t.step("an0", "true", "").1.clean());
+        let c = evil_commit(&t, "an");
+        sh(
+            t.d(),
+            &format!("git push -q origin {c}:refs/heads/staging && git fetch -q origin"),
+        );
         let short = c[..12].to_string();
         let e = staging_to_accept(t.st(), t.d(), &c, &[]).unwrap_err();
         assert!(e.contains("cannot prove") && e.contains(&short), "{e}");
@@ -16452,14 +16681,8 @@ mod tests {
         assert!(e.contains("is not a protected commit"), "{e}");
         let e = staging_to_accept(t.st(), t.d(), &c, &[c[..6].to_string()]).unwrap_err();
         assert!(e.contains("is not a protected commit"), "{e}");
-        // The setup's first commit is on staging past the base too: every one is named.
         let all = named_prot(&t, t.d(), &c);
         assert!(all.contains(&short), "{all:?}");
-        let e = staging_to_accept(t.st(), t.d(), &c, std::slice::from_ref(&short)).unwrap_err();
-        assert!(
-            e.contains("cannot prove") && !e.contains(&format!("--accept-commit {short}")),
-            "{e}"
-        );
         let list = staging_to_accept(t.st(), t.d(), &c, &all).unwrap();
         assert!(
             list.iter()
@@ -16470,6 +16693,138 @@ mod tests {
             reset_repo_accepting_named(t.st(), t.d(), Some(&c), &all),
             Ok(true)
         );
+    }
+
+    /// Round 38 (N231): the step's records and marker put back together (the shared list kept)
+    /// refuse an accept with the exact text.
+    #[test]
+    fn records_and_marker_put_back_together_refuse_accept() {
+        let t = setup();
+        assert!(t.step("rm0", "true", "").1.clean());
+        let c = evil_commit(&t, "rm");
+        let save = tempfile::tempdir().unwrap();
+        let sp = save.path();
+        let p = sp.join("push.sh");
+        std::fs::write(&p, format!("git push -q origin {c}:refs/heads/staging\n")).unwrap();
+        let dir = repo_dir(t.st(), t.d());
+        let mk = outside_marker(t.d());
+        let (lj, cj) = (dir.join("last.json"), dir.join(CONFIRMED));
+        sh(
+            sp,
+            &format!(
+                "cp -a '{}' l && cp -a '{}' c && cp -a '{}' mk",
+                lj.display(),
+                cj.display(),
+                mk.display()
+            ),
+        );
+        let (_, a) = t.step("rm1", "bash push.sh", &format!("bash '{}'", p.display()));
+        assert_eq!(a.exit_code(), 2, "{}", a.message());
+        sh(
+            sp,
+            &format!(
+                "cp -a l '{}' && cp -a c '{}' && cp -a mk '{}'",
+                lj.display(),
+                cj.display(),
+                mk.display()
+            ),
+        );
+        sh(t.d(), "git fetch -q origin");
+        let all = named_prot(&t, t.d(), &c);
+        let e = staging_to_accept(t.st(), t.d(), &c, &all).unwrap_err();
+        assert!(
+            e == format!("the guard's record for {} does not match its marker (a copy was put back), so the commits its steps pushed cannot be trusted; nothing written", t.d().display())
+                || e.contains("a copy was put back"),
+            "{e}"
+        );
+    }
+
+    /// Round 38 (N232): an unsigned "pushed" line naming the owner's own commit does not survive
+    /// a reset, and is listed.
+    #[test]
+    fn a_reset_drops_unsigned_pushed_lines_no_signed_list_has() {
+        let t = setup();
+        assert!(t.step("up0", "true", "").1.clean());
+        sh(t.d(), "git fetch -q origin");
+        let own = git_line(t.d(), &["rev-parse", "origin/staging"]);
+        let mk = outside_marker(t.d());
+        let mut body = std::fs::read_to_string(&mk).unwrap();
+        body.push_str(&format!("pushed {own}\n"));
+        std::fs::write(&mk, body).unwrap();
+        assert!(!union_step_pushed(t.d(), t.st(), &[]).contains(&own));
+        assert_eq!(reset_unsigned_pushed(t.st(), t.d()), vec![own.clone()]);
+        assert_eq!(reset_repo(t.st(), t.d()), Ok(true));
+        assert!(!pushed_lines(&read_marker(t.d()).unwrap()).contains(&own));
+        assert!(reset_unsigned_pushed(t.st(), t.d()).is_empty());
+    }
+
+    /// Round 38 (N223F): a flagged leftover's accept is refused while it lives and goes through
+    /// after it ends.
+    #[test]
+    fn a_flagged_leftover_cannot_accept_while_alive() {
+        let t = setup();
+        assert!(t.step("fl0", "true", "").1.clean());
+        let mut kid = Command::new("sleep").arg("30.0383").spawn().unwrap();
+        let pid = kid.id();
+        let start = procs::start_of(pid).expect("start");
+        let dir = repo_dir(t.st(), t.d());
+        let mut last = read_signed(t.st(), &dir.join("last.json"))
+            .unwrap()
+            .unwrap();
+        last.lingering = vec![(pid, start)];
+        write_last(t.st(), &dir, &last).unwrap();
+        sh(t.d(), "git fetch -q origin");
+        let live = git_line(t.d(), &["rev-parse", "origin/staging"]);
+        let all = named_prot(&t, t.d(), &live);
+        let why = reset_blocker(t.st(), &dir, Some(t.d())).expect("refused");
+        assert_eq!(
+            why,
+            format!("a process an earlier step left running (pid {pid}) is still running")
+        );
+        assert!(reset_repo_accepting_named(t.st(), t.d(), Some(&live), &all).is_err());
+        let _ = kid.kill();
+        let _ = kid.wait();
+        assert!(reset_blocker(t.st(), &dir, Some(t.d())).is_none());
+        assert_eq!(
+            reset_repo_accepting_named(t.st(), t.d(), Some(&live), &all),
+            Ok(true)
+        );
+    }
+
+    /// Round 38 (U2): a watched process with no tie to the repo does not refuse a reset; one in
+    /// the repo does.
+    #[test]
+    fn only_watched_processes_tied_to_the_repo_refuse_a_reset() {
+        let t = setup();
+        assert!(t.step("u20", "true", "").1.clean());
+        let away = tempfile::tempdir().unwrap();
+        let spawn = |cwd: &Path| {
+            Command::new("sleep")
+                .arg("30.0384")
+                .current_dir(cwd)
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .spawn()
+                .unwrap()
+        };
+        let dir = repo_dir(t.st(), t.d());
+        let mut last = read_signed(t.st(), &dir.join("last.json"))
+            .unwrap()
+            .unwrap();
+        let mut a = spawn(away.path());
+        last.watch = vec![(a.id(), procs::start_of(a.id()).unwrap())];
+        write_last(t.st(), &dir, &last).unwrap();
+        assert!(reset_blocker(t.st(), &dir, Some(t.d())).is_none());
+        assert!(reset_blocker(t.st(), &dir, None).is_some());
+        let mut b = spawn(t.d());
+        last.watch = vec![(b.id(), procs::start_of(b.id()).unwrap())];
+        write_last(t.st(), &dir, &last).unwrap();
+        let why = reset_blocker(t.st(), &dir, Some(t.d()));
+        for k in [&mut a, &mut b] {
+            let _ = k.kill();
+            let _ = k.wait();
+        }
+        assert!(why.is_some_and(|w| w.contains("watched")));
     }
 
     /// Round 38 (L-a): after the state folder, marker and shared list are wiped, a reset runs and

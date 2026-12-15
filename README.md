@@ -1,14 +1,89 @@
-# Kojo
+# ![Kojo • Software factory](assets/kojo-header.svg)
 
-A distributable blueprint for Kojo, an AI-assisted software factory with strict human merge gates, SHA-bound verification, and multi-vendor review separation.
+**Kojo turns a bug report or feature idea into a reviewed pull request.** Separate AI agents write the code, review the diff and test the preview. You see the evidence for each requirement, what went untested and where the risks are. You decide whether to merge.
 
-This repository is structured in two layers:
-- **Generic core (repo root):** reusable station prompts, conventions, Linear label taxonomy, Upstash QStash queue plan, and an end-to-end setup checklist.
-- **Concrete examples (`examples/`):** organization-specific wiring. See [`examples/sample-app/`](examples/sample-app/README.md) for a complete reference configuration.
+[Try Kojo](#try-kojo) · [Example](#follow-a-fix) · [Team setup](#set-up-a-team) · [Skills](plugins/kojo-skills/README.md)
 
----
+## Follow a fix
 
-## Install
+> “The breadcrumb trail flashes a spinner every time I go back to a page I’ve already opened.”
+
+Hiding the spinner everywhere would leave a blank space on first visit. In Kojo’s [example spec](plugins/kojo-skills/skills/kojo-spec-freeze/references/worked-example.md), the fix has to pass three checks.
+
+| What to try | Expected result |
+| --- | --- |
+| Go back to a page you’ve visited | The saved label appears immediately. |
+| Open a page for the first time | The loading indicator stays until the label arrives. |
+| Switch between two pages | Each page keeps its own label. |
+
+**Spec** records those checks before **Maker** writes code. **Critic** reviews the diff. **Witness** [tests each case](plugins/kojo-skills/skills/kojo-witness-proof/references/worked-example.md) on the preview without reading the diff.
+
+The owner gets a [one-page merge packet](plugins/kojo-skills/skills/kojo-merge-packet/references/worked-example.md) with the change, evidence, risks, rollback plan and gaps in coverage. In this example, the packet calls out a mobile browser that nobody tested.
+
+## Try Kojo
+
+### Rehearse a card locally
+
+Build the [CLI](crates/) with `cargo build --release` from the root of this repository. Follow the [onboarding guide](ARCHITECTURE.md#4-onboarding-flow) to configure your project. Run `kojo try` there to test a sample change in a temporary clone. It reports which checks passed without pushing or merging.
+
+**In each fresh clone of the app repo, run `kojo init` before `kojo try`.** Hook and MCP files are per machine and gitignored, so `kojo init` (or `kojo init --non-interactive`) writes kojo.json, stubs for `AGENTS.md` and `docs/decisions/`, the ratchet baseline, the pinned guard hooks, the MCP entry and the routine files in one run. Then `kojo doctor` (READY) and `kojo try`. What is left by hand: fill in the `AGENTS.md` commands, commit `kojo.json` and the stubs, and schedule the routines (the owner's yes; `kojo routines install` only writes files). For Claude Code, `claude mcp add kojo -- kojo mcp` also works instead of the repo `.mcp.json`.
+
+### Install the plugin
+
+The [Kojo plugin](plugins/kojo-skills/README.md) bundles the skills, commands and automated checks. The [factory blueprint](SETUP.md) shows how to add shared work cards, specialist roles and handoffs.
+
+If your client supports the `/plugin marketplace` command, run each line separately.
+
+```text
+/plugin marketplace add <owner>/kojo
+/plugin install kojo-skills@kojo
+```
+
+For other clients, see the [installation options](plugins/kojo-skills/README.md#install).
+
+In a configured project, run [`/kojo-intake`](plugins/kojo-skills/commands/kojo-intake.md) with a bug report and a link to its source. You’ll get a draft work card with a risk level, flags and a suggested next step. You decide whether to file it.
+
+<details>
+<summary><strong>Verify a local clone without installing the plugin</strong></summary>
+
+From the root of a clone, verify the skill hashes and validate the sample configuration.
+
+```sh
+uv run --no-project plugins/kojo-skills/scripts/kojo-install.py --verify
+uv run --no-project plugins/kojo-skills/scripts/kojo-check.py config plugins/kojo-skills/schemas/starter.kojo.json
+```
+
+Expect a [lockfile](plugins/kojo-skills/skills.lock.json) match and an `OK` result for the [starter file](plugins/kojo-skills/schemas/starter.kojo.json). Neither command sets up your repository.
+
+</details>
+
+## Set up a team
+
+1. **Configure the target repository.** Review [what setup changes](plugins/kojo-skills/schemas/ONBOARDING-STANDARD.md) before running `/kojo-init`. It previews and then applies changes, which can include branches and labels. The root `kojo.json` records test commands, protected paths and preview settings.
+2. **Assign the stations.** Each station is an agent role. Follow the [setup checklist](SETUP.md) to configure branch protections, connect your tracker and pair the [shared prompt](shared-template.md) with each [station card](stations/). Keep the writer and its reviewers on different model vendors.
+3. **Start with manual handoffs.** Desk records the request and assigns the first station. Every station reads the same card and updates its label at handoff. Plan on 20 manual cards. Before enabling [automated routing](upstash-plan.md), check that [five in a row passed without human code fixes](KOJO-RULES.md).
+
+## When is a change ready?
+
+**Every verdict belongs to one commit.** Critic and Witness can work in parallel on the latest commit, identified by its head SHA. The CLI requires a Sentinel verdict for any `flag:*` label on the PR, including `flag:security` and `flag:migration`. A fix or rebase changes the SHA and starts the checks again.
+
+- Witness must record `PASS` for every criterion. A live preview alone can’t satisfy a criterion.
+- Critic must approve and Sentinel must clear flagged changes. The branch must include the latest `staging`. Required checks must be green, with no conflicts, unresolved threads or stop flags.
+- Once the [readiness checks](guardrails.md#g1-ready-means-proven-on-one-head-sha) pass, Desk sends the packet. Only the human owner merges to `staging`, promotes to `main`, tags releases or runs shared migrations. Recorder audits the outcome.
+
+## Reference
+
+| I want to… | Start here |
+| --- | --- |
+| Connect my tools | [Architecture and adapters](ARCHITECTURE.md) · [Webhook relay and queue workers](packages/kojo-edge/README.md) |
+| Understand a handoff | [Station responsibilities](conventions.md) · [Card labels](linear-labels.md) |
+| Limit what an agent can do | [Station permissions](station-security-matrix.md) · [Standing rules](KOJO-RULES.md) |
+| Inspect a check | [Gate commands and exit codes](plugins/kojo-skills/README.md#deterministic-gates) · [Guardrails](guardrails.md) |
+| Adapt Kojo to a project | [Configuration schema](plugins/kojo-skills/schemas/kojo.schema.json) · [Example setup](examples/) |
+| Use the CLI | [`crates/`](crates/): Rust `kojo` CLI: `init`, `doctor`, `config`, `check`, `guard`, `try`, `install`, `station` (print a station's instructions), `routines` (portable routine specs and their cron, Claude Code, Grok Bot or GitHub Actions forms), `mcp` (read-only stdio server for agents), `lint` and `validate` (this repo's content checks). `cargo build --release`. `kojo try` rehearses one card in a temp clone and prints a pass/fail table (no push, no merge) |
+| Contribute | [Contribution guide](CONTRIBUTING.md) · [Design language](DESIGN.md) · [Logo](assets/kojo.svg) |
+
+## Install the CLI and guard
 
 Needs Rust 1.89 or newer (the guard locks its record with std File::lock). Shellcheck is needed only for `kojo lint skills`.
 
@@ -143,61 +218,10 @@ Or in Claude Code, from the marketplace: `/plugin marketplace add <owner>/kojo`,
 - **Kill:** a literal 0, -1, a leading `-`, or arithmetic or command substitution as a pid is denied. A single plain variable is asked ("a pid the guard cannot read"), unless the same command set it from `$!`. Signal names (`-HUP`, `-USR1`, `-SIGQUIT`) are no longer taken for a user flag in `pkill` and `killall`.
 - **Parallel steps:** the shell that runs another step's `kojo` hook, and its `sha256sum` or `shasum` pin check, are hook wrappers and never a leftover process.
 
-## Quickstart
 
-1. **Fork or clone** this repository for your team's factory configuration.
-2. **Copy `examples/sample-app/`** to `examples/<your-org>/` and fill in your target app repo, Linear team key, Owner, and connectors.
-3. **Follow [`SETUP.md`](SETUP.md)** step by step to create your Linear labels, GitHub branch protections, Upstash QStash account, bots, and connectors.
-4. **Paste [`shared-template.md`](shared-template.md)** at the top of every station bot's system prompt, followed by its card from [`stations/`](stations/).
-5. **In each fresh clone of the app repo, run `kojo init` before `kojo try`.** Hook and MCP files are per machine and gitignored, so `kojo init` (or `kojo init --non-interactive`) writes kojo.json, stubs for `AGENTS.md` and `docs/decisions/`, the ratchet baseline, the pinned guard hooks, the MCP entry and the routine files in one run. Then `kojo doctor` (READY) and `kojo try`. What is left by hand: fill in the `AGENTS.md` commands, commit `kojo.json` and the stubs, and schedule the routines (the owner's yes; `kojo routines install` only writes files). For Claude Code, `claude mcp add kojo -- kojo mcp` also works instead of the repo `.mcp.json`.
-6. **Run the first 20 cards manually** (each station moves its own `station:*` label) before enabling automated Conveyor routing and Foreman retros.
+## Guard change log
 
----
-
-## Belt order
-
-```
-Desk -> Spec -> Maker -> Critic (+ Sentinel on flags) -> Witness -> Merge packet to Owner -> Recorder
-```
-
-- **Sentinel** joins only when the card carries `flag:security` or `flag:migration`.
-- **Critic**, **Sentinel**, and **Witness** run in parallel on the **same SHA** once Maker posts it.
-- A new SHA (rebase or fix) reruns every gate. Verdicts never carry over.
-
----
-
-## Core principles
-
-- **No auto-merge anywhere.** The factory stops at a ready-to-merge PR targeting `staging`.
-- **Human Owner alone** merges to `staging`, promotes `staging` to `main`, tags releases, and runs staging/prod migrations.
-- **LIVE is never PASS.** Only Witness evidence per criterion on a named SHA counts.
-- **Vendor separation.** The reviewer (Critic), security reviewer (Sentinel), and auditor (Recorder) never share a model family with the writer (Maker).
-- **The Linear card is the only state.** Every station starts fresh from the card, not chat history.
-
----
-
-## Repository layout
-
-| Path | Purpose |
-|---|---|
-| [`ARCHITECTURE.md`](ARCHITECTURE.md) | Universal, vendor-free architecture: core protocol, 6 adapter slots, onboarding flow |
-| [`crates/`](crates/) | Rust `kojo` CLI: `init`, `doctor`, `config`, `check`, `guard`, `try`, `install`, `station` (print a station's instructions), `routines` (portable routine specs and their cron, Claude Code, Grok Bot or GitHub Actions forms), `mcp` (read-only stdio server for agents), `lint` and `validate` (this repo's content checks). `cargo build --release`. `kojo try` rehearses one card in a temp clone and prints a pass/fail table (no push, no merge) |
-| [`packages/kojo-edge/`](packages/kojo-edge/README.md) | TypeScript edge control plane: signed webhook relay, local or custom queue, worker, tracker sync, HTTP server. Calls `kojo` for every decision. `npm test` |
-| [`SETUP.md`](SETUP.md) | End-to-end checklist to create bots, connectors, Linear labels, and QStash |
-| [`shared-template.md`](shared-template.md) | Prompt header prepended to every station |
-| [`conventions.md`](conventions.md) | Hard rules, handoff contract, SHA-bound verdicts, and gates |
-| [`linear-labels.md`](linear-labels.md) | Linear label taxonomy (`factory` group) and state rules |
-| [`upstash-plan.md`](upstash-plan.md) | Upstash QStash topics, webhooks, and delivery rules |
-| [`KOJO-RULES.md`](KOJO-RULES.md) | Always-on rules (v2.0.0, under 8 KB): hard rules, G1 to G12, v2 rules, Rule of Two, station skill menus, writing, engineering. Same file as `plugins/kojo-skills/rules/KOJO-RULES.md` |
-| [`station-security-matrix.md`](station-security-matrix.md) | Rule of Two per station, skill allowlists (max 4) and tool allowlists |
-| [`plugins/kojo-skills/`](plugins/kojo-skills/README.md) | The installable plugin: 19 skills (3 design), agents, commands, guard hook, gates, harness files, hash-pinned installer, evals. Repo-, company- and user-agnostic by lint |
-| [`guardrails.md`](guardrails.md) | 12 guardrails: SHA-pinned readiness, PR shepherd exit codes, fix caps, queue guards, eval-gated audit, primitives first, objective risk gate and must-look files, proof contract, small slices, visible outcomes and WIP cap, enforced checks, outcome learning |
-| [`stations/`](stations/) | 11 station cards (`desk`, `spec`, `maker`, `critic`, `sentinel`, `witness`, `recorder`, `foreman`, `inquiry`, `watch`, `scribe`) |
-| [`CONTRIBUTING.md`](CONTRIBUTING.md) | How changes to this factory configuration are proposed, reviewed, and merged |
-| [`examples/sample-app/`](examples/sample-app/README.md) | sample-org wiring (`your-org/sample-app`, Linear team `KEY`, decisions log) |
-| [`examples/team-kjo/`](examples/team-kjo/README.md) | Linear team `KJO` instance: the team key is set in `repo.issueKeyPattern`, never in code |
-
-## Round 34 changes
+### Round 34 changes
 
 - **Reset take-in check (NEW-3a).** The first step after any `kojo guard reset` compares the new record with the previous signed one and asks the owner, listing every ref move, each protected commit by sha and author, and each changed file. A remote-tracking ref moved to the accepted staging is not listed.
 - **Detached jobs (NEW-3b).** The leftover scan finds same-user processes started during the step window by start time, whatever their folder, session or variables, including orphans taken by a subreaper. A per-step cgroup is used where it is writable; otherwise the start-time scan is the fallback.
@@ -206,7 +230,7 @@ Desk -> Spec -> Maker -> Critic (+ Sentinel on flags) -> Witness -> Merge packet
 - **Text check (L1, L2, N163, N184, N195).** Agent CLIs are refused in a worktree whose HEAD is not a checked tip. `GIT_DIR=`, `--git-dir`, `CDPATH=.. cd` and `pushd` into another checkout are unknown folders. `~` with HOME shadowed (read, for, printf -v, mapfile, readarray) is unresolved. `P=-1; kill $P` is denied; `kill -HUP $(cat app.pid)` asks.
 - **Wrappers and messages (N181, N193, N194).** A hook wrapper counts only when its kojo child runs this binary and its shell holds the hook's check head. A blocked push says when origin is unreachable. The record and marker are read once more on a mismatch.
 
-## Round 35 changes
+### Round 35 changes
 
 - **Confirmed record (NEW-4).** Every record a checked step writes is also kept as a signed `confirmed.json`. A reset never replaces it, and every reset lists what it takes in against it, so two resets in a row still leave the next step asking with the remote refs, workflows and hooks the first one took in.
 - **Blind reset fails closed (NEW-5).** A reset in a repo that was already started (the git-folder marker holds used numbers) with no confirmed record makes the next step take the missing-record deny once; the step after asks with the list. The list names origin refs with protected commits beyond the reviewed base and compares every protected file with HEAD by blob, ignored files included.
@@ -215,7 +239,7 @@ Desk -> Spec -> Maker -> Critic (+ Sentinel on flags) -> Witness -> Merge packet
 - **Staging (N200, N201).** The first step after an accept asks once with the protected commits in the accepted range. Commits an agent step pushed to origin staging are kept in a signed file in the common git folder and refused from every checkout, and the first step after an accept compares origin staging with the accepted base.
 - **Lows.** The record and marker are re-read up to four times on a mismatch. `kill $(echo -1)` and `kill $(echo 0)` are denied.
 
-## Round 36 changes
+### Round 36 changes
 
 - **Blind resets (NEW-6, N211).** A reset compares against the confirmed record, or else the last step record (the first reset after upgrading kojo). With neither, it is blind: every protected file is compared by blob, ignored files included, origin refs beyond the base are listed, and in a started repo or after an earlier reset the next step is refused once. A true first start asks once. With the record gone, a reset is refused while the agent named in the confirmed record or any signed snapshot still runs.
 - **Step pushes (N201-D, N210).** Accept reads the step-pushed lists of every checkout's signed records. Once the shared list in the common git folder exists, a missing or altered copy refuses every step and every accept until a plain owner reset rebuilds it. Commands that name `kojo-step-pushed.json` are refused.
@@ -225,7 +249,7 @@ Desk -> Spec -> Maker -> Critic (+ Sentinel on flags) -> Witness -> Merge packet
 - **Runners (L1b).** `env -C` and `--chdir` are followed. The script ask also covers python, python3, npx, npm, pnpm, yarn and make.
 - **Lows.** The kill echo check reads only the kill command's own text, folds spaces and covers printf.
 
-## Round 37 changes
+### Round 37 changes
 
 - **Wiped state and staging (N201-E).** `--accept-staging` refuses when this checkout has no readable confirmed.json, and either no last.json or only an owner reset since: the owner runs a plain reset and lets one checked step run first. A shared step-pushed list that exists but is not signed by this guard counts as altered. A blind reset never takes live origin staging as the reviewed base, so the first step names every protected commit on it (at most 40, then a count).
 - **Runners (L1b).** In an unchecked worktree, make -C, npm --prefix, pnpm --dir or -C, --cwd and --directory are followed. sh or bash running a file, cargo run and uv run ask too.
@@ -236,7 +260,7 @@ Desk -> Spec -> Maker -> Critic (+ Sentinel on flags) -> Witness -> Merge packet
 - **Pin-check children (N222).** sha256sum, shasum and cut under a hook wrapper count only when they are the system's own tools under /usr/bin or /bin.
 - **Lows.** The kill check also reads /bin/kill, \kill and a quoted kill. Two resets with no step between get their own wording.
 
-## Round 38 changes
+### Round 38 changes
 
 - **Name each protected commit (N227).** `kojo guard reset --repo . --accept-staging <sha>` refuses until every protected commit on origin staging past the reviewed base is named with `--accept-commit <sha>` (at least 7 characters). A name that is not one of those commits is refused too. Nothing is written on a refusal.
 - **Unreviewed base (L-a).** A blind reset (no record to compare with) marks its base unreviewed until an accept. Accept then lists every protected commit past the last accepted base, or the whole history when there is none, never an empty list.
@@ -248,7 +272,7 @@ Desk -> Spec -> Maker -> Critic (+ Sentinel on flags) -> Witness -> Merge packet
 - **Unrelated processes.** A watched process refuses a reset only when its folder, an open file or a variable ties it to this repo or its git folder. The next step is allowed for the rest, not asked (a follow-up card may add an ask).
 - **Lock test (N194).** The parallel test now rewrites the marker and the shared list too, with two readers at once, and fails on any deny.
 
-## Round 39 changes
+### Round 39 changes
 
 - **Merges (N238).** A merge's protected paths are read against every parent (`diff-tree -m`), so a merge whose other parent is an old commit that brings back a deleted workflow is listed and must be named.
 - **Tree check (N238).** Accept also compares the reviewed base with origin staging over protected paths. Each differing path must be covered by a named commit, or the owner names origin staging itself (`--accept-commit <staging sha>`) after reviewing its whole tree. Accept never returns an empty list while staging differs.
@@ -256,7 +280,7 @@ Desk -> Spec -> Maker -> Critic (+ Sentinel on flags) -> Witness -> Merge packet
 - **Step deny (L2).** The deny after a plain reset prints the `--accept-commit` flags accept will ask for, once the commits are fetched.
 - **Reset refusals (L4).** A refusal naming a process says "stop that process (pid N) or wait for it to exit", and the CLI checks it before printing any commit list.
 
-## Round 40 changes
+### Round 40 changes
 
 - **Guard-start base (N243).** `--accept-through` is offered or taken only strictly below a guard-start base a checked step recorded in the signed confirmed record. That is the staging the second checked step after a blind reset saw, never the reset's base or the first step's. With none, every protected commit needs its own `--accept-commit`, or the owner names origin staging alone (`--accept-commit=<staging sha>`) after reviewing its whole tree.
 - **Agent pushes (N244).** The agent-pushed refusal runs over origin staging minus the accepted base (the whole history when there is none), never minus `--accept-through`. The through commit must also be strictly below every commit an agent step pushed.

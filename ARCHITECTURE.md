@@ -223,3 +223,4 @@ Round 38: no protected commit on origin staging is proven not an agent's (a job 
 Round 38 also binds the shared list to the signed main marker by file id, compares every checkout's marker and record on accept, reads pushed lines only from a signed marker, refuses resets while a flagged leftover lives, and refuses resets only for watched processes tied to the repo.
 Round 39: protected paths are read from a merge against every parent, and accept compares the reviewed base with origin staging over protected paths, so each difference needs a named commit or the named staging commit.
 Round 39 also lets a first start's history be accepted with one --accept-through boundary below origin staging, with the protected tree check running from it.
+Round 40: --accept-through only sits strictly below a guard-start base a checked step recorded (never a blind reset's), the agent-pushed refusal ignores it, and more runners and decoded inline paths ask.

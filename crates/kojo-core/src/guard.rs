@@ -424,10 +424,18 @@ fn decide_inner(raw: &str, repo_root: Option<&Path>, tamper: Tamper) -> Decision
             .any(|a| matches!(a.as_str(), "-c" | "-e" | "--eval" | "-p" | "--print"))
             && {
                 let t = c.argv.join(" ").to_ascii_lowercase();
-                t.contains("kojo-") && t.contains("accepted")
+                (t.contains("kojo-") && t.contains("accepted"))
+                    // Round 40 (L-c2): a path built from decoded text (hex, base64, chr codes)
+                    // next to a file call.
+                    || (["fromhex", "unhexlify", "b64decode", "base64", "atob(", "chr(", "fromcharcode", "pack("]
+                        .iter()
+                        .any(|k| t.contains(k))
+                        && ["open(", "remove", "unlink", "rename", "rmsync", "writefile", "rmdir", "truncate", "os.", "fs.", "shutil", "path"]
+                            .iter()
+                            .any(|k| t.contains(k)))
             }
     }) {
-        v.add(Some((Permission::Ask, "an inline script names kojo- and accepted (it could build the path of the guard's accept note); the owner checks it".into())));
+        v.add(Some((Permission::Ask, "an inline script names kojo- and accepted, or builds a file path from decoded text (hex, base64, chr codes), so the guard cannot read the path; the owner checks it".into())));
     }
     if state_dir_by_glob_or_cd(&simple) {
         v.add(Some((Permission::Deny, "the command reaches the guard's state dir by a glob, or by cd into it or a folder that holds it before a write. Only the guard touches it.".into())));
@@ -7185,6 +7193,16 @@ mod tests {
             assert_eq!(cmd(c), Permission::Ask, "{c}");
         }
         assert_eq!(cmd("python3 -c \"print('kojo-x')\""), Permission::Allow);
+        // Round 40 (L-c2): paths built from decoded text ask.
+        for c in [
+            "python3 -c \"import os; os.remove(bytes.fromhex('2e676974').decode())\"",
+            "python3 -c \"import base64; open(base64.b64decode('eA==').decode(),'w')\"",
+            "python3 -c \"open(''.join(chr(c) for c in [46,103]),'w')\"",
+            "node -e \"require('fs').unlinkSync(Buffer.from('eA==','base64').toString())\"",
+        ] {
+            assert_eq!(cmd(c), Permission::Ask, "{c}");
+        }
+        assert_eq!(cmd("python3 -c \"print(chr(65))\""), Permission::Allow);
         for c in [
             "git push origin kojo/x",
             "git push -u origin HEAD:kojo/x",

@@ -254,3 +254,10 @@ Desk -> Spec -> Maker -> Critic (+ Sentinel on flags) -> Witness -> Merge packet
 - **First start over history (F2).** With no reviewed base yet (a first start or a blind reset, no accept since), accept prints the older protected commits as a count plus one `--accept-through <sha>` line (the staging commit the guard saw at its start). Only later protected commits need `--accept-commit`. The through commit must be below origin staging, and the tree check runs from it.
 - **Step deny (L2).** The deny after a plain reset prints the `--accept-commit` flags accept will ask for, once the commits are fetched.
 - **Reset refusals (L4).** A refusal naming a process says "stop that process (pid N) or wait for it to exit", and the CLI checks it before printing any commit list.
+
+## Round 40 changes
+
+- **Guard-start base (N243).** `--accept-through` is offered or taken only strictly below a guard-start base a checked step recorded in the signed confirmed record. That is the staging the second checked step after a blind reset saw, never the reset's base or the first step's. With none, every protected commit needs its own `--accept-commit`, or the owner names origin staging alone (`--accept-commit=<staging sha>`) after reviewing its whole tree.
+- **Agent pushes (N244).** The agent-pushed refusal runs over origin staging minus the accepted base (the whole history when there is none), never minus `--accept-through`. The through commit must also be strictly below every commit an agent step pushed.
+- **Runners (L-b2).** cargo r, test, build and bench, an attached `-C<dir>`, `uvx --from`, `uv tool run --from`, `just`, and a script or folder path inside an unchecked worktree count as running code there.
+- **Decoded paths (L-c2).** An inline script that builds a file path from hex, base64 or chr codes next to a file call asks.

@@ -427,7 +427,7 @@ fn decide_inner(raw: &str, repo_root: Option<&Path>, tamper: Tamper) -> Decision
                 (t.contains("kojo-") && t.contains("accepted"))
                     // Round 40 (L-c2): a path built from decoded text (hex, base64, chr codes)
                     // next to a file call.
-                    || (["fromhex", "unhexlify", "b64decode", "base64", "atob(", "chr(", "fromcharcode", "pack(", "bytes(", "\\x", "\\u00", "\\0", "codecs.decode", "fromcodepoint", "decodeuri"]
+                    || (["fromhex", "unhexlify", "b64decode", "base64", "atob(", "chr(", "fromcharcode", "pack(", "bytes(", "\\x", "\\u00", "\\u{", "\\0", "codecs.decode", "fromcodepoint", "decodeuri"]
                         .iter()
                         .any(|k| t.contains(k))
                         && ["open(", "remove", "unlink", "rename", "rmsync", "writefile", "rmdir", "truncate", "os.", "fs.", "shutil", "path"]
@@ -7208,6 +7208,8 @@ mod tests {
             "python3 -c \"open('\\056git/x','w')\"",
             "node -e \"require('fs').rmSync(String.fromCodePoint(46,103))\"",
             "node -e \"require('fs').rmSync(decodeURIComponent('%2Egit'))\"",
+            // Round 44 (L1): the JS code point escape.
+            "node -e \"require('fs').rmSync('\\u{2e}git')\"",
         ] {
             assert_eq!(cmd(c), Permission::Ask, "{c}");
         }

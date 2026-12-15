@@ -1865,6 +1865,20 @@ fn safe_join(v: &[String]) -> String {
         .join(", ")
 }
 
+/// Round 46 (low): the staging tip listed in full (escaped) when it carries a terminal control
+/// or direction character, for a refusal whose command names origin staging.
+fn tip_ctl_note(root: &Path, prot: &ProtectedSet, live: &str) -> String {
+    if !commit_has_term_ctl(root, prot, live) {
+        return String::new();
+    }
+    format!(
+        " The staging tip has terminal control or direction characters in the author or a protected path (shown escaped): {} by {}: {}.",
+        &live[..live.len().min(12)],
+        author(root, live),
+        safe_join(&commit_hits(root, prot, live))
+    )
+}
+
 /// Round 43 (N247-2): the author or a protected path of `c` holds a control or bidi character.
 fn commit_has_term_ctl(root: &Path, prot: &ProtectedSet, c: &str) -> bool {
     has_term_ctl(&git_line(root, &["log", "-1", "--format=%an", c]))
@@ -2370,7 +2384,7 @@ fn verify_staging(
             // recorded in the signed confirmed record, and strictly below every commit an agent
             // step pushed.
             let Some(sb) = start_base.as_ref() else {
-                return Err(format!("--accept-through needs a guard-start base recorded by a checked step in the signed confirmed record, and there is none (a wiped or blind start, or only one checked step since), so it is refused. Name each protected commit with --accept-commit, or, after reviewing the whole tree at origin staging, name it alone: --accept-commit={}; nothing written", &live[..live.len().min(12)]));
+                return Err(format!("--accept-through needs a guard-start base recorded by a checked step in the signed confirmed record, and there is none (a wiped or blind start, or only one checked step since), so it is refused.{tn} Name each protected commit with --accept-commit, or, after reviewing the whole tree at origin staging, run kojo guard reset --repo . --accept-staging {l} --accept-commit={l} (accept then lists anything that still needs naming); nothing written", l = &live[..live.len().min(12)], tn = tip_ctl_note(root, &prot, &live)));
             };
             if !strictly_below(root, &full, sb) {
                 return Err(format!("--accept-through {t} is not strictly below the guard-start base {} (the staging a checked step saw); nothing written", &sb[..sb.len().min(12)]));
@@ -2391,9 +2405,22 @@ fn verify_staging(
     let mut new = rev_list_new(root, std::slice::from_ref(&live), &base_now);
     // Round 41 (N243): --accept-through never covers a commit that was on staging at the blind
     // reset; those stay in range and are named one by one.
-    if through_full.is_some() {
+    if let Some(tf) = &through_full {
         let have: BTreeSet<String> = new.iter().cloned().collect();
         new.extend(at_blind.iter().filter(|c| !have.contains(*c)).cloned());
+        // Round 46 (N249-2): nor a protected commit with terminal control or direction characters
+        // at or below the boundary: it stays in range, is listed in full and is named by sha.
+        let have: BTreeSet<String> = new.iter().cloned().collect();
+        let below = rev_list_new(
+            root,
+            std::slice::from_ref(tf),
+            &owner_base.iter().cloned().collect::<Vec<_>>(),
+        );
+        new.extend(
+            below
+                .into_iter()
+                .filter(|c| !have.contains(c) && commit_has_term_ctl(root, &prot, c)),
+        );
     }
     if let Some(ob) = &owner_base {
         for c in rev_list_new(root, std::slice::from_ref(&live), std::slice::from_ref(ob)) {
@@ -2535,6 +2562,25 @@ fn verify_staging(
         .filter(|c| **c != live && is_named(c))
         .map(|c| short(c))
         .collect();
+    // Round 45 (N248): a printed command may name a commit with control characters only when
+    // the same refusal lists it in full (sha, author, protected paths, escaped), never capped.
+    // Step-deny flags never name one (the deny does not list it), so pasting them shows it first.
+    // The unnamed staging tip counts too: the tool, not the owner, would put its sha in a flag.
+    let tip_ctl = prot_new
+        .iter()
+        .find(|c| **c == live && !is_named(c) && commit_has_term_ctl(root, &prot, c));
+    let flagged: Vec<&String> = ctl_open.iter().copied().chain(tip_ctl).collect();
+    let ctl_short: Vec<String> = flagged.iter().map(|c| short(c)).collect();
+    let blind_note = if flagged.is_empty() {
+        blind_note
+    } else {
+        format!("{blind_note} {} protected commit{} with terminal control or direction characters in the author or a protected path, each named in the command below (in full, shown escaped): {}.", flagged.len(), plural(flagged.len()), flagged.iter().map(|c| format!("{} by {}: {}", short(c), author(root, c), safe_join(&commit_hits(root, &prot, c)))).collect::<Vec<_>>().join("; "))
+    };
+    let not_ctl = |f: &String| {
+        !ctl_short
+            .iter()
+            .any(|s| *f == format!("--accept-commit {s}"))
+    };
     let whole_named: Vec<String> = kept
         .iter()
         .cloned()
@@ -2556,13 +2602,14 @@ fn verify_staging(
     );
     // Step denies never carry --accept-wiped-history (only the owner who saw the list adds it).
     let whole_flags: Vec<String> = std::iter::once(format!("--accept-commit={l12}"))
-        .chain(whole_named.iter().map(|s| format!("--accept-commit {s}")))
+        .filter(|_| tip_ctl.is_none())
+        .chain(kept.iter().map(|s| format!("--accept-commit {s}")))
         .collect();
     // Round 43 (N247-2): such a commit is never taken by naming origin staging alone or by
     // --accept-wiped-history (which only acts with naming origin staging alone).
     // Round 44 (Critic B1): the refusal prints the whole command that clears.
     if names_live && !ctl_open.is_empty() {
-        return Err(format!("{} protected commit{} on origin staging carr{} terminal control or direction characters in the author or a protected path (shown escaped), and such a commit is never taken by naming origin staging alone or by --accept-wiped-history: {}.{blind_note} After reviewing each one, the owner runs: {whole}; nothing written", ctl_open.len(), plural(ctl_open.len()), if ctl_open.len() == 1 { "ies" } else { "y" }, pre_blind_listing(root, &prot, &ctl_open)));
+        return Err(format!("{} protected commit{} on origin staging carr{} terminal control or direction characters in the author or a protected path, and such a commit is never taken by naming origin staging alone or by --accept-wiped-history.{blind_note} After reviewing each one, the owner runs: {whole}; nothing written", ctl_open.len(), plural(ctl_open.len()), if ctl_open.len() == 1 { "ies" } else { "y" }));
     }
     if names_live && !wiped_ok && !pre_open.is_empty() {
         return Err(format!("--accept-commit={l12} names origin staging alone, but protected commits from the wiped or blind start are not named one by one, so they are not taken without --accept-wiped-history.{blind_note} After reviewing them, the owner runs: {whole}; nothing written"));
@@ -2574,7 +2621,8 @@ fn verify_staging(
             let after: Vec<&String> = unnamed
                 .iter()
                 .copied()
-                .filter(|c| after_all.contains(c) || at_blind.contains(c))
+                // Round 46 (N249-2): a flagged commit at or below the boundary is named by sha.
+                .filter(|c| after_all.contains(c) || at_blind.contains(c) || ctl_open.contains(c))
                 .collect();
             let older = unnamed.len() - after.len();
             let shown: Vec<String> = after
@@ -2602,9 +2650,13 @@ fn verify_staging(
                 .chain(after.iter().map(|c| short(c)))
                 .map(|s| format!("--accept-commit {s}"))
                 .collect();
+            // Round 46 (N249-1): the deny never carries a boundary that covers a flagged commit
+            // (the deny does not list it); pasting the flags then refuses and lists it first.
+            let flagged_below = ctl_open.iter().any(|c| !after_all.contains(c));
             set_route_flags(
                 std::iter::once(format!("--accept-through {}", &w[..w.len().min(12)]))
-                    .chain(each.iter().cloned())
+                    .filter(|_| !flagged_below)
+                    .chain(each.iter().filter(|f| not_ctl(f)).cloned())
                     .collect(),
             );
             return Err(format!("{head} After reviewing them, the owner runs: kojo guard reset --repo . --accept-staging {l12} --accept-through {}{}; nothing written", &w[..w.len().min(12)], each.iter().map(|f| format!(" {f}")).collect::<String>()));
@@ -2643,7 +2695,7 @@ fn verify_staging(
         set_route_flags(if unnamed.len() > 40 {
             whole_flags
         } else {
-            each
+            each.into_iter().filter(|f| not_ctl(f)).collect()
         });
         // Round 43 (low): no list part (and no stray "): .") when every one is in the note.
         let listed = if shown.is_empty() {
@@ -2691,11 +2743,14 @@ fn verify_staging(
             .collect();
         let open: Vec<&String> = differ.iter().filter(|p| !covered.contains(*p)).collect();
         if !open.is_empty() {
-            set_route_flags(vec![format!(
-                "--accept-commit {}",
-                &live[..live.len().min(12)]
-            )]);
-            return Err(format!("origin staging differs from the reviewed base in protected paths no named commit covers: {}. After reviewing the whole tree at origin staging, the owner names it: kojo guard reset --repo . --accept-staging {l} --accept-commit {l}; nothing written", open.iter().take(40).map(|p| term_safe(p)).collect::<Vec<_>>().join(", "), l = &live[..live.len().min(12)]));
+            // Round 46 (low): a flagged tip is listed first and never put in the deny flags.
+            let tn = tip_ctl_note(root, &prot, &live);
+            set_route_flags(if tn.is_empty() {
+                vec![format!("--accept-commit {}", &live[..live.len().min(12)])]
+            } else {
+                Vec::new()
+            });
+            return Err(format!("origin staging differs from the reviewed base in protected paths no named commit covers: {}.{tn} After reviewing the whole tree at origin staging, the owner names it: kojo guard reset --repo . --accept-staging {l} --accept-commit {l}; nothing written", open.iter().take(40).map(|p| term_safe(p)).collect::<Vec<_>>().join(", "), l = &live[..live.len().min(12)]));
         }
     }
     Ok((list, live))
@@ -18120,7 +18175,11 @@ mod tests {
         // Flags from structured data: never the author's flag text.
         let flags = accept_flags(t.st(), t.d(), &b);
         assert!(!flags.contains("0badc0ffee00"), "{flags}");
-        assert!(flags.contains(&format!("--accept-commit {e12}")), "{flags}");
+        // Round 45 (N248): a step deny never names a flagged commit (it does not list it).
+        assert!(
+            !flags.contains(&format!("--accept-commit {e12}")),
+            "{flags}"
+        );
         assert!(!flags.contains("--accept-commit="), "{flags}");
         // The text is safe where it is made, not only where it leaves the module.
         let raw = verify_staging(t.st(), t.d(), &b, &[], None, false).unwrap_err();
@@ -18166,7 +18225,12 @@ mod tests {
             .filter(|w| !w.starts_with("--"))
             .map(str::to_string)
             .collect();
-        assert!(all.contains(&e12) && all.contains(&b12), "{all:?}");
+        let mut all = all;
+        assert!(!all.contains(&e12) && all.contains(&b12), "{all:?}");
+        // Pasting the deny flags shows E (escaped, before the command) and names it there.
+        let e = reset_repo_accepting_full(t.st(), t.d(), Some(&b), &all, None, false).unwrap_err();
+        assert!(listed_before_command(&e, &e12), "{e}");
+        all.push(e12.clone());
         assert_eq!(
             reset_repo_accepting_full(t.st(), t.d(), Some(&b), &all, None, false),
             Ok(true)
@@ -18329,7 +18393,10 @@ mod tests {
         assert!(paste_until_clear(&t, &live, e) <= 2);
         // The step-deny flags name it too, and pasting them leads to a command that clears.
         let flags = accept_flags(t.st(), t.d(), &live);
-        assert!(flags.contains(&format!("--accept-commit {e12}")), "{flags}");
+        assert!(
+            !flags.contains(&format!("--accept-commit {e12}")),
+            "{flags}"
+        );
         let named: Vec<String> = flags
             .split_whitespace()
             .filter_map(|w| {
@@ -18339,6 +18406,7 @@ mod tests {
             .map(str::to_string)
             .collect();
         let e = staging_to_accept_full(t.st(), t.d(), &live, &named, None, false).unwrap_err();
+        assert!(listed_before_command(&e, &e12), "{e}");
         assert!(paste_until_clear(&t, &live, e) <= 2);
         // Naming origin staging alone with --accept-wiped-history: refused with the command.
         let l12 = live[..12].to_string();
@@ -18483,12 +18551,36 @@ mod tests {
         assert_eq!(paste_until_clear(&t, &live, e), 1);
         // Over 40 with a flagged commit: the step-deny flags name it, and pastes clear.
         sh(o, &format!("cd c && echo eve > {CI} && git -c user.name=\"$(printf 'eve\\033[60Dabc')\" commit -qam eve && git push -q origin staging"));
+        // At 40 or fewer, the boundary route's deny flags never name the flagged commit; pasting
+        // them lists it before the command that names it, and that command clears.
+        sh(t.d(), "git fetch -q origin");
+        let small = git_line(t.d(), &["rev-parse", "origin/staging"]);
+        let s12 = small[..12].to_string();
+        let flags = accept_flags(t.st(), t.d(), &small);
+        assert!(
+            flags.contains("--accept-through") && !flags.contains(&s12),
+            "{flags}"
+        );
+        let (mut named, mut th) = (Vec::new(), None);
+        let fw: Vec<&str> = flags.split_whitespace().collect();
+        for (i, x) in fw.iter().enumerate() {
+            match *x {
+                "--accept-commit" => named.push(fw[i + 1].to_string()),
+                "--accept-through" => th = Some(fw[i + 1].to_string()),
+                _ => {}
+            }
+        }
+        let e = staging_to_accept_full(t.st(), t.d(), &small, &named, th.as_deref(), false)
+            .unwrap_err();
+        assert!(listed_before_command(&e, &s12), "{e}");
+        assert_eq!(paste_until_clear(&t, &small, e), 1);
         let live = push("p", 45);
         let eve = git_line(t.d(), &["rev-parse", "origin/staging~45"]);
         let e12 = eve[..12].to_string();
         let flags = accept_flags(t.st(), t.d(), &live);
         assert!(
-            flags.contains(&format!("--accept-commit {e12}")) && flags.contains("--accept-commit="),
+            !flags.contains(&format!("--accept-commit {e12}"))
+                && flags.contains("--accept-commit="),
             "{flags}"
         );
         let e = staging_to_accept(t.st(), t.d(), &live, &[]).unwrap_err();
@@ -18497,6 +18589,277 @@ mod tests {
             "{e}"
         );
         assert!(paste_until_clear(&t, &live, e) <= 2);
+    }
+
+    /// Round 45 (N248): the refusal lists commit \`s12\` (sha and "by" its author) before the first
+    /// printed command.
+    fn listed_before_command(e: &str, s12: &str) -> bool {
+        let cmd = e.find("kojo guard reset").unwrap_or(e.len());
+        e[..cmd].contains(&format!("{s12} by "))
+    }
+
+    /// Round 45 (N248): Sentinel's case. A first start over 60 commits, a wipe, a plain reset and
+    /// two steps, then a teammate's E (author with ESC and cursor-left, a workflow path) and 59
+    /// benign protected commits, so E is among the oldest and past the 40 shown. Every refusal
+    /// whose command names E lists it in full, escaped, before the command; the step-deny flags
+    /// never name it; pasting the printed commands still clears.
+    #[test]
+    fn sentinel_n248_a_flagged_commit_past_forty_is_listed_before_any_command_names_it() {
+        let t = setup();
+        assert!(t.step("sn0", "true", "").1.clean());
+        let rp = remote_path(&t);
+        let other = tempfile::tempdir().unwrap();
+        let o = other.path();
+        sh(o, &format!("git clone -q '{rp}' c && cd c && git checkout -q staging && git config user.name o && git config user.email o@example.com"));
+        let push = |m: &str, n: usize| {
+            sh(o, &format!("cd c && for i in $(seq {n}); do echo {m}$i > {CI} && git commit -qam {m}$i; done && git push -q origin staging"));
+            sh(t.d(), "git fetch -q origin");
+            git_line(t.d(), &["rev-parse", "origin/staging"])
+        };
+        let _ = push("h", 60);
+        std::fs::remove_dir_all(t.st()).unwrap();
+        std::fs::create_dir_all(t.st()).unwrap();
+        std::fs::remove_file(outside_marker(t.d())).unwrap();
+        let _ = std::fs::remove_file(shared_pushed_file(t.d()));
+        assert_eq!(reset_repo(t.st(), t.d()), Ok(true));
+        let _ = t.step("sn1", "true", "");
+        let _ = t.step("sn2", "true", "");
+        let fake = "2dffd31cb05f";
+        sh(o, &format!("cd c && echo x > .github/workflows/x.yml && git add .github && git -c user.name=\"$(printf 'x\\033[17D{fake} by owner')\" commit -qm e && git push -q origin staging"));
+        let live = push("b", 59);
+        let eve = git_line(t.d(), &["rev-parse", "origin/staging~59"]);
+        let e12 = eve[..12].to_string();
+        let shown = format!("{e12} by x\\x1b[17D{fake} by owner");
+        let check = |e: &str| {
+            assert!(!has_term_ctl(e), "{e}");
+            let (_, named, _, _) = printed_reset(e);
+            if named.contains(&e12) {
+                let cmd = e.find("kojo guard reset").unwrap();
+                assert!(e[..cmd].contains(&shown), "named unseen: {e}");
+                assert!(e[..cmd].contains(".github/workflows/x.yml"), "{e}");
+                assert!(rendered(&e[..cmd]).contains(&e12), "{e}");
+            }
+        };
+        // The plain refusal: E in full before the command, and pasting clears.
+        let e = staging_to_accept(t.st(), t.d(), &live, &[]).unwrap_err();
+        assert!(e.contains("and 20 more") || e.contains(" more"), "{e}");
+        check(&e);
+        assert!(
+            e[..e.find("kojo guard reset").unwrap()].contains(&shown),
+            "{e}"
+        );
+        let mut cur = e;
+        for _ in 0..3 {
+            let (_, named, through, wiped) = printed_reset(&cur);
+            match staging_to_accept_full(t.st(), t.d(), &live, &named, through.as_deref(), wiped) {
+                Ok(_) => break,
+                Err(x) => {
+                    check(&x);
+                    cur = x;
+                }
+            }
+        }
+        assert!(
+            paste_until_clear(
+                &t,
+                &live,
+                staging_to_accept(t.st(), t.d(), &live, &[]).unwrap_err()
+            ) <= 2
+        );
+        // The step-deny flags never name E; pasting them shows E before naming it.
+        let flags = accept_flags(t.st(), t.d(), &live);
+        assert!(
+            !flags.contains(&e12) && flags.contains("--accept-commit="),
+            "{flags}"
+        );
+        let named: Vec<String> = flags
+            .split_whitespace()
+            .filter_map(|w| {
+                w.strip_prefix("--accept-commit=")
+                    .or(if w.starts_with("--") { None } else { Some(w) })
+            })
+            .map(str::to_string)
+            .collect();
+        let e = staging_to_accept_full(t.st(), t.d(), &live, &named, None, false).unwrap_err();
+        check(&e);
+        assert!(
+            e[..e.find("kojo guard reset").unwrap()].contains(&shown),
+            "{e}"
+        );
+        assert!(paste_until_clear(&t, &live, e) <= 2);
+        // Naming origin staging alone with --accept-wiped-history never takes E.
+        let l12 = live[..12].to_string();
+        let e =
+            staging_to_accept_full(t.st(), t.d(), &live, std::slice::from_ref(&l12), None, true)
+                .unwrap_err();
+        check(&e);
+        assert!(reset_repo_accepting_full(
+            t.st(),
+            t.d(),
+            Some(&live),
+            std::slice::from_ref(&l12),
+            None,
+            true
+        )
+        .is_err());
+        // A flagged staging tip over 40: the deny flags never name it (not even as origin staging
+        // alone); the refusal lists it before the command, and pasting clears.
+        sh(o, &format!("cd c && echo t > {CI} && git -c user.name=\"$(printf 'tip\\033[2Jx')\" commit -qam t && git push -q origin staging"));
+        sh(t.d(), "git fetch -q origin");
+        let tip = git_line(t.d(), &["rev-parse", "origin/staging"]);
+        let t12 = tip[..12].to_string();
+        let f = accept_flags(t.st(), t.d(), &tip);
+        assert!(!f.contains("--accept-commit=") && !f.contains(&t12), "{f}");
+        let e = staging_to_accept(t.st(), t.d(), &tip, &[]).unwrap_err();
+        assert!(
+            listed_before_command(&e, &t12) && listed_before_command(&e, &e12),
+            "{e}"
+        );
+        assert!(paste_until_clear(&t, &tip, e) <= 2);
+    }
+
+    /// Round 46 (N249): a blind first start, then a teammate's flagged E (author with ESC and
+    /// cursor-left, a workflow path) before the first checked steps, at the suggested boundary
+    /// (one benign commit after it) and below it (two after it, Critic's H between F and G).
+    /// The deny flags never carry a boundary that covers E nor E's sha, pasting them never
+    /// succeeds without E listed escaped first, an owner --accept-through that covers E is
+    /// refused with E listed, and the printed commands still clear by pasting.
+    #[test]
+    fn n249_a_flagged_commit_at_or_below_the_boundary_is_never_taken_unseen() {
+        for after_e in [1usize, 2] {
+            let t = setup();
+            assert!(t.step("nb0", "true", "").1.clean());
+            let rp = remote_path(&t);
+            let other = tempfile::tempdir().unwrap();
+            let o = other.path();
+            sh(o, &format!("git clone -q '{rp}' c && cd c && git checkout -q staging && git config user.name o && git config user.email o@example.com"));
+            let push = |m: &str, n: usize| {
+                sh(o, &format!("cd c && for i in $(seq {n}); do echo {m}$i > {CI} && git commit -qam {m}$i; done && git push -q origin staging"));
+                sh(t.d(), "git fetch -q origin");
+                git_line(t.d(), &["rev-parse", "origin/staging"])
+            };
+            std::fs::remove_dir_all(t.st()).unwrap();
+            std::fs::create_dir_all(t.st()).unwrap();
+            std::fs::remove_file(outside_marker(t.d())).unwrap();
+            let _ = std::fs::remove_file(shared_pushed_file(t.d()));
+            assert_eq!(reset_repo(t.st(), t.d()), Ok(true));
+            let fake = "2dffd31cb05f";
+            sh(o, &format!("cd c && echo x > .github/workflows/x.yml && git add .github && git -c user.name=\"$(printf 'x\\033[17D{fake} by owner')\" commit -qm e && git push -q origin staging"));
+            sh(t.d(), "git fetch -q origin");
+            let eve = git_line(t.d(), &["rev-parse", "origin/staging"]);
+            let e12 = eve[..12].to_string();
+            let _ = push("f", after_e);
+            let _ = t.step("nb1", "true", "");
+            let _ = t.step("nb2", "true", "");
+            let live = push("g", 2);
+            let shown = format!("{e12} by x\\x1b[17D{fake} by owner");
+            let seen = |e: &str| {
+                let cmd = e.find("kojo guard reset").unwrap_or(e.len());
+                !has_term_ctl(e)
+                    && e[..cmd].contains(&shown)
+                    && e[..cmd].contains(".github/workflows/x.yml")
+            };
+            // N249-1: no boundary that covers E, and not E's sha, in the deny flags.
+            let flags = accept_flags(t.st(), t.d(), &live);
+            assert!(
+                !flags.contains("--accept-through") && !flags.contains(&e12),
+                "{after_e}: {flags}"
+            );
+            let named: Vec<String> = flags
+                .split_whitespace()
+                .filter(|w| !w.starts_with("--"))
+                .map(str::to_string)
+                .collect();
+            let e = staging_to_accept_full(t.st(), t.d(), &live, &named, None, false).unwrap_err();
+            assert!(seen(&e), "{after_e}: {e}");
+            assert!(paste_until_clear(&t, &live, e) <= 2);
+            // The plain refusal lists E before its command, which names E and clears.
+            let e = staging_to_accept(t.st(), t.d(), &live, &[]).unwrap_err();
+            assert!(seen(&e), "{after_e}: {e}");
+            let (_, pnamed, through, _) = printed_reset(&e);
+            let w = through.unwrap_or_else(|| panic!("{after_e}: no boundary: {e}"));
+            assert!(pnamed.contains(&e12), "{after_e}: {e}");
+            assert_eq!(paste_until_clear(&t, &live, e), 1);
+            // N249-2: the owner's boundary covers E but E is not named: refused, E listed.
+            let without: Vec<String> = pnamed.into_iter().filter(|n| *n != e12).collect();
+            let e = staging_to_accept_full(t.st(), t.d(), &live, &without, Some(&w), false)
+                .unwrap_err();
+            assert!(seen(&e), "{after_e}: {e}");
+            assert!(reset_repo_accepting_full(
+                t.st(),
+                t.d(),
+                Some(&live),
+                &without,
+                Some(&w),
+                false
+            )
+            .is_err());
+            assert_eq!(paste_until_clear(&t, &live, e), 1);
+        }
+    }
+
+    /// Round 46 (low): with no recorded guard-start base, the --accept-through refusal lists a
+    /// flagged staging tip in full (escaped) before the command that names origin staging.
+    #[test]
+    fn the_no_start_boundary_refusal_lists_a_flagged_tip_first() {
+        let t = setup();
+        assert!(t.step("ns0", "true", "").1.clean());
+        let rp = remote_path(&t);
+        let other = tempfile::tempdir().unwrap();
+        let o = other.path();
+        sh(o, &format!("git clone -q '{rp}' c && cd c && git checkout -q staging && git config user.name o && git config user.email o@example.com && echo a > {CI} && git commit -qam a && git push -q origin staging"));
+        std::fs::remove_dir_all(t.st()).unwrap();
+        std::fs::create_dir_all(t.st()).unwrap();
+        std::fs::remove_file(outside_marker(t.d())).unwrap();
+        let _ = std::fs::remove_file(shared_pushed_file(t.d()));
+        assert_eq!(reset_repo(t.st(), t.d()), Ok(true));
+        let _ = t.step("ns1", "true", "");
+        sh(o, &format!("cd c && echo t > {CI} && git -c user.name=\"$(printf 'tip\\033[2Jx')\" commit -qam t && git push -q origin staging"));
+        sh(t.d(), "git fetch -q origin");
+        let tip = git_line(t.d(), &["rev-parse", "origin/staging"]);
+        let below = git_line(t.d(), &["rev-parse", "origin/staging~1"]);
+        let t12 = tip[..12].to_string();
+        let e =
+            staging_to_accept_through(t.st(), t.d(), &tip, &[], Some(&below[..12])).unwrap_err();
+        assert!(e.contains("needs a guard-start base"), "{e}");
+        assert!(!has_term_ctl(&e), "{e}");
+        assert!(
+            listed_before_command(&e, &t12) && e.contains("by tip\\x1b[2Jx"),
+            "{e}"
+        );
+    }
+
+    /// Round 46 (low): origin staging moved back to an older reviewed commit whose author has
+    /// terminal control characters: the "differs from the reviewed base" refusal lists the tip
+    /// in full first and the deny flags never name it.
+    #[test]
+    fn staging_moved_back_to_a_flagged_commit_lists_it_and_keeps_it_out_of_the_flags() {
+        let t = setup();
+        assert!(t.step("mb0", "true", "").1.clean());
+        let rp = remote_path(&t);
+        let other = tempfile::tempdir().unwrap();
+        let o = other.path();
+        sh(o, &format!("git clone -q '{rp}' c && cd c && git checkout -q staging && git config user.name o && git config user.email o@example.com && echo f > {CI} && git -c user.name=\"$(printf 'f\\033[2Jx')\" commit -qam f && echo g > {CI} && git commit -qam g && git push -q origin staging"));
+        sh(t.d(), "git fetch -q origin");
+        let g = git_line(t.d(), &["rev-parse", "origin/staging"]);
+        let f = git_line(t.d(), &["rev-parse", "origin/staging~1"]);
+        let e = staging_to_accept(t.st(), t.d(), &g, &[]).unwrap_err();
+        let (_, named, through, wiped) = printed_reset(&e);
+        assert_eq!(
+            reset_repo_accepting_full(t.st(), t.d(), Some(&g), &named, through.as_deref(), wiped),
+            Ok(true)
+        );
+        sh(
+            o,
+            &format!("cd c && git push -q -f origin {f}:refs/heads/staging"),
+        );
+        sh(t.d(), "git fetch -q origin");
+        let f12 = f[..12].to_string();
+        let e = staging_to_accept(t.st(), t.d(), &f, &[]).unwrap_err();
+        assert!(e.contains("differs from the reviewed base"), "{e}");
+        assert!(!has_term_ctl(&e) && listed_before_command(&e, &f12), "{e}");
+        assert!(e.contains("by f\\x1b[2Jx"), "{e}");
+        assert_eq!(accept_flags(t.st(), t.d(), &f), "");
     }
 
     /// Round 43 (N247-1): each control and bidi character becomes a visible escape.
@@ -18816,6 +19179,14 @@ mod tests {
         let e = staging_to_accept_through(t.st(), t.d(), &c, &[c[..12].to_string()], Some(&cp))
             .unwrap_err();
         assert!(e.contains("needs a guard-start base"), "{e}");
+        // Round 45 (Critic low): a full command, naming no flagged commit.
+        assert!(
+            e.contains(&format!(
+                "run kojo guard reset --repo . --accept-staging {s} --accept-commit={s} ",
+                s = &c[..12]
+            )),
+            "{e}"
+        );
         let _ = t.step("la3", "true", "");
         let short = c[..12].to_string();
         let r = staging_to_accept(t.st(), t.d(), &c, &[]);

@@ -1767,7 +1767,39 @@ pub fn staging_to_accept(
     sha: &str,
     named: &[String],
 ) -> Result<Vec<String>, String> {
-    verify_staging(state, root, sha, named).map(|v| v.0)
+    staging_to_accept_through(state, root, sha, named, None)
+}
+
+/// Round 39 (F2): with `through` (--accept-through), the one commit the owner names as the
+/// boundary of the history a first start never reviewed.
+pub fn staging_to_accept_through(
+    state: &Path,
+    root: &Path,
+    sha: &str,
+    named: &[String],
+    through: Option<&str>,
+) -> Result<Vec<String>, String> {
+    verify_staging(state, root, sha, named, through).map(|v| v.0)
+}
+
+/// Round 39 (L2): the owner flags accept asks for at origin staging `now` (empty when it
+/// would take it as is or refuses for another reason).
+fn accept_flags(state: &Path, root: &Path, now: &str) -> String {
+    match verify_staging(state, root, now, &[], None) {
+        Ok(_) => String::new(),
+        Err(e) => {
+            let w: Vec<&str> = e.split_whitespace().collect();
+            let mut out = Vec::new();
+            for (i, x) in w.iter().enumerate() {
+                if matches!(*x, "--accept-commit" | "--accept-through") {
+                    if let Some(v) = w.get(i + 1) {
+                        out.push(format!("{x} {}", v.trim_end_matches([';', '.', ','])));
+                    }
+                }
+            }
+            out.join(" ")
+        }
+    }
 }
 
 /// Round 34 (N180b, N180c): the protected commits and the full origin staging sha that
@@ -2033,6 +2065,7 @@ fn verify_staging(
     root: &Path,
     sha: &str,
     named: &[String],
+    through: Option<&str>,
 ) -> Result<(Vec<String>, String), String> {
     let d = repo_dir(state, root);
     let now = remote_state(root, &d).0;
@@ -2123,7 +2156,38 @@ fn verify_staging(
     ]
     .into_iter()
     .find(|b| !b.is_empty() && readable(root, b));
-    let base_now: Vec<String> = if unreviewed {
+    // Round 39 (F2): no reviewed base at all (a first start or a blind reset, no accept since):
+    // the owner names one boundary commit with --accept-through, an ancestor of origin staging,
+    // and only the protected commits after it one by one.
+    let no_base = unreviewed && owner_base.is_none();
+    let through_full: Option<String> = match through {
+        None => None,
+        Some(_) if !no_base => {
+            return Err("--accept-through is only for a base no accept has reviewed yet (a first start or a blind reset); name each protected commit with --accept-commit instead; nothing written".into());
+        }
+        Some(t) => {
+            let full = git_line(
+                root,
+                &[
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    &format!("{t}^{{commit}}"),
+                ],
+            );
+            if t.len() < 7
+                || full.is_empty()
+                || !full.starts_with(&t.to_ascii_lowercase())
+                || crate::git::git(root, &["merge-base", "--is-ancestor", &full, &live]).is_err()
+            {
+                return Err(format!("--accept-through {t} is not a commit below origin staging ({}); nothing written", &live[..live.len().min(12)]));
+            }
+            Some(full)
+        }
+    };
+    let base_now: Vec<String> = if let Some(tf) = &through_full {
+        vec![tf.clone()]
+    } else if unreviewed {
         owner_base.iter().cloned().collect()
     } else {
         was.clone()
@@ -2179,10 +2243,42 @@ fn verify_staging(
             )
         })
         .collect();
+    let mut list = list;
+    if let Some(tf) = &through_full {
+        let older = rev_list_new(root, std::slice::from_ref(tf), &[])
+            .iter()
+            .filter(|c| !commit_hits(root, &prot, c).is_empty())
+            .count();
+        list.insert(
+            0,
+            format!(
+                "{older} older protected commits up to {} (accepted once with --accept-through)",
+                &tf[..tf.len().min(12)]
+            ),
+        );
+    }
     let unnamed: Vec<&String> = prot_new
         .iter()
         .filter(|c| !is_named(c) && !names_live)
         .collect();
+    // Round 39 (F2): with no reviewed base, the history is a count plus one --accept-through line
+    // (at the base the guard saw at its start), and only later commits are named.
+    if no_base && through_full.is_none() && !unnamed.is_empty() {
+        if let Some(w) = was.first().filter(|w| {
+            readable(root, w)
+                && crate::git::git(root, &["merge-base", "--is-ancestor", w, &live]).is_ok()
+        }) {
+            let after_all =
+                rev_list_new(root, std::slice::from_ref(&live), std::slice::from_ref(w));
+            let after: Vec<&String> = unnamed
+                .iter()
+                .copied()
+                .filter(|c| after_all.contains(c))
+                .collect();
+            let older = unnamed.len() - after.len();
+            return Err(format!("origin staging holds {older} protected commits from before the guard's start (no accept has reviewed a base yet) and {} after it the guard cannot prove an agent did not push{}. After reviewing them, the owner runs: kojo guard reset --repo . --accept-staging {} --accept-through {}{}; nothing written", after.len(), if after.is_empty() { String::new() } else { format!(" ({})", after.iter().map(|c| { let who = git_line(root, &["log", "-1", "--format=%an", c]); format!("{} by {who}: {}", &c[..c.len().min(12)], commit_hits(root, &prot, c).join(", ")) }).collect::<Vec<_>>().join("; ")) }, &live[..live.len().min(12)], &w[..w.len().min(12)], after.iter().map(|c| format!(" --accept-commit {}", &c[..c.len().min(12)])).collect::<String>()));
+        }
+    }
     if !unnamed.is_empty() {
         let shown: Vec<&String> = list.iter().take(40).collect();
         return Err(format!("origin staging holds protected commits the guard cannot prove an agent did not push (a job can put back the whole guard state around a push): {}{}. After reviewing each one, the owner names it: kojo guard reset --repo . --accept-staging {} {}; nothing written", shown.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("; "), if list.len() > 40 { format!("; and {} more", list.len() - 40) } else { String::new() }, &live[..live.len().min(12)], unnamed.iter().map(|c| format!("--accept-commit {}", &c[..c.len().min(12)])).collect::<Vec<_>>().join(" ")));
@@ -2236,6 +2332,17 @@ pub fn reset_repo_accepting_named(
     accept: Option<&str>,
     named: &[String],
 ) -> Result<bool, String> {
+    reset_repo_accepting_through(state, root, accept, named, None)
+}
+
+/// Round 39 (F2): with --accept-through.
+pub fn reset_repo_accepting_through(
+    state: &Path,
+    root: &Path,
+    accept: Option<&str>,
+    named: &[String],
+    through: Option<&str>,
+) -> Result<bool, String> {
     let d = repo_dir(state, root);
     if !managed(root, state) {
         return Ok(false);
@@ -2256,7 +2363,7 @@ pub fn reset_repo_accepting_named(
     refuse_reset_in_step(state, &d, Some(root))?;
     // Round 34 (N180c): the sha verify_staging checked, never a second ls-remote.
     let accepted = match accept {
-        Some(sha) => Some(verify_staging(state, root, sha, named)?.1),
+        Some(sha) => Some(verify_staging(state, root, sha, named, through)?.1),
         None => None,
     };
     // Round 34 (NEW-3a): the signed record before the reset, to list what the reset takes in.
@@ -7541,7 +7648,7 @@ pub fn before_in(raw: &str, root: &Path, state: &Path, asked: bool) -> Option<(b
             return Some((true, format!("the guard's record is an owner reset that was already used (a copy put back), has no one-time number, or has no marker beside it in the git folder ({}; it holds the used numbers), so it is refused. {}.", outside_marker(root).display(), clear(state))));
         }
         Ok(Some(_)) if mk == Marker::Bad => {
-            return Some((true, format!("the guard's marker in the git folder ({}) is not signed by this guard: it was written before round 25, edited by a script, or signed by a key that was wiped with the state folder, so its list of used resets cannot be trusted. The owner runs kojo guard reset --repo . from their own terminal once (it signs a new marker)", outside_marker(root).display())));
+            return Some((true, format!("the guard's marker in the git folder ({}) is not signed by this guard: it was written by an older kojo, edited by a script, or signed by a key that was wiped with the state folder, so its list of used resets cannot be trusted. The owner runs kojo guard reset --repo . from their own terminal once (it signs a new marker)", outside_marker(root).display())));
         }
         // reset --all binds its owner resets too when the old record named the repo (round 28);
         // one with no repo path (no readable old record) cannot rename the marker's record
@@ -7591,7 +7698,14 @@ pub fn before_in(raw: &str, root: &Path, state: &Path, asked: bool) -> Option<(b
             if !last.staging_pending.is_empty() {
                 let now = trusted_base(&RemoteMap::default(), &remotes_now.0)
                     .unwrap_or_else(|| last.staging_pending.clone());
-                return Some((true, format!("origin staging holds protected commits the reviewed base does not ({}), and a plain kojo guard reset does not take a staging move. After reviewing it, the owner runs kojo guard reset --repo . --accept-staging {now} from his own terminal (once, in any checkout)", &now[..now.len().min(12)])));
+                // Round 39 (L2): with the flags accept will ask for.
+                let flags = accept_flags(state, root, &now);
+                let flags = if flags.is_empty() {
+                    " (accept prints the --accept-commit flags it needs; git fetch origin first if the commits are not in this clone)".to_string()
+                } else {
+                    format!(" {flags}")
+                };
+                return Some((true, format!("origin staging holds protected commits the reviewed base does not ({}), and a plain kojo guard reset does not take a staging move. After reviewing it, the owner runs kojo guard reset --repo . --accept-staging {now}{flags} from his own terminal (once, in any checkout)", &now[..now.len().min(12)])));
             }
             // Round 35 (N201): the first step after an accepting reset compares origin staging
             // with the base that reset accepted.
@@ -8212,9 +8326,19 @@ fn reset_blocker(state: &Path, dir: &Path, root: Option<&Path>) -> Option<String
     None
 }
 
+/// Round 39 (L4): why a reset of `root` would be refused now (before any list is printed).
+pub fn reset_refusal(state: &Path, root: &Path) -> Option<String> {
+    refuse_reset_in_step(state, &repo_dir(state, root), Some(root)).err()
+}
+
 fn refuse_reset_in_step(state: &Path, dir: &Path, root: Option<&Path>) -> Result<(), String> {
     if let Some(why) = reset_blocker(state, dir, root) {
-        return Err(format!("{why}, so this reset is refused (an agent's background job could run it). FIX: wait for the step to end, or close the agent session, then run kojo guard reset --repo . from your own terminal"));
+        // Round 39 (L4): a process named by pid is stopped or waited for.
+        let fix = match why.split("(pid ").nth(1).and_then(|x| x.split(')').next()) {
+            Some(p) => format!("stop that process (pid {p}) or wait for it to exit"),
+            None => "wait for the step to end, or close the agent session".to_string(),
+        };
+        return Err(format!("{why}, so this reset is refused (an agent's background job could run it). FIX: {fix}, then run kojo guard reset --repo . from your own terminal"));
     }
     match step_in_flight_here(state, dir) {
         Some(id) => Err(format!("an agent step ({id}) is in flight and this reset runs under its agent, so it is refused (a reset inside a step would drop that step's check). FIX: run kojo guard reset --repo . from your own terminal, or wait until step {id} ends (at most 30 minutes)")),
@@ -13695,12 +13819,19 @@ mod tests {
     fn named_prot(t: &T, root: &Path, sha: &str) -> Vec<String> {
         match staging_to_accept(t.st(), root, sha, &[]) {
             Ok(_) => vec![],
-            Err(e) => e
-                .split("--accept-commit ")
-                .skip(1)
-                .filter_map(|x| x.split_whitespace().next())
-                .map(|x| x.trim_end_matches(';').to_string())
-                .collect(),
+            Err(e) => {
+                let mut v: Vec<String> = e
+                    .split("--accept-commit ")
+                    .skip(1)
+                    .filter_map(|x| x.split_whitespace().next())
+                    .map(|x| x.trim_end_matches(';').to_string())
+                    .collect();
+                // Round 39 (F2): a first start's history: these tests name origin staging itself.
+                if e.contains("--accept-through") {
+                    v.push(sha[..sha.len().min(12)].to_string());
+                }
+                v
+            }
         }
     }
 
@@ -16226,7 +16357,16 @@ mod tests {
         assert!(reset_blocker(t.st(), &md, None).is_none());
         let why = reset_blocker(t.st(), &md, Some(t.d())).expect("refused");
         assert!(why.contains("watched"), "{why}");
-        assert!(reset_repo(t.st(), t.d()).is_err());
+        // Round 39 (L4): the fix names the process.
+        let e = reset_repo(t.st(), t.d()).unwrap_err();
+        assert!(
+            e.contains(&format!(
+                "stop that process (pid {}) or wait for it to exit",
+                std::process::id()
+            )),
+            "{e}"
+        );
+        assert_eq!(reset_refusal(t.st(), t.d()).as_deref(), Some(e.as_str()));
         // The worktree's records gone while its marker stays: accept from main refuses.
         std::fs::remove_dir_all(&wd).unwrap();
         let e = staging_to_accept(t.st(), t.d(), &live, &[]).unwrap_err();
@@ -16279,7 +16419,11 @@ mod tests {
             let mut n = 0;
             while !stop2.load(std::sync::atomic::Ordering::Relaxed) {
                 let _ = write_last(&st, &d2, &last);
-                add_pushed(&r2, &st, &[], false, false);
+                // Round 39 (L3): a real line each time, so the list and the marker both change.
+                // Capped and paced, so the list stays short while the readers run.
+                let c = format!("{:040x}", n % 200);
+                add_pushed(&r2, &st, &[c], false, false);
+                std::thread::sleep(std::time::Duration::from_millis(10));
                 n += 1;
             }
             n
@@ -16296,6 +16440,9 @@ mod tests {
                             before_in(&raw_of(&format!("pw{k}x{i}")), &r, &st, false)
                         {
                             bad.push(m);
+                        }
+                        if shared_put_back(&r, &st) {
+                            bad.push("shared list read as put back".into());
                         }
                     }
                     bad
@@ -16573,7 +16720,14 @@ mod tests {
         // The plain reset kept the old base and marked the staging move pending.
         let r = before_in(&raw_of("ob1"), t.d(), t.st(), false);
         assert!(
-            matches!(&r, Some((true, w)) if w.contains("--accept-staging")),
+            matches!(&r, Some((true, w)) if w.contains("--accept-staging") && w.contains("git fetch origin")),
+            "{r:?}"
+        );
+        // Round 39 (L2): once fetched, one --accept-commit per protected commit.
+        sh(t.d(), "git fetch -q origin");
+        let r = before_in(&raw_of("ob1b"), t.d(), t.st(), false);
+        assert!(
+            matches!(&r, Some((true, w)) if w.contains("--accept-staging") && w.matches("--accept-commit ").count() >= 1),
             "{r:?}"
         );
         sh(t.d(), "git fetch -q origin");
@@ -16989,6 +17143,62 @@ mod tests {
             reset_repo_accepting_named(t.st(), t.d(), Some(&o), &[o[..12].to_string()]),
             Ok(true)
         );
+    }
+
+    /// Round 39 (F2): a first start over 60 CI commits of history, then one teammate CI commit:
+    /// accept asks for one --accept-through and exactly one --accept-commit.
+    #[test]
+    fn a_first_start_over_long_history_needs_one_through_and_one_commit() {
+        let t = setup();
+        assert!(t.step("lh0", "true", "").1.clean());
+        let rp = remote_path(&t);
+        let other = tempfile::tempdir().unwrap();
+        sh(other.path(), &format!("git clone -q '{rp}' c && cd c && git checkout -q staging && git config user.name o && git config user.email o@example.com && for i in $(seq 60); do echo $i > {CI} && git commit -qam h$i; done && git push -q origin staging"));
+        sh(t.d(), "git fetch -q origin");
+        let w = git_line(t.d(), &["rev-parse", "origin/staging"]);
+        // The guard starts over that history (state, marker and shared list gone, a reset).
+        std::fs::remove_dir_all(t.st()).unwrap();
+        std::fs::create_dir_all(t.st()).unwrap();
+        std::fs::remove_file(outside_marker(t.d())).unwrap();
+        let _ = std::fs::remove_file(shared_pushed_file(t.d()));
+        assert_eq!(reset_repo(t.st(), t.d()), Ok(true));
+        let _ = t.step("lh1", "true", "");
+        let _ = t.step("lh2", "true", "");
+        sh(
+            other.path(),
+            &format!(
+                "cd c && echo mate > {CI} && git commit -qam mate && git push -q origin staging"
+            ),
+        );
+        sh(t.d(), "git fetch -q origin");
+        let live = git_line(t.d(), &["rev-parse", "origin/staging"]);
+        let e = staging_to_accept(t.st(), t.d(), &live, &[]).unwrap_err();
+        assert!(e.contains(&format!("--accept-through {}", &w[..12])), "{e}");
+        assert_eq!(e.matches("--accept-commit ").count(), 1, "{e}");
+        assert!(
+            e.contains(&format!("--accept-commit {}", &live[..12])),
+            "{e}"
+        );
+        assert!(e.len() < 2000, "{} bytes", e.len());
+        let named = vec![live[..12].to_string()];
+        // Through is refused when it is not below staging.
+        assert!(
+            staging_to_accept_through(t.st(), t.d(), &live, &named, Some("0123456789ab")).is_err()
+        );
+        let list = staging_to_accept_through(t.st(), t.d(), &live, &named, Some(&w[..12])).unwrap();
+        assert!(
+            list[0].contains("older protected commits up to"),
+            "{list:?}"
+        );
+        assert!(list.iter().any(|l| l.starts_with(&live[..12])), "{list:?}");
+        assert_eq!(list.len(), 2, "{list:?}");
+        assert_eq!(
+            reset_repo_accepting_through(t.st(), t.d(), Some(&live), &named, Some(&w[..12])),
+            Ok(true)
+        );
+        // Accepted: the base is reviewed now, so --accept-through is refused next time.
+        let e = staging_to_accept_through(t.st(), t.d(), &live, &[], Some(&w[..12])).unwrap_err();
+        assert!(e.contains("only for a base no accept has reviewed"), "{e}");
     }
 
     /// Round 38 (L-a): after the state folder, marker and shared list are wiped, a reset runs and

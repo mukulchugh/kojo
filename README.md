@@ -244,10 +244,13 @@ Desk -> Spec -> Maker -> Critic (+ Sentinel on flags) -> Witness -> Merge packet
 - **Put-back copies (N231).** The signed main marker also names the shared list's file id (`shared` line, written under the main lock with the list). Accept and every step refuse a list that is not the copy the guard last wrote, and accept refuses when any checkout's signed marker and record do not match each other. A rollback that keeps every file id needs the held signing-key work.
 - **Pushed lines (N232).** `pushed` lines count only from a signed marker. A reset keeps an unsigned line only when a signed list also has it, and prints the dropped ones.
 - **Leftover jobs (N223F).** Reset and accept are refused while a process an earlier step left running is alive, or when the reset runs under one.
-- **Unrelated processes (U2).** A watched process refuses a reset only when its folder, an open file or a variable ties it to this repo or its git folder; the next step still asks about the rest.
+- **Unrelated processes.** A watched process refuses a reset only when its folder, an open file or a variable ties it to this repo or its git folder. The next step is allowed for the rest, not asked (a follow-up card may add an ask).
 - **Lock test (N194).** The parallel test now rewrites the marker and the shared list too, with two readers at once, and fails on any deny.
 
 ## Round 39 changes
 
 - **Merges (N238).** A merge's protected paths are read against every parent (`diff-tree -m`), so a merge whose other parent is an old commit that brings back a deleted workflow is listed and must be named.
 - **Tree check (N238).** Accept also compares the reviewed base with origin staging over protected paths. Each differing path must be covered by a named commit, or the owner names origin staging itself (`--accept-commit <staging sha>`) after reviewing its whole tree. Accept never returns an empty list while staging differs.
+- **First start over history (F2).** With no reviewed base yet (a first start or a blind reset, no accept since), accept prints the older protected commits as a count plus one `--accept-through <sha>` line (the staging commit the guard saw at its start). Only later protected commits need `--accept-commit`. The through commit must be below origin staging, and the tree check runs from it.
+- **Step deny (L2).** The deny after a plain reset prints the `--accept-commit` flags accept will ask for, once the commits are fetched.
+- **Reset refusals (L4).** A refusal naming a process says "stop that process (pid N) or wait for it to exit", and the CLI checks it before printing any commit list.

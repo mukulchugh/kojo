@@ -47,6 +47,14 @@ enum GuardAction {
             requires = "accept_staging"
         )]
         accept_commit: Vec<String>,
+        /// With no reviewed base yet (a first start), the one commit below origin staging up to
+        /// which the owner reviewed the history; only later protected commits need --accept-commit.
+        #[arg(
+            long = "accept-through",
+            value_name = "SHA",
+            requires = "accept_staging"
+        )]
+        accept_through: Option<String>,
     },
 }
 
@@ -539,6 +547,7 @@ fn run_guard_reset(
     all: bool,
     accept: Option<&str>,
     named: &[String],
+    through: Option<&str>,
 ) -> i32 {
     use std::io::IsTerminal;
     // Round 33 (N160): setsid, nohup and script keep the agent's variables.
@@ -571,8 +580,13 @@ fn run_guard_reset(
         return 1;
     };
     let state = kojo_core::post_guard::state_root();
+    // Round 39 (L4): a reset that would be refused says so before any commit list.
+    if let Some(why) = kojo_core::post_guard::reset_refusal(&state, &root) {
+        eprintln!("kojo guard reset: {why}");
+        return 1;
+    }
     if let Some(sha) = accept {
-        match kojo_core::post_guard::staging_to_accept(&state, &root, sha, named) {
+        match kojo_core::post_guard::staging_to_accept_through(&state, &root, sha, named, through) {
             Ok(list) if list.is_empty() => {
                 println!("kojo guard reset --accept-staging: origin staging at {sha} holds no protected commits beyond the last recorded base")
             }
@@ -596,7 +610,8 @@ fn run_guard_reset(
             println!("  {p}");
         }
     }
-    match kojo_core::post_guard::reset_repo_accepting_named(&state, &root, accept, named) {
+    match kojo_core::post_guard::reset_repo_accepting_through(&state, &root, accept, named, through)
+    {
         Ok(true) => {
             println!("kojo guard reset: cleared (or, in a newly wired repo, started) the guard's record for {}. The next step runs and records the state it finds", root.display());
             0
@@ -1025,9 +1040,16 @@ fn main() {
                     all,
                     accept_staging,
                     accept_commit,
+                    accept_through,
                 }),
             ..
-        } => run_guard_reset(&repo, all, accept_staging.as_deref(), &accept_commit),
+        } => run_guard_reset(
+            &repo,
+            all,
+            accept_staging.as_deref(),
+            &accept_commit,
+            accept_through.as_deref(),
+        ),
         Cmd::Guard {
             verify,
             post,

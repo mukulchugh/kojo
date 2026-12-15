@@ -17825,6 +17825,8 @@ mod tests {
                 matches!(&r, Err(m) if m.contains(&format!("--accept-commit {e12}"))),
                 "{r:?}"
             );
+            // Round 42 (Low): a boundary that covers no protected commit adds no "0 older" line.
+            assert!(matches!(&r, Err(m) if !m.contains("0 older")), "{r:?}");
             assert!(
                 reset_repo_accepting_through(t.st(), t.d(), Some(&b), &[], Some(&th[..12]))
                     .is_err()
@@ -17881,8 +17883,11 @@ mod tests {
         let _ = t.step("hx3", "true", "");
         let (e12, b12) = (e0[..12].to_string(), b[..12].to_string());
         let e = staging_to_accept(t.st(), t.d(), &b, &[]).unwrap_err();
-        assert!(!e.contains(" more;") && !e.contains("and 3 more"), "{e}");
+        assert!(!e.contains(" more;") && !e.contains(" more."), "{e}");
         assert!(e.contains(&e12) && e.contains(CI), "{e}");
+        // Over 40, grouped by path with every sha, each pre-wipe commit once.
+        assert!(e.contains(&format!("{CI} changed by ")), "{e}");
+        assert_eq!(e.matches(&e12).count(), 1, "{e}");
         assert!(
             e.contains("cannot tell an agent's push from the owner's"),
             "{e}"
@@ -17952,6 +17957,12 @@ mod tests {
             "{e}"
         );
         assert!(e.len() < 8000, "{} bytes", e.len());
+        // Each commit from before the start is shown once (in the full note, not again above).
+        let last: Snapshot = read_signed(t.st(), &repo_dir(t.st(), t.d()).join("last.json"))
+            .unwrap()
+            .unwrap();
+        let bb = last.blind_base[..12].to_string();
+        assert_eq!(e.matches(&bb).count(), 1, "{e}");
     }
 
     /// Round 41 (N243): after a blind reset the printed accept flags work as printed: commits

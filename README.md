@@ -308,6 +308,13 @@ Or in Claude Code, from the marketplace: `/plugin marketplace add <owner>/kojo`,
 ### Round 43 changes
 
 - **Git text is shown escaped (N247).** Author names, protected paths and messages from git or hooks are printed with control and direction characters (C0, DEL, C1, U+202A to U+202E, U+2066 to U+2069) turned into visible escapes such as `\x1b` or `\u{202e}`, so an author name cannot move the cursor and paint a fake sha.
-- **Such a commit is always named on its own (N247).** A protected commit whose author or protected path holds one of those characters is never taken by naming origin staging alone or by `--accept-wiped-history`. The refusal lists it escaped, and the owner names its sha.
+- **Such a commit is always named on its own (N247).** A protected commit whose author or protected path holds one of those characters is never taken by naming origin staging alone or by `--accept-wiped-history`, except the staging tip the owner names by sha. The refusal lists it escaped, and the owner names its sha.
 - **Step-deny flags come from the guard's own data.** They are no longer read back from refusal text, so an author or path cannot add a flag. Up to 40 unnamed commits, each is named once (no second tip flag). Over 40, the deny names origin staging alone, which shows the full list first. This supersedes the Round 42 note on the deny form.
 - **Lows.** No stray `): .` when every unnamed commit is from before the start. The capped list says "and N more". A non-ASCII `\u` escape such as `\u2713` no longer asks (`\u00` still counts as a decoder). A first start is called a blind start.
+
+### Round 44 changes
+
+- **A command that clears (Critic B1).** When a protected commit other than the tip has control or direction characters, every refusal prints a full `kojo guard reset` command. The whole-tree command names origin staging, each such commit with `--accept-commit`, and `--accept-wiped-history` when other commits from before the start are still open. Commands keep the commits already named, so two refusals never alternate. Step-deny flags name the same commits.
+- **The staging tip (Sentinel L3).** The tip is taken when the owner names it by sha, even with control characters. Any refusal that offers `--accept-wiped-history` lists the tip escaped (sha, author, protected paths).
+- **No refused route offered (Sentinel L2).** A refusal never offers `--accept-commit=<staging> --accept-wiped-history` alone while a flagged commit is open; it prints the full command instead.
+- **Lows.** `\u{` (the JS code point escape) counts as a decoder. Zero-width characters (U+200B to U+200D, U+2060, U+FEFF) and the direction marks U+200E, U+200F and U+061C are escaped too.

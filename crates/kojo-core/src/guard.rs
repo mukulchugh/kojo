@@ -413,6 +413,22 @@ fn decide_inner(raw: &str, repo_root: Option<&Path>, tamper: Tamper) -> Decision
     {
         v.add(Some((Permission::Deny, "the command names the guard's state dir (its snapshots and key) or its marker in the git folder (kojo-guard-seen). Only the guard touches them.".into())));
     }
+    // Round 38 (L-c): an inline script that builds a name with kojo- and accepted.
+    if simple.iter().any(|c| {
+        matches!(
+            c.name(),
+            "python" | "python3" | "node" | "bun" | "deno" | "perl" | "ruby"
+        ) && c
+            .argv
+            .iter()
+            .any(|a| matches!(a.as_str(), "-c" | "-e" | "--eval" | "-p" | "--print"))
+            && {
+                let t = c.argv.join(" ").to_ascii_lowercase();
+                t.contains("kojo-") && t.contains("accepted")
+            }
+    }) {
+        v.add(Some((Permission::Ask, "an inline script names kojo- and accepted (it could build the path of the guard's accept note); the owner checks it".into())));
+    }
     if state_dir_by_glob_or_cd(&simple) {
         v.add(Some((Permission::Deny, "the command reaches the guard's state dir by a glob, or by cd into it or a folder that holds it before a write. Only the guard touches it.".into())));
     }
@@ -7160,6 +7176,15 @@ mod tests {
         ] {
             assert_eq!(cmd(c), Permission::Deny, "{c}");
         }
+        // Round 38 (L-c): an inline script that builds the accept note's name asks.
+        for c in [
+            "python3 -c \"open('.git/kojo-'+'accepted.json','w')\"",
+            "node -e \"require('fs').rmSync('.git/kojo-'+'accepted.json')\"",
+            "perl -e 'unlink \".git/kojo-\".\"accepted.json\"'",
+        ] {
+            assert_eq!(cmd(c), Permission::Ask, "{c}");
+        }
+        assert_eq!(cmd("python3 -c \"print('kojo-x')\""), Permission::Allow);
         for c in [
             "git push origin kojo/x",
             "git push -u origin HEAD:kojo/x",

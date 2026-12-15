@@ -39,6 +39,14 @@ enum GuardAction {
         /// the repo. Prints the protected commits it holds first. Owner only.
         #[arg(long, value_name = "SHA", conflicts_with = "all")]
         accept_staging: Option<String>,
+        /// Each protected commit on origin staging the owner reviewed and accepts (repeat it per
+        /// commit): the guard cannot prove an agent did not push one, so each is named.
+        #[arg(
+            long = "accept-commit",
+            value_name = "SHA",
+            requires = "accept_staging"
+        )]
+        accept_commit: Vec<String>,
     },
 }
 
@@ -526,7 +534,12 @@ fn run_check(a: CheckArgs) -> i32 {
     emit(&r, a.json)
 }
 
-fn run_guard_reset(repo: &std::path::Path, all: bool, accept: Option<&str>) -> i32 {
+fn run_guard_reset(
+    repo: &std::path::Path,
+    all: bool,
+    accept: Option<&str>,
+    named: &[String],
+) -> i32 {
     use std::io::IsTerminal;
     // Round 33 (N160): setsid, nohup and script keep the agent's variables.
     let agent = kojo_core::post_guard::agent_env_here();
@@ -559,7 +572,7 @@ fn run_guard_reset(repo: &std::path::Path, all: bool, accept: Option<&str>) -> i
     };
     let state = kojo_core::post_guard::state_root();
     if let Some(sha) = accept {
-        match kojo_core::post_guard::staging_to_accept(&state, &root, sha) {
+        match kojo_core::post_guard::staging_to_accept(&state, &root, sha, named) {
             Ok(list) if list.is_empty() => {
                 println!("kojo guard reset --accept-staging: origin staging at {sha} holds no protected commits beyond the last recorded base")
             }
@@ -575,7 +588,7 @@ fn run_guard_reset(repo: &std::path::Path, all: bool, accept: Option<&str>) -> i
             }
         }
     }
-    match kojo_core::post_guard::reset_repo_accepting(&state, &root, accept) {
+    match kojo_core::post_guard::reset_repo_accepting_named(&state, &root, accept, named) {
         Ok(true) => {
             println!("kojo guard reset: cleared (or, in a newly wired repo, started) the guard's record for {}. The next step runs and records the state it finds", root.display());
             0
@@ -1003,9 +1016,10 @@ fn main() {
                     repo,
                     all,
                     accept_staging,
+                    accept_commit,
                 }),
             ..
-        } => run_guard_reset(&repo, all, accept_staging.as_deref()),
+        } => run_guard_reset(&repo, all, accept_staging.as_deref(), &accept_commit),
         Cmd::Guard {
             verify,
             post,

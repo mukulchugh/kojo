@@ -46,6 +46,7 @@ Or in Claude Code, from the marketplace: `/plugin marketplace add <owner>/kojo`,
 - **Safe writes:** every file the guard writes (records, markers, restores) goes through one temp-file-and-rename writer that never follows a link. A link or folder planted at the state folder's `seen-*` marker is replaced, never written through.
 - **Reset checks first:** a link or folder at `.git/kojo-guard-seen` stops `kojo guard reset` before anything changes and prints `FIX: rm '<path>'`.
 - **Marker binding:** each record holds the hash of the marker's lasting lines (`seen`, `used`). Since round 27 the marker names the record file it was written beside (its inode and change time), not its own. An older record or marker put back (a copy, a rename back, a saved hard link) is refused. Someone who forges both with the readable key is the documented limit.
+- **Whole-state rollback (limit):** a job that saves the state folder, `.git/kojo-guard-seen` and `.git/kojo-step-pushed.json` before a step and puts all three back after it cannot be detected by the guard. So `--accept-staging` marks every protected commit on origin staging past the reviewed base "cannot prove an agent did not push this", and the owner names each one after reviewing it with `--accept-commit <sha>` (repeat it per commit). A rollback-proof store is future work.
 - **Folder links:** a file under your own folder link is resolved once, and refused when the link now leads somewhere else.
 - **Doctor:** `kojo doctor` warns `guard not started` in a wired repo with no record (FIX: `kojo guard reset --repo .`).
 
@@ -232,3 +233,10 @@ Desk -> Spec -> Maker -> Critic (+ Sentinel on flags) -> Witness -> Merge packet
 - **Record lock (N194).** The put-back decision is made while the shared lock is held, and every marker write takes the exclusive lock.
 - **Pin-check children (N222).** sha256sum, shasum and cut under a hook wrapper count only when they are the system's own tools under /usr/bin or /bin.
 - **Lows.** The kill check also reads /bin/kill, \kill and a quoted kill. Two resets with no step between get their own wording.
+
+## Round 38 changes
+
+- **Name each protected commit (N227).** `kojo guard reset --repo . --accept-staging <sha>` refuses until every protected commit on origin staging past the reviewed base is named with `--accept-commit <sha>` (at least 7 characters). A name that is not one of those commits is refused too. Nothing is written on a refusal.
+- **Unreviewed base (L-a).** A blind reset (no record to compare with) marks its base unreviewed until an accept. Accept then lists every protected commit past the last accepted base, or the whole history when there is none, never an empty list.
+- **Runners (L-b).** `run` anywhere in cargo or uv args counts as running a script, and `--project` joins the folder options next to `-C`.
+- **Inline scripts (L-c).** `python -c`, `node -e` and the like whose text names both `kojo-` and `accepted` ask.

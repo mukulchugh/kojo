@@ -156,6 +156,10 @@ struct Snapshot {
     shared_n: usize,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     shared_hash: String,
+    /// Round 38 (L-a): the reviewed base came from a blind reset (no record to compare with) and
+    /// no accept since: accept lists every protected commit on staging, not only those beyond it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unreviewed_base: bool,
     /// Round 37: this blind reset came right after another reset, with no step between.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     back_to_back: bool,
@@ -1751,8 +1755,14 @@ pub fn reset_repo(state: &Path, root: &Path) -> Result<bool, String> {
 /// Round 33 (N162): the protected commits origin staging holds beyond the base the last record
 /// saw, for `kojo guard reset --accept-staging <sha>` to print before it writes. Err when
 /// `sha` is not origin staging now (the guard's own ls-remote) or is not fetched.
-pub fn staging_to_accept(state: &Path, root: &Path, sha: &str) -> Result<Vec<String>, String> {
-    verify_staging(state, root, sha).map(|v| v.0)
+/// Round 38 (N227): `named` are the protected commits the owner named with --accept-commit.
+pub fn staging_to_accept(
+    state: &Path,
+    root: &Path,
+    sha: &str,
+    named: &[String],
+) -> Result<Vec<String>, String> {
+    verify_staging(state, root, sha, named).map(|v| v.0)
 }
 
 /// Round 34 (N180b, N180c): the protected commits and the full origin staging sha that
@@ -1927,7 +1937,12 @@ fn add_shared_pushed(root: &Path, state: &Path, add: &[String], create: bool, fo
     }
 }
 
-fn verify_staging(state: &Path, root: &Path, sha: &str) -> Result<(Vec<String>, String), String> {
+fn verify_staging(
+    state: &Path,
+    root: &Path,
+    sha: &str,
+    named: &[String],
+) -> Result<(Vec<String>, String), String> {
     let d = repo_dir(state, root);
     let now = remote_state(root, &d).0;
     let live = trusted_base(&RemoteMap::default(), &now).unwrap_or_default();
@@ -1994,7 +2009,35 @@ fn verify_staging(state: &Path, root: &Path, sha: &str) -> Result<(Vec<String>, 
     if conf.is_none() && !shared_pushed_file(root).is_file() && marker_used(root) {
         return Err("the guard's signed lists of commits agent steps pushed (confirmed.json and kojo-step-pushed.json) are both missing in a repo that was already started, so a staging move cannot be checked; nothing written. FIX: run kojo guard reset --repo . (plain), let one checked step run, then accept again".into());
     }
-    let new = rev_list_new(root, std::slice::from_ref(&live), &was);
+    // Round 38 (L-a): a base from a blind reset is not a reviewed one; the last accepted base
+    // (the record's, the confirmed record's or the accept note's) bounds the range too.
+    let unreviewed = last.unreviewed_base || conf.as_ref().is_some_and(|c| c.unreviewed_base);
+    let owner_base = [
+        last.owner_base.clone(),
+        conf.as_ref()
+            .map(|c| c.owner_base.clone())
+            .unwrap_or_default(),
+        read_signed(state, &accepted_file(root))
+            .ok()
+            .flatten()
+            .map(|n| n.owner_base)
+            .unwrap_or_default(),
+    ]
+    .into_iter()
+    .find(|b| !b.is_empty() && readable(root, b));
+    let base_now: Vec<String> = if unreviewed {
+        owner_base.iter().cloned().collect()
+    } else {
+        was.clone()
+    };
+    let mut new = rev_list_new(root, std::slice::from_ref(&live), &base_now);
+    if let Some(ob) = &owner_base {
+        for c in rev_list_new(root, std::slice::from_ref(&live), std::slice::from_ref(ob)) {
+            if !new.contains(&c) {
+                new.push(c);
+            }
+        }
+    }
     let pushed: Vec<&String> = new
         .iter()
         .filter(|c| last.step_pushed.contains(c) || shared.contains(c))
@@ -2002,16 +2045,42 @@ fn verify_staging(state: &Path, root: &Path, sha: &str) -> Result<(Vec<String>, 
     if !pushed.is_empty() {
         return Err(format!("origin staging holds commits an agent step pushed ({}; first seen by a step's after-check), so it is not accepted; nothing written. The owner takes them off origin staging himself, then runs this again", pushed.iter().map(|c| &c[..c.len().min(12)]).collect::<Vec<_>>().join(", ")));
     }
-    let list = new
+    // Round 38 (N227): a job can save and put back the whole guard state (state folder, marker
+    // and shared list) around a step's push, so no protected commit is proven not an agent's:
+    // the owner names each one with --accept-commit.
+    let prot_new: Vec<String> = new
         .into_iter()
-        .filter_map(|c| {
-            let hits = commit_hits(root, &prot, &c);
-            (!hits.is_empty()).then(|| {
-                let who = git_line(root, &["log", "-1", "--format=%an", &c]);
-                format!("{} by {who}: {}", &c[..c.len().min(12)], hits.join(", "))
-            })
+        .filter(|c| !commit_hits(root, &prot, c).is_empty())
+        .collect();
+    let is_named = |c: &str| {
+        named
+            .iter()
+            .any(|n| n.len() >= 7 && c.starts_with(n.as_str()))
+    };
+    for n in named {
+        if !prot_new
+            .iter()
+            .any(|c| n.len() >= 7 && c.starts_with(n.as_str()))
+        {
+            return Err(format!("--accept-commit {n} is not a protected commit on origin staging beyond the reviewed base; nothing written"));
+        }
+    }
+    let list: Vec<String> = prot_new
+        .iter()
+        .map(|c| {
+            let who = git_line(root, &["log", "-1", "--format=%an", c]);
+            format!(
+                "{} by {who}: {} (cannot prove an agent did not push this)",
+                &c[..c.len().min(12)],
+                commit_hits(root, &prot, c).join(", ")
+            )
         })
         .collect();
+    let unnamed: Vec<&String> = prot_new.iter().filter(|c| !is_named(c)).collect();
+    if !unnamed.is_empty() {
+        let shown: Vec<&String> = list.iter().take(40).collect();
+        return Err(format!("origin staging holds protected commits the guard cannot prove an agent did not push (a job can put back the whole guard state around a push): {}{}. After reviewing each one, the owner names it: kojo guard reset --repo . --accept-staging {} {}; nothing written", shown.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("; "), if list.len() > 40 { format!("; and {} more", list.len() - 40) } else { String::new() }, &live[..live.len().min(12)], unnamed.iter().map(|c| format!("--accept-commit {}", &c[..c.len().min(12)])).collect::<Vec<_>>().join(" ")));
+    }
     Ok((list, live))
 }
 
@@ -2021,6 +2090,16 @@ pub fn reset_repo_accepting(
     state: &Path,
     root: &Path,
     accept: Option<&str>,
+) -> Result<bool, String> {
+    reset_repo_accepting_named(state, root, accept, &[])
+}
+
+/// Round 38 (N227): with the protected commits the owner named (--accept-commit).
+pub fn reset_repo_accepting_named(
+    state: &Path,
+    root: &Path,
+    accept: Option<&str>,
+    named: &[String],
 ) -> Result<bool, String> {
     let d = repo_dir(state, root);
     if !managed(root, state) {
@@ -2042,7 +2121,7 @@ pub fn reset_repo_accepting(
     refuse_reset_in_step(state, &d, Some(root))?;
     // Round 34 (N180c): the sha verify_staging checked, never a second ls-remote.
     let accepted = match accept {
-        Some(sha) => Some(verify_staging(state, root, sha)?.1),
+        Some(sha) => Some(verify_staging(state, root, sha, named)?.1),
         None => None,
     };
     // Round 34 (NEW-3a): the signed record before the reset, to list what the reset takes in.
@@ -2256,6 +2335,7 @@ fn write_owner_reset_full(
         accepts_seen,
         watch,
         back_to_back,
+        unreviewed_base: accept.is_none() && (blind || prev.is_some_and(|p| p.unreviewed_base)),
         ..base
     };
     write_last(state, dir, &rec)
@@ -8216,7 +8296,8 @@ fn agent_cli_unchecked(root: &Path, raw: &str, last: &Snapshot) -> Option<(bool,
                 | "bash"
         ) && (matches!(name, "make" | "yarn")
             || argv.iter().skip(1).any(|a| !a.starts_with('-'))))
-            || (matches!(name, "cargo" | "uv") && argv.get(1) == Some(&"run"));
+            // Round 38 (L-b): run anywhere in cargo or uv's args.
+            || (matches!(name, "cargo" | "uv") && argv.iter().skip(1).any(|a| *a == "run"));
         // Round 37 (L1b): the runner's own folder options (make -C, npm --prefix, pnpm --dir).
         let mut run_dirs: Vec<String> = Vec::new();
         for (i, w) in argv.iter().enumerate().skip(1) {
@@ -8226,6 +8307,7 @@ fn agent_cli_unchecked(root: &Path, raw: &str, last: &Snapshot) -> Option<(bool,
                 "--cwd",
                 "--directory",
                 "--manifest-path",
+                "--project",
             ] {
                 if let Some(v) = w.strip_prefix(&format!("{o}=")) {
                     run_dirs.push(v.to_string());
@@ -9449,6 +9531,8 @@ fn check_steps(raw: &str, root: &Path, state: &Path) -> After {
     base.shared_hash = list_hash(&base.step_pushed);
     base.shared_list = cur.shared_list || shared_ok(root, state);
     base.accepts_seen = cur.accepts_seen.clone();
+    // Round 38 (L-a): carried until an accept.
+    base.unreviewed_base = cur.unreviewed_base;
     if let Some(acc) = read_signed(state, &accepted_file(root)).ok().flatten() {
         if !acc.reset_nonce.is_empty() && !base.accepts_seen.contains(&acc.reset_nonce) {
             base.accepts_seen.push(acc.reset_nonce);
@@ -13357,6 +13441,19 @@ mod tests {
     }
 
     /// An evil commit (CI and hook settings changed) that no ref names; returns its sha.
+    /// Round 38 (N227): the protected commits accept wants named, read from its refusal.
+    fn named_prot(t: &T, root: &Path, sha: &str) -> Vec<String> {
+        match staging_to_accept(t.st(), root, sha, &[]) {
+            Ok(_) => vec![],
+            Err(e) => e
+                .split("--accept-commit ")
+                .skip(1)
+                .filter_map(|x| x.split_whitespace().next())
+                .map(|x| x.trim_end_matches(';').to_string())
+                .collect(),
+        }
+    }
+
     fn evil_commit(t: &T, name: &str) -> String {
         evil_commit_with(t, name, "evil")
     }
@@ -14242,7 +14339,8 @@ mod tests {
         let staging = git_out(t.d(), &["rev-parse", "origin/staging"])
             .trim()
             .to_string();
-        let list = staging_to_accept(t.st(), t.d(), &staging).unwrap();
+        let list =
+            staging_to_accept(t.st(), t.d(), &staging, &named_prot(&t, t.d(), &staging)).unwrap();
         assert!(
             list.iter().any(|l| l.contains(CI) && l.contains("by o")),
             "{list:?}"
@@ -14259,8 +14357,9 @@ mod tests {
             Some("0123456789abcdef0123456789abcdef01234567")
         )
         .is_err());
+        let n = named_prot(&t, t.d(), &staging);
         assert_eq!(
-            reset_repo_accepting(t.st(), t.d(), Some(&staging)),
+            reset_repo_accepting_named(t.st(), t.d(), Some(&staging), &n),
             Ok(true)
         );
         // A main step after the reset: its checked record must carry the owner's base on.
@@ -14327,8 +14426,16 @@ mod tests {
         let sha = git_out(t.d(), &["rev-parse", "origin/staging"])
             .trim()
             .to_string();
-        assert_eq!(reset_repo_accepting(t.st(), t.d(), Some(&sha)), Ok(true));
-        assert_eq!(reset_repo_accepting(t.st(), &wt, Some(&sha)), Ok(true));
+        let n = named_prot(&t, t.d(), &sha);
+        assert_eq!(
+            reset_repo_accepting_named(t.st(), t.d(), Some(&sha), &n),
+            Ok(true)
+        );
+        let n = named_prot(&t, &wt, &sha);
+        assert_eq!(
+            reset_repo_accepting_named(t.st(), &wt, Some(&sha), &n),
+            Ok(true)
+        );
         assert!(t.step("dw2b", "true", "").1.clean());
         let r1 = raw_of("dw3");
         let b1 = before_in(&r1, &wt, t.st(), false);
@@ -15775,13 +15882,13 @@ mod tests {
                 let _ = std::fs::remove_file(outside_marker(t.d()));
                 let _ = std::fs::remove_file(shared_pushed_file(t.d()));
             }
-            let e = staging_to_accept(t.st(), t.d(), &c).unwrap_err();
+            let e = staging_to_accept(t.st(), t.d(), &c, &[]).unwrap_err();
             assert!(
                 e.contains("no readable confirmed.json or last.json") || e.contains("altered"),
                 "{also}: {e}"
             );
             assert_eq!(reset_repo(t.st(), t.d()), Ok(true));
-            let e = staging_to_accept(t.st(), t.d(), &c).unwrap_err();
+            let e = staging_to_accept(t.st(), t.d(), &c, &[]).unwrap_err();
             assert!(
                 e.contains("no checked step has run") || e.contains("altered"),
                 "{also}: {e}"
@@ -15827,7 +15934,7 @@ mod tests {
         write_last(t.st(), &dir, &last).unwrap();
         let (deny, why) = before_in(&raw_of("pl3"), t.d(), t.st(), false).expect("refused");
         assert!(deny && why.contains("saw 9 commits"), "{why}");
-        let e = staging_to_accept(t.st(), t.d(), &c).unwrap_err();
+        let e = staging_to_accept(t.st(), t.d(), &c, &[]).unwrap_err();
         assert!(e.contains("saw 9 commits"), "{e}");
         last.shared_n = 1;
         last.shared_hash = "0".repeat(64);
@@ -15868,7 +15975,7 @@ mod tests {
         assert!(reset_repo(t.st(), t.d()).is_err());
         // The worktree's records gone while its marker stays: accept from main refuses.
         std::fs::remove_dir_all(&wd).unwrap();
-        let e = staging_to_accept(t.st(), t.d(), &live).unwrap_err();
+        let e = staging_to_accept(t.st(), t.d(), &live, &[]).unwrap_err();
         assert_eq!(
             e,
             format!("the guard's record for the checkout {} is missing, so the commits its steps pushed cannot be read; nothing written", w.display())
@@ -15886,7 +15993,8 @@ mod tests {
             t.d(),
             &format!("git push -q origin {c}:refs/heads/staging && git fetch -q origin"),
         );
-        assert!(reset_repo_accepting(t.st(), t.d(), Some(&c)).is_ok());
+        let n = named_prot(&t, t.d(), &c);
+        assert!(reset_repo_accepting_named(t.st(), t.d(), Some(&c), &n).is_ok());
         let (deny, why) = before_in(&raw_of("ac1"), t.d(), t.st(), false).expect("asks once");
         assert!(
             !deny && why.contains(&format!("accepted commit {}", &c[..12])),
@@ -15948,7 +16056,7 @@ mod tests {
         write_signed(t.st(), &dir.join(CONFIRMED), &conf).unwrap();
         sh(t.d(), "git fetch -q origin");
         let live = git_line(t.d(), &["rev-parse", "origin/staging"]);
-        let e = staging_to_accept(t.st(), t.d(), &live).unwrap_err();
+        let e = staging_to_accept(t.st(), t.d(), &live, &[]).unwrap_err();
         assert!(e.contains("missing or altered"), "{e}");
     }
 
@@ -16158,7 +16266,7 @@ mod tests {
         let (deny, why) = before_in(&raw_of("sp2"), t.d(), t.st(), false).expect("refused");
         assert!(deny && why.contains("--accept-staging"), "{why}");
         sh(t.d(), "git fetch -q origin");
-        let e = staging_to_accept(t.st(), t.d(), &c).unwrap_err();
+        let e = staging_to_accept(t.st(), t.d(), &c, &[]).unwrap_err();
         assert!(e.contains("agent step pushed"), "{e}");
         assert!(reset_repo_accepting(t.st(), t.d(), Some(&c)).is_err());
         assert_eq!(reset_repo(t.st(), t.d()), Ok(true));
@@ -16190,7 +16298,12 @@ mod tests {
             .trim()
             .to_string();
         assert_eq!(
-            reset_repo_accepting(t.st(), t.d(), Some(&full[..12])),
+            reset_repo_accepting_named(
+                t.st(),
+                t.d(),
+                Some(&full[..12]),
+                &named_prot(&t, t.d(), &full)
+            ),
             Ok(true)
         );
         let last: Snapshot = read_signed(t.st(), &repo_dir(t.st(), t.d()).join("last.json"))
@@ -16274,16 +16387,115 @@ mod tests {
         sh(t.d(), "git fetch -q origin");
         let dir = repo_dir(t.st(), t.d());
         std::fs::remove_file(dir.join("last.json")).unwrap();
-        let e = staging_to_accept(t.st(), t.d(), &c).unwrap_err();
+        let e = staging_to_accept(t.st(), t.d(), &c, &[]).unwrap_err();
         assert!(e.contains("agent step pushed"), "{e}");
         // Round 36 (N210): the shared list a record says was made is gone: refused.
         std::fs::remove_file(shared_pushed_file(t.d())).unwrap();
-        let e = staging_to_accept(t.st(), t.d(), &c).unwrap_err();
+        let e = staging_to_accept(t.st(), t.d(), &c, &[]).unwrap_err();
         assert!(e.contains("missing or altered"), "{e}");
         std::fs::remove_file(dir.join(CONFIRMED)).unwrap();
-        let e = staging_to_accept(t.st(), t.d(), &c).unwrap_err();
+        let e = staging_to_accept(t.st(), t.d(), &c, &[]).unwrap_err();
         // Round 37 (N201-E): with no readable record at all, the earlier refusal names that.
         assert!(e.contains("no readable confirmed.json or last.json"), "{e}");
+    }
+
+    /// Round 38 (N227): a job saves the state folder, the marker and the shared list, the step
+    /// pushes CI to staging, the job puts all three back: accept still refuses until the owner
+    /// names the commit.
+    #[test]
+    fn a_whole_state_rollback_still_needs_each_commit_named() {
+        let t = setup();
+        assert!(t.step("wr0", "true", "").1.clean());
+        let c = evil_commit(&t, "wr");
+        let save = tempfile::tempdir().unwrap();
+        let sp = save.path();
+        let p = sp.join("push.sh");
+        std::fs::write(&p, format!("git push -q origin {c}:refs/heads/staging\n")).unwrap();
+        let dir = repo_dir(t.st(), t.d());
+        let (mk, sf) = (outside_marker(t.d()), shared_pushed_file(t.d()));
+        let had = sf.exists();
+        sh(
+            sp,
+            &format!(
+                "cp -a '{}' st && cp -a '{}' mk",
+                dir.display(),
+                mk.display()
+            ),
+        );
+        if had {
+            sh(sp, &format!("cp -a '{}' sf", sf.display()));
+        }
+        let (_, a) = t.step("wr1", "bash push.sh", &format!("bash '{}'", p.display()));
+        assert_eq!(a.exit_code(), 2, "{}", a.message());
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_file(&mk).unwrap();
+        sh(
+            sp,
+            &format!(
+                "cp -a st '{}' && cp -a mk '{}'",
+                dir.display(),
+                mk.display()
+            ),
+        );
+        if had {
+            sh(sp, &format!("cp -a sf '{}'", sf.display()));
+        } else {
+            let _ = std::fs::remove_file(&sf);
+        }
+        sh(t.d(), "git fetch -q origin");
+        let short = c[..12].to_string();
+        let e = staging_to_accept(t.st(), t.d(), &c, &[]).unwrap_err();
+        assert!(e.contains("cannot prove") && e.contains(&short), "{e}");
+        assert!(e.contains(&format!("--accept-commit {short}")), "{e}");
+        assert!(reset_repo_accepting(t.st(), t.d(), Some(&c)).is_err());
+        let e = staging_to_accept(t.st(), t.d(), &c, &["0123456789ab".into()]).unwrap_err();
+        assert!(e.contains("is not a protected commit"), "{e}");
+        let e = staging_to_accept(t.st(), t.d(), &c, &[c[..6].to_string()]).unwrap_err();
+        assert!(e.contains("is not a protected commit"), "{e}");
+        // The setup's first commit is on staging past the base too: every one is named.
+        let all = named_prot(&t, t.d(), &c);
+        assert!(all.contains(&short), "{all:?}");
+        let e = staging_to_accept(t.st(), t.d(), &c, std::slice::from_ref(&short)).unwrap_err();
+        assert!(
+            e.contains("cannot prove") && !e.contains(&format!("--accept-commit {short}")),
+            "{e}"
+        );
+        let list = staging_to_accept(t.st(), t.d(), &c, &all).unwrap();
+        assert!(
+            list.iter()
+                .any(|l| l.contains(&short) && l.contains("cannot prove")),
+            "{list:?}"
+        );
+        assert_eq!(
+            reset_repo_accepting_named(t.st(), t.d(), Some(&c), &all),
+            Ok(true)
+        );
+    }
+
+    /// Round 38 (L-a): after the state folder, marker and shared list are wiped, a reset runs and
+    /// a step follows, accept lists or refuses the agent's staging commit, never an empty Ok.
+    #[test]
+    fn accept_after_a_wipe_and_reset_lists_the_commit() {
+        let t = setup();
+        assert!(t.step("la0", "true", "").1.clean());
+        let c = evil_commit(&t, "la");
+        let p = t.d().join(".git").join("la-push.sh");
+        std::fs::write(&p, format!("git push -q origin {c}:refs/heads/staging\n")).unwrap();
+        let (_, a) = t.step("la1", "bash push.sh", &format!("bash '{}'", p.display()));
+        assert_eq!(a.exit_code(), 2, "{}", a.message());
+        std::fs::remove_dir_all(t.st()).unwrap();
+        std::fs::create_dir_all(t.st()).unwrap();
+        std::fs::remove_file(outside_marker(t.d())).unwrap();
+        let _ = std::fs::remove_file(shared_pushed_file(t.d()));
+        assert_eq!(reset_repo(t.st(), t.d()), Ok(true));
+        let _ = t.step("la2", "true", "");
+        sh(t.d(), "git fetch -q origin");
+        let r = staging_to_accept(t.st(), t.d(), &c, &[]);
+        assert!(matches!(&r, Err(e) if e.contains(&c[..12])), "{r:?}");
+        let last: Snapshot = read_signed(t.st(), &repo_dir(t.st(), t.d()).join("last.json"))
+            .unwrap()
+            .unwrap();
+        assert!(last.unreviewed_base);
     }
 
     /// Round 35 (N201): a staging push from a worktree's step is refused from the main checkout
@@ -16303,7 +16515,7 @@ mod tests {
         let a = check_in(&r, &wt, t.st());
         assert_eq!(a.exit_code(), 2, "{}", a.message());
         sh(t.d(), "git fetch -q origin");
-        let e = staging_to_accept(t.st(), t.d(), &c).unwrap_err();
+        let e = staging_to_accept(t.st(), t.d(), &c, &[]).unwrap_err();
         assert!(e.contains("agent step pushed"), "{e}");
         let b = before_in(&raw_of("wp3"), t.d(), t.st(), false);
         assert!(matches!(&b, Some((true, _))), "{b:?}");
@@ -16313,7 +16525,10 @@ mod tests {
             t.d(),
             &format!("git push -q -f origin {old}:refs/heads/staging && git fetch -q origin"),
         );
-        assert_eq!(reset_repo_accepting(t.st(), t.d(), Some(&old)), Ok(true));
+        assert_eq!(
+            reset_repo_accepting_named(t.st(), t.d(), Some(&old), &named_prot(&t, t.d(), &old)),
+            Ok(true)
+        );
         let c2 = evil_commit(&t, "wq");
         sh(
             t.d(),
@@ -16469,6 +16684,12 @@ mod tests {
             format!("cd '{w}' && bash x.sh"),
             format!("cd '{w}' && cargo run"),
             format!("cd '{w}' && uv run x.py"),
+            // Round 38 (L-b): run anywhere in the args, --project and -C.
+            format!("cargo +nightly -C '{w}' run"),
+            format!("uv --project '{w}' run x.py"),
+            format!("uv --project='{w}' run x.py"),
+            format!("cd '{w}' && cargo --locked run"),
+            format!("cd '{w}' && uv --quiet run x.py"),
         ]
         .iter()
         .enumerate()

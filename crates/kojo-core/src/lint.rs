@@ -725,7 +725,10 @@ fn stale() -> Vec<(Regex, &'static str)> {
 const PLACEHOLDER_KEYS: &[&str] = &["ABC", "APP", "KEY", "OPS", "SHOP", "TRY", "XYZ"];
 
 /// Capital words that look like a card id (SHA-256) but are standards, not tracker keys.
-const NOT_KEYS: &[&str] = &["AES", "DEC", "ISO", "RFC", "SHA", "TLS", "UTF"];
+const NOT_KEYS: &[&str] = &[
+    "AES", "CVE", "CWE", "DEC", "GPT", "HTTP", "HTTPS", "ISO", "PEP", "PR", "RFC", "SHA", "TLS",
+    "UTF", "WCAG",
+];
 
 /// Patterns that name a concrete tracker team key. Group 1 is the key. Core holds no team key
 /// of its own: the key is a config value, so any key found here, whatever its case or form
@@ -1646,7 +1649,7 @@ mod tests {
     /// placeholders, character classes and standards are not.
     #[test]
     fn any_concrete_team_key_is_flagged_in_every_form() {
-        let k = ["KJ", "O"].concat();
+        let k = "ZED".to_string();
         let lower = k.to_lowercase();
         let capital = format!("{}{}", &k[..1], &lower[1..]);
         let bad = [
@@ -1673,6 +1676,7 @@ mod tests {
             "kojo/APP-12-fix and APP-12",
             "kojo/ABC-1-x, ^ABC-[0-9]+$, TEAM=\"ABC\"",
             "SHA-256 and UTF-8 and ^[A-Z][A-Z0-9]+-[0-9]+$",
+            "HTTP-2, GPT-4, CVE-2024-1234 and PR-8",
             "TEAM=\"$2\" then KEY=\"$K\"",
             "kojo/app-12",
         ];
@@ -1681,13 +1685,15 @@ mod tests {
             assert!(got.is_empty(), "wrongly flagged {t}: {got:?}");
         }
         let two = hardcoded_team_keys(&format!("{k}-1 and kojo/{lower}-2 and Q{k}-3"));
-        assert_eq!(two, vec![k.clone(), format!("Q{k}")]);
+        let mut want = vec![k.clone(), format!("Q{k}")];
+        want.sort();
+        assert_eq!(two, want);
     }
 
     /// Round 2 (F2): the plugin scan covers .md, .sh and .json, not only .md.
     #[test]
     fn the_plugin_scan_flags_a_hardcoded_key_in_md_sh_and_json() {
-        let k = ["KJ", "O"].concat();
+        let k = "ZED".to_string();
         let d = tempfile::tempdir().unwrap();
         fs::write(d.path().join("a.md"), format!("card {k}-12\n")).unwrap();
         fs::write(d.path().join("b.sh"), format!("TEAM=\"{k}\"\n")).unwrap();

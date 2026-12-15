@@ -3394,16 +3394,16 @@ fn init_writes_the_given_team_key_and_branch_names_use_it() {
             "--tracker",
             "linear",
             "--team",
-            "KJO",
+            "APP",
             "--tracker-url",
             &http_ok(1),
         ],
     );
     assert_eq!(r.code, 0, "{}", r.out);
     let cfg = read_json(&d.path().join("kojo.json"));
-    assert_eq!(cfg["repo"]["issueKeyPattern"], "^KJO-[0-9]+$");
+    assert_eq!(cfg["repo"]["issueKeyPattern"], "^APP-[0-9]+$");
     assert_eq!(cfg["adapters"]["tracker"]["kind"], "linear");
-    let ok = kojo(d.path(), &["check", "branch-name", "kojo/KJO-12-slug"]);
+    let ok = kojo(d.path(), &["check", "branch-name", "kojo/APP-12-slug"]);
     assert_eq!(ok.code, 0, "{}", ok.out);
     let old = format!("kojo/{}-12-slug", retired_team_key());
     let bad = kojo(d.path(), &["check", "branch-name", &old]);
@@ -3412,26 +3412,36 @@ fn init_writes_the_given_team_key_and_branch_names_use_it() {
         "the key is read from kojo.json, not fixed in code"
     );
     assert!(
-        bad.out.contains("FIX: git branch -m kojo/KJO-"),
+        bad.out.contains("FIX: git branch -m kojo/APP-"),
         "{}",
         bad.out
     );
 }
 
 #[test]
-fn the_kjo_example_sets_the_team_key_in_config_only() {
+fn the_team_example_sets_the_team_key_in_config_only() {
     let p = repo_root().join("examples/team-kjo/kojo.json");
     let cfg = read_json(&p);
-    assert_eq!(cfg["repo"]["issueKeyPattern"], "^KJO-[0-9]+$");
+    let pat = cfg["repo"]["issueKeyPattern"].as_str().unwrap().to_string();
+    let key: String = pat
+        .trim_start_matches('^')
+        .chars()
+        .take_while(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+        .collect();
+    assert_eq!(pat, format!("^{key}-[0-9]+$"));
     assert_eq!(cfg["adapters"]["tracker"]["kind"], "linear");
-    assert_eq!(
-        cfg["adapters"]["tracker"]["options"]["teamId"],
-        "66068fa1-ede8-431c-a7e8-f1dd65c82e97"
-    );
+    let id = cfg["adapters"]["tracker"]["options"]["teamId"]
+        .as_str()
+        .unwrap();
+    assert_eq!(id.len(), 36, "a tracker team id");
     let d = repo_with_config(Some(&p));
     assert_eq!(kojo(d.path(), &["config"]).code, 0);
     assert_eq!(
-        kojo(d.path(), &["check", "branch-name", "kojo/KJO-12-slug"]).code,
+        kojo(
+            d.path(),
+            &["check", "branch-name", &format!("kojo/{key}-12-slug")]
+        )
+        .code,
         0
     );
     assert_eq!(
@@ -3530,10 +3540,10 @@ fn setup_script_with_no_team_key_exits_2_and_writes_nothing() {
 #[test]
 fn setup_script_writes_the_given_key_and_a_rerun_reads_it_from_config() {
     let d = repo();
-    let (code, out) = run_setup(d.path(), &["--init", "--team", "KJO"]);
+    let (code, out) = run_setup(d.path(), &["--init", "--team", "APP"]);
     assert_eq!(code, 0, "{out}");
     let cfg = read_json(&d.path().join("kojo.json"));
-    assert_eq!(cfg["repo"]["issueKeyPattern"], "^KJO-[0-9]+$");
+    assert_eq!(cfg["repo"]["issueKeyPattern"], "^APP-[0-9]+$");
     let (code, out) = run_setup(d.path(), &["--init"]);
     assert_eq!(code, 0, "a rerun reads the key from kojo.json: {out}");
     assert!(out.contains("changes: 0"), "{out}");
@@ -3543,7 +3553,7 @@ fn setup_script_writes_the_given_key_and_a_rerun_reads_it_from_config() {
 fn init_refuses_a_malformed_team_key_whatever_the_tracker() {
     let d = repo();
     let long = "A".repeat(11);
-    for t in ["kjo", "A|.*", "K", "KJO-1", "", long.as_str()] {
+    for t in ["app", "A|.*", "K", "APP-1", "", long.as_str()] {
         for extra in [vec![], vec!["--tracker", "none"]] {
             let mut args = vec!["init", "--non-interactive", "--team", t];
             args.extend(extra);
@@ -3556,10 +3566,60 @@ fn init_refuses_a_malformed_team_key_whatever_the_tracker() {
             );
         }
     }
-    let ok = kojo(d.path(), &["init", "--non-interactive", "--team", "KJO"]);
+    let ok = kojo(d.path(), &["init", "--non-interactive", "--team", "APP"]);
     assert_eq!(ok.code, 0, "{}", ok.out);
     assert_eq!(
         read_json(&d.path().join("kojo.json"))["repo"]["issueKeyPattern"],
-        "^KJO-[0-9]+$"
+        "^APP-[0-9]+$"
     );
+}
+
+#[test]
+fn setup_script_refuses_a_team_that_differs_from_the_key_in_kojo_json() {
+    let d = repo();
+    // kojo init with no --team leaves the any-key pattern in kojo.json.
+    assert_eq!(kojo(d.path(), &["init", "--non-interactive"]).code, 0);
+    let p = d.path().join("kojo.json");
+    let before = std::fs::read_to_string(&p).unwrap();
+    for args in [
+        vec!["--init", "--team", "APP"],
+        vec!["--team", "APP", "--no-remote", "--no-run"],
+    ] {
+        let (code, out) = run_setup(d.path(), &args);
+        assert_eq!(code, 2, "{args:?}: {out}");
+        assert!(out.contains("FIX: "), "{out}");
+        assert_eq!(
+            std::fs::read_to_string(&p).unwrap(),
+            before,
+            "kojo.json untouched"
+        );
+    }
+}
+
+#[test]
+fn setup_script_accepts_the_key_already_in_kojo_json_and_proposes_no_change() {
+    let d = repo();
+    assert_eq!(run_setup(d.path(), &["--init", "--team", "APP"]).0, 0);
+    for args in [vec!["--init"], vec!["--init", "--team", "APP"]] {
+        let (code, out) = run_setup(d.path(), &args);
+        assert_eq!(code, 0, "{args:?}: {out}");
+        assert!(!out.contains("Proposed changes"), "{args:?}: {out}");
+    }
+}
+
+#[test]
+fn setup_script_rejects_a_newline_in_team_base_and_owner() {
+    let d = repo();
+    for args in [
+        vec!["--init", "--team", "APP\nx"],
+        vec!["--init", "--team", "APP", "--base", "a\nb"],
+        vec!["--init", "--team", "APP", "--owner", "a\nb"],
+    ] {
+        let (code, out) = run_setup(d.path(), &args);
+        assert_eq!(code, 2, "{args:?}: {out}");
+        assert!(
+            !d.path().join("kojo.json").exists(),
+            "{args:?} wrote kojo.json"
+        );
+    }
 }

@@ -499,13 +499,13 @@ mod tests {
     }
     #[test]
     fn team_key_is_read_from_the_configured_pattern() {
-        assert_eq!(team_key_of("^KJO-[0-9]+$").as_deref(), Some("KJO"));
-        assert_eq!(team_key_of("KJO-[0-9]+").as_deref(), Some("KJO"));
+        assert_eq!(team_key_of("^APP-[0-9]+$").as_deref(), Some("APP"));
+        assert_eq!(team_key_of("APP-[0-9]+").as_deref(), Some("APP"));
         let c = KojoConfig::from_value(
-            serde_json::json!({"repo": {"issueKeyPattern": "^KJO-[0-9]+$"}}),
+            serde_json::json!({"repo": {"issueKeyPattern": "^APP-[0-9]+$"}}),
             "kojo.json",
         );
-        assert_eq!(c.team_key().as_deref(), Some("KJO"));
+        assert_eq!(c.team_key().as_deref(), Some("APP"));
         let none = KojoConfig::from_value(serde_json::json!({"repo": {}}), "kojo.json");
         assert_eq!(
             none.team_key(),

@@ -3472,3 +3472,94 @@ fn no_tracked_file_hardcodes_the_retired_team_key() {
     }
     assert!(hits.is_empty(), "hardcoded team key in: {hits:?}");
 }
+
+// ---------- setup script and init refuse a missing or malformed team key ----------
+
+fn run_setup(dir: &Path, args: &[&str]) -> (i32, String) {
+    let home = tempfile::tempdir().unwrap();
+    let script = plugin_dir().join("skills/kojo-setup/scripts/kojo-setup.sh");
+    let o = Command::new("bash")
+        .arg(script)
+        .args(args)
+        .current_dir(dir)
+        .env("HOME", home.path())
+        .env_remove("KOJO_PLUGIN_ROOT")
+        .env_remove("CLAUDE_PLUGIN_ROOT")
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    (o.status.code().unwrap_or(-1), text)
+}
+
+fn top_level_names(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| n != ".git")
+        .collect();
+    v.sort();
+    v
+}
+
+#[test]
+fn setup_script_with_no_team_key_exits_2_and_writes_nothing() {
+    let d = repo();
+    let before = top_level_names(d.path());
+    for args in [
+        vec!["--no-remote", "--no-run"],
+        vec!["--init"],
+        vec!["--init", "--team", ""],
+        vec!["--no-remote", "--no-run", "--team", ""],
+        vec!["--init", "--team", "kjo"],
+    ] {
+        let (code, out) = run_setup(d.path(), &args);
+        assert_eq!(code, 2, "{args:?}: {out}");
+        assert!(
+            !d.path().join("kojo.json").exists(),
+            "{args:?} wrote kojo.json: {out}"
+        );
+        assert_eq!(top_level_names(d.path()), before, "{args:?} wrote files");
+    }
+}
+
+#[test]
+fn setup_script_writes_the_given_key_and_a_rerun_reads_it_from_config() {
+    let d = repo();
+    let (code, out) = run_setup(d.path(), &["--init", "--team", "KJO"]);
+    assert_eq!(code, 0, "{out}");
+    let cfg = read_json(&d.path().join("kojo.json"));
+    assert_eq!(cfg["repo"]["issueKeyPattern"], "^KJO-[0-9]+$");
+    let (code, out) = run_setup(d.path(), &["--init"]);
+    assert_eq!(code, 0, "a rerun reads the key from kojo.json: {out}");
+    assert!(out.contains("changes: 0"), "{out}");
+}
+
+#[test]
+fn init_refuses_a_malformed_team_key_whatever_the_tracker() {
+    let d = repo();
+    let long = "A".repeat(11);
+    for t in ["kjo", "A|.*", "K", "KJO-1", "", long.as_str()] {
+        for extra in [vec![], vec!["--tracker", "none"]] {
+            let mut args = vec!["init", "--non-interactive", "--team", t];
+            args.extend(extra);
+            let r = kojo(d.path(), &args);
+            assert_eq!(r.code, 2, "--team {t:?}: {}", r.out);
+            assert!(r.out.contains("FIX: "), "{}", r.out);
+            assert!(
+                !d.path().join("kojo.json").exists(),
+                "--team {t:?} wrote kojo.json"
+            );
+        }
+    }
+    let ok = kojo(d.path(), &["init", "--non-interactive", "--team", "KJO"]);
+    assert_eq!(ok.code, 0, "{}", ok.out);
+    assert_eq!(
+        read_json(&d.path().join("kojo.json"))["repo"]["issueKeyPattern"],
+        "^KJO-[0-9]+$"
+    );
+}

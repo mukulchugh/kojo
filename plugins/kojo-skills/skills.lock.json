@@ -90,7 +90,7 @@
     },
     "kojo-setup": {
       "files": 4,
-      "sha256": "48b2fd8c6fed575aebbbf63bfc30fa14287487cf0147eb612bd7746ef821efa0",
+      "sha256": "913456a8e8e1d57e4b8b8e7f5410cf704e13b93e36d05f8a7bcbdd70b8c74314",
       "version": "2.1.0"
     },
     "kojo-spec-freeze": {

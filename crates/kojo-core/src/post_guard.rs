@@ -17660,6 +17660,10 @@ mod tests {
         );
         assert!(e.contains(&format!("--accept-commit {}", &o[..12])), "{e}");
         assert_eq!(
+            accept_flags(t.st(), t.d(), &o),
+            format!("--accept-commit {}", &o[..12])
+        );
+        assert_eq!(
             reset_repo_accepting_named(t.st(), t.d(), Some(&o), &[o[..12].to_string()]),
             Ok(true)
         );
@@ -18140,6 +18144,46 @@ mod tests {
         assert!(why.contains("a\\x1b[2Jb.yml"), "{why}");
     }
 
+    /// Round 43 (N247-2): a protected path with a control character in its name (benign author)
+    /// is never taken by naming origin staging alone, with or without --accept-wiped-history.
+    #[test]
+    fn a_control_character_in_a_protected_path_is_never_taken_by_staging_alone() {
+        let t = setup();
+        assert!(t.step("pp0", "true", "").1.clean());
+        let rp = remote_path(&t);
+        let other = tempfile::tempdir().unwrap();
+        sh(other.path(), &format!("git clone -q '{rp}' c && cd c && git checkout -q staging && git config user.name o && git config user.email o@example.com && printf 'x\\n' > \"$(printf '.github/workflows/a\\033[2Jb.yml')\" && git add .github && git commit -qm w && echo tip > {CI} && git commit -qam tip && git push -q origin staging"));
+        sh(t.d(), "git fetch -q origin");
+        let b = git_line(t.d(), &["rev-parse", "origin/staging"]);
+        std::fs::remove_dir_all(t.st()).unwrap();
+        std::fs::create_dir_all(t.st()).unwrap();
+        std::fs::remove_file(outside_marker(t.d())).unwrap();
+        let _ = std::fs::remove_file(shared_pushed_file(t.d()));
+        assert_eq!(reset_repo(t.st(), t.d()), Ok(true));
+        let _ = t.step("pp1", "true", "");
+        let _ = t.step("pp2", "true", "");
+        let b12 = b[..12].to_string();
+        for wiped in [false, true] {
+            let r =
+                staging_to_accept_full(t.st(), t.d(), &b, std::slice::from_ref(&b12), None, wiped)
+                    .unwrap_err();
+            assert!(
+                r.contains("terminal control or direction characters"),
+                "{r}"
+            );
+            assert!(!has_term_ctl(&r) && r.contains("a\\x1b[2Jb.yml"), "{r}");
+            assert!(reset_repo_accepting_full(
+                t.st(),
+                t.d(),
+                Some(&b),
+                std::slice::from_ref(&b12),
+                None,
+                wiped
+            )
+            .is_err());
+        }
+    }
+
     /// Round 43 (N247-1): each control and bidi character becomes a visible escape.
     #[test]
     fn term_safe_escapes_controls_and_bidi() {
@@ -18256,6 +18300,10 @@ mod tests {
             "{e}"
         );
         assert!(e.len() < 8000, "{} bytes", e.len());
+        assert_eq!(
+            accept_flags(t.st(), t.d(), &live),
+            format!("--accept-commit={l12}")
+        );
         // Round 43 (low): the capped list says how many it left out.
         assert!(e.contains(" more)"), "{e}");
         // Each commit from before the start is shown once (in the full note, not again above).

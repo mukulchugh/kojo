@@ -35,7 +35,7 @@ The [Kojo plugin](plugins/kojo-skills/README.md) bundles the skills, commands an
 If your client supports the `/plugin marketplace` command, run each line separately.
 
 ```text
-/plugin marketplace add mukulchugh/kojo
+/plugin marketplace add <owner>/kojo
 /plugin install kojo-skills@kojo
 ```
 

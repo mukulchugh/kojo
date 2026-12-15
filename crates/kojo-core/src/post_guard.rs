@@ -18187,6 +18187,9 @@ mod tests {
     /// Round 43 (N247-1): each control and bidi character becomes a visible escape.
     #[test]
     fn term_safe_escapes_controls_and_bidi() {
+        // Round 43: both ends of the C1 range (U+0080, U+009F) and the first char past it.
+        assert_eq!(term_safe("\u{80}\u{9f}\u{a0}"), "\\x80\\x9f\u{a0}");
+        assert!(has_term_ctl("\u{80}") && has_term_ctl("\u{9f}") && has_term_ctl("\u{7f}"));
         assert_eq!(
             term_safe("a\u{1b}[2Db\u{7f}\u{9b}\u{202e}\u{2066}c\u{e9}"),
             "a\\x1b[2Db\\x7f\\x9b\\u{202e}\\u{2066}c\u{e9}"

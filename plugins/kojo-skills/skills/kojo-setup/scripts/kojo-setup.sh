@@ -9,7 +9,7 @@
 # writes it only when absent and never overwrites it; --baseline changes only ratchet.baseline.
 set -euo pipefail
 
-ROOT="."; TEAM="KOJO"; TEAM_SET=0; BASE=""; OWNER=""; REMOTE=1; PROTECT=0; DRY=0; MODE="full"; RUNCMDS=1
+ROOT="."; TEAM=""; TEAM_SET=0; BASE=""; OWNER=""; REMOTE=1; PROTECT=0; DRY=0; MODE="full"; RUNCMDS=1
 while [ $# -gt 0 ]; do
   case "$1" in
     --repo-root) ROOT="$2"; shift 2 ;;
@@ -33,9 +33,9 @@ CHANGES=0
 changed() { CHANGES=$((CHANGES + 1)); }
 
 # Inputs are written into JSON and Markdown, so keep them to safe characters.
-printf '%s' "$TEAM" | grep -Eq '^[A-Z][A-Z0-9]{1,9}$' || { echo "--team must be 2 to 10 uppercase letters or digits, got: $TEAM" >&2; exit 2; }
-[ -z "$BASE" ] || printf '%s' "$BASE" | grep -Eq '^[A-Za-z0-9._/-]+$' || { echo "--base has unsafe characters: $BASE" >&2; exit 2; }
-[ -z "$OWNER" ] || printf '%s' "$OWNER" | grep -Eq '^[A-Za-z0-9-]+$' || { echo "--owner must be a GitHub login, got: $OWNER" >&2; exit 2; }
+[ "$TEAM_SET" = 0 ] || [[ "$TEAM" =~ ^[A-Z][A-Z0-9]{1,9}$ ]] || { echo "--team must be 2 to 10 uppercase letters or digits, got: $TEAM" >&2; exit 2; }
+[ -z "$BASE" ] || [[ "$BASE" =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "--base has unsafe characters: $BASE" >&2; exit 2; }
+[ -z "$OWNER" ] || [[ "$OWNER" =~ ^[A-Za-z0-9-]+$ ]] || { echo "--owner must be a GitHub login, got: $OWNER" >&2; exit 2; }
 run() { if [ "$DRY" = 1 ]; then say "  [dry-run] $*"; else "$@"; fi; }
 
 # kojo-check.py does every read (detect, counts, config); this script does the writes.
@@ -62,12 +62,12 @@ fi
 OWNER_SET=0; [ -z "$OWNER" ] || OWNER_SET=1
 [ -n "$OWNER" ] || OWNER="${SLUG%%/*}"
 [ -n "$OWNER" ] || OWNER="owner"
-printf '%s' "$OWNER" | grep -Eq '^[A-Za-z0-9-]+$' || { echo "--owner must be a GitHub login, got: $OWNER" >&2; exit 2; }
+[[ "$OWNER" =~ ^[A-Za-z0-9-]+$ ]] || { echo "--owner must be a GitHub login, got: $OWNER" >&2; exit 2; }
 
 # 1. kojo.json: write only when absent; otherwise print the proposed diff and keep it.
 init_config() {
   local args=(detect --repo-root .)
-  [ "$TEAM_SET" = 0 ] || args+=(--team "$TEAM")
+  [ -z "$TEAM" ] || args+=(--team "$TEAM")
   [ -z "$BASE" ] || args+=(--base "$BASE")
   [ "$OWNER_SET" = 0 ] || args+=(--owner "$OWNER")
   if [ -f "$CFG" ]; then
@@ -135,17 +135,25 @@ PY
 }
 
 if [ "$MODE" = baseline ]; then baseline; say "done."; say "changes: $CHANGES"; exit 0; fi
+# The team key is settled before anything is written: --team, else the key in an existing kojo.json.
+# kojo.json is never overwritten, so an explicit --team must match the key already in it.
+CFG_KEY=""
+if [ -f "$CFG" ]; then
+  CFG_KEY="$(python3 -c 'import json,re,sys;m=re.match(r"^\^?([A-Z][A-Z0-9]{1,9})-",(json.load(open(sys.argv[1])).get("repo") or {}).get("issueKeyPattern",""));print(m.group(1) if m else "")' "$CFG" 2>/dev/null || true)"
+fi
+[ "$TEAM_SET" = 1 ] || TEAM="$CFG_KEY"
+[ -n "$TEAM" ] || { echo "no team key: pass --team KEY or set repo.issueKeyPattern in kojo.json (for example ^ABC-[0-9]+$). Nothing was written." >&2; exit 2; }
+if [ -f "$CFG" ] && [ "$CFG_KEY" != "$TEAM" ]; then
+  echo "kojo.json repo.issueKeyPattern has ${CFG_KEY:-no single team key}, but --team is $TEAM. kojo.json is never overwritten. FIX: set repo.issueKeyPattern to ^$TEAM-[0-9]+\$ in an owner PR, or rerun without --team. Nothing was written." >&2
+  exit 2
+fi
 init_config
 if [ "$MODE" = init ]; then
   say "next    python3 $KC config --repo-root .   then kojo-setup.sh --baseline"
   say "done."; say "changes: $CHANGES"; exit 0
 fi
 [ -n "$BASE" ] || BASE="$(python3 -c 'import json,sys;print((json.load(open(sys.argv[1])).get("repo") or {}).get("defaultBaseBranch","staging"))' "$CFG" 2>/dev/null || echo staging)"
-printf '%s' "$BASE" | grep -Eq '^[A-Za-z0-9._/-]+$' || BASE="staging"
-if [ "$TEAM_SET" = 0 ]; then
-  K="$(python3 -c 'import json,re,sys;m=re.match(r"^\^?([A-Z][A-Z0-9]{1,9})-",(json.load(open(sys.argv[1])).get("repo") or {}).get("issueKeyPattern",""));print(m.group(1) if m else "")' "$CFG" 2>/dev/null || true)"
-  [ -z "$K" ] || TEAM="$K"
-fi
+[[ "$BASE" =~ ^[A-Za-z0-9._/-]+$ ]] || BASE="staging"
 
 LABELS="route:bug|1d76db|Kojo route: bug fix
 route:small|1d76db|Kojo route: small feature

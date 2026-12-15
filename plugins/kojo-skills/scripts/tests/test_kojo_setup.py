@@ -111,7 +111,7 @@ class Setup(unittest.TestCase):
                     for rel, text in files.items():
                         with open(os.path.join(d, rel), "w") as f:
                             f.write(text)
-                    code, out, _ = run(d, "--init")
+                    code, out, _ = run(d, "--init", "--team", "APP")
                     self.assertEqual(code, 0, out)
                     cfg = json.load(open(os.path.join(d, "kojo.json")))
                     self.assertEqual(cfg["repo"]["stack"]["languages"], [lang])
@@ -182,7 +182,7 @@ class Setup(unittest.TestCase):
         self.assertEqual(code, 0, outp)
 
     def test_baseline_runs_guide_budget_command(self):
-        run(self.tmp, "--init")
+        run(self.tmp, "--init", "--team", "APP")
         cfg = self.cfg()
         cfg["docs"]["guideBudgetCommand"] = "echo 'violation: AGENTS.md over budget'; echo 'violation: x'; exit 1"
         self.put("kojo.json", json.dumps(cfg, indent=2))
@@ -203,7 +203,7 @@ class Setup(unittest.TestCase):
         self.assertIn("FIX:", out)
 
     def test_dry_run_writes_nothing(self):
-        for args in (["--team", "APP", "--dry-run"], ["--init", "--dry-run"]):
+        for args in (["--team", "APP", "--dry-run"], ["--init", "--team", "APP", "--dry-run"]):
             code, out, _ = run(self.tmp, *args)
             self.assertEqual(code, 0, out)
             self.assertFalse(os.path.exists(os.path.join(self.tmp, "kojo.json")), args)
@@ -212,9 +212,15 @@ class Setup(unittest.TestCase):
         for args in (["--team", 'bad"x'], ["--team", "desk"], ["--owner", "a b"], ["--base", "x;rm"], ["--force"]):
             self.assertEqual(run(self.tmp, *args)[0], 2, args)
 
+    def test_init_with_no_team_key_exits_2_and_writes_nothing(self):
+        code, out, err = run(self.tmp, "--init")
+        self.assertEqual(code, 2, out + err)
+        self.assertIn("no team key", err)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "kojo.json")))
+
     def test_notes_old_split_files(self):
         self.put(".kojo/design.json", "{}")
-        code, out, _ = run(self.tmp, "--init")
+        code, out, _ = run(self.tmp, "--init", "--team", "APP")
         self.assertIn("old split file .kojo/design.json", out)
         self.assertTrue(os.path.isfile(os.path.join(self.tmp, ".kojo", "design.json")), "never deletes owner files")
 

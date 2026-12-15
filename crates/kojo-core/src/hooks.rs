@@ -1,0 +1,461 @@
+//! Wires the two guard steps into a repo's agent runtimes: the before-command text check
+//! (kojo guard) and the after-command check (kojo guard --post). Either alone leaves a gap: the
+//! text check cannot see every writer, and the after check needs the before snapshot.
+//!
+//! Each hook names the kojo binary by absolute path and checks its sha256 before running it, so
+//! a different kojo earlier on PATH, or a binary swapped in place, does not run as the guard.
+//! Wiring replaces older kojo guard entries and keeps every other entry as it is.
+
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
+
+/// Tools both steps must cover.
+pub const TOOLS: [&str; 5] = ["Bash", "Write", "Edit", "MultiEdit", "NotebookEdit"];
+/// The matcher wiring writes.
+pub const MATCHER: &str = "Bash|Write|Edit|MultiEdit|NotebookEdit";
+
+/// The pinned path is per machine, so Claude Code gets it in its per-machine settings file
+/// (settings.local.json, which Claude Code keeps out of git). Older guard entries in the shared
+/// settings.json are removed.
+const CLAUDE: &str = ".claude/settings.local.json";
+const CLAUDE_SHARED: &str = ".claude/settings.json";
+const CURSOR: &str = ".cursor/hooks.json";
+const CHECK_HEAD: &str = "h=$( (sha256sum '";
+const CHECK_MID: &str = "' 2>/dev/null || shasum -a 256 '";
+const CHECK_CUT: &str = "') | cut -c1-64); [ \"$h\" = \"";
+const CHECK_FAIL: &str = "\" ] || { echo 'kojo hook: the kojo binary does not match its pinned sha256, so the guard will not run it. The owner runs kojo init.' >&2; exit 2; }; '";
+
+/// The binary this process runs from, canonical, and its sha256.
+pub fn exe_pin() -> Result<(PathBuf, String), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("cannot find the kojo binary: {e}"))?;
+    let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
+    let sha = file_sha(&exe)?;
+    Ok((exe, sha))
+}
+
+fn file_sha(p: &Path) -> Result<String, String> {
+    std::fs::read(p)
+        .map(|b| hex::encode(Sha256::digest(&b)))
+        .map_err(|e| format!("cannot read {}: {e}", p.display()))
+}
+
+/// The hook command: check the pinned sha256, then run the guard. Any failure exits 2.
+pub fn command(exe: &str, sha: &str, post: bool) -> String {
+    let step = if post { "guard --post" } else { "guard" };
+    format!("{CHECK_HEAD}{exe}{CHECK_MID}{exe}{CHECK_CUT}{sha}{CHECK_FAIL}{exe}' {step} || exit 2")
+}
+
+/// (post, exe, sha) when cmd is exactly a command this module writes.
+fn parse(cmd: &str) -> Option<(bool, String, String)> {
+    let rest = cmd.strip_prefix(CHECK_HEAD)?;
+    let (exe, _) = rest.split_once(CHECK_MID)?;
+    let (_, after) = rest.split_once(CHECK_CUT)?;
+    let (sha, _) = after.split_once(CHECK_FAIL)?;
+    if exe.contains('\'') || sha.len() != 64 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    [false, true]
+        .into_iter()
+        .find(|post| command(exe, sha, *post) == cmd)
+        .map(|post| (post, exe.to_string(), sha.to_string()))
+}
+
+/// Any hook command that looks like a kojo guard step (pinned, bare, or the older script).
+fn looks_like_guard(cmd: &str) -> bool {
+    parse(cmd).is_some() || (cmd.contains("kojo") && cmd.contains("guard"))
+}
+
+fn matcher_covers(m: Option<&str>) -> bool {
+    match m.map(str::trim) {
+        None | Some("") | Some("*") => true,
+        Some(m) => {
+            let parts: Vec<&str> = m.split('|').map(str::trim).collect();
+            TOOLS.iter().all(|t| parts.contains(t))
+        }
+    }
+}
+
+/// (command, matcher) for every hook under hooks.<event>, in both the Claude shape (matcher
+/// groups with a hooks list) and the Cursor shape (a flat list of {command}).
+fn commands(v: &Value, event: &str) -> Vec<(String, Option<String>)> {
+    let mut out = Vec::new();
+    for e in v
+        .pointer(&format!("/hooks/{event}"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let m = e.get("matcher").and_then(Value::as_str).map(str::to_string);
+        if let Some(c) = e.get("command").and_then(Value::as_str) {
+            out.push((c.to_string(), m.clone()));
+        }
+        for h in e
+            .get("hooks")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(c) = h.get("command").and_then(Value::as_str) {
+                out.push((c.to_string(), m.clone()));
+            }
+        }
+    }
+    out
+}
+
+fn events(file: &str) -> (&'static [&'static str], &'static [&'static str]) {
+    if file == CURSOR {
+        (
+            &["beforeShellExecution"],
+            &["afterShellExecution", "afterFileEdit"],
+        )
+    } else {
+        (&["PreToolUse"], &["PostToolUse"])
+    }
+}
+
+/// Why the pinned binary cannot be trusted, if it cannot.
+fn pin_problem(exe: &str, sha: &str) -> Option<String> {
+    let p = Path::new(exe);
+    let meta = match std::fs::metadata(p) {
+        Ok(m) => m,
+        Err(_) => return Some(format!("the hook's kojo binary {exe} is missing")),
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let me = current_uid();
+        if meta.uid() != me && meta.uid() != 0 {
+            return Some(format!(
+                "the hook's kojo binary {exe} is owned by another user"
+            ));
+        }
+        if meta.mode() & 0o022 != 0 {
+            return Some(format!(
+                "the hook's kojo binary {exe} is writable by group or others"
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = meta;
+    match file_sha(p) {
+        Ok(s) if s == sha => None,
+        Ok(s) => Some(format!(
+            "the hook's kojo binary {exe} has sha256 {}, not the pinned {} (swapped or upgraded)",
+            &s[..12],
+            &sha[..12]
+        )),
+        Err(e) => Some(e),
+    }
+}
+
+/// The current user's uid, read from /proc or the owner of the home dir (no libc call).
+#[cfg(unix)]
+fn current_uid() -> u32 {
+    use std::os::unix::fs::MetadataExt;
+    if let Ok(s) = std::fs::read_to_string("/proc/self/status") {
+        if let Some(uid) = s
+            .lines()
+            .find(|l| l.starts_with("Uid:"))
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|u| u.parse().ok())
+        {
+            return uid;
+        }
+    }
+    let probe = std::env::temp_dir().join(format!("kojo-uid-{}", std::process::id()));
+    let uid = std::fs::write(&probe, b"")
+        .ok()
+        .and_then(|_| std::fs::metadata(&probe).ok())
+        .map(|m| m.uid())
+        .unwrap_or(0);
+    let _ = std::fs::remove_file(&probe);
+    uid
+}
+
+/// Problems with one runtime file: an edited or unpinned guard command, a matcher that misses a
+/// tool, a missing step, or a pin that no longer matches. (wired at all, problems)
+fn file_problems(file: &str, v: &Value) -> (bool, Vec<String>) {
+    let (pre_events, post_events) = events(file);
+    let mut problems = Vec::new();
+    let mut any = false;
+    let mut step = |evs: &[&str], post: bool, problems: &mut Vec<String>| -> bool {
+        let mut all = true;
+        for ev in evs {
+            let mut found = false;
+            for (c, m) in commands(v, ev) {
+                if !looks_like_guard(&c) {
+                    continue;
+                }
+                any = true;
+                match parse(&c) {
+                    None => problems.push(format!("{file} {ev} has a kojo guard command that is not the pinned form kojo init writes")),
+                    Some((p, _, _)) if p != post => problems.push(format!("{file} {ev} runs the wrong guard step")),
+                    Some((_, exe, sha)) => {
+                        if file != CURSOR && !matcher_covers(m.as_deref()) {
+                            problems.push(format!("{file} {ev} matcher {:?} does not cover all of {}", m.unwrap_or_default(), TOOLS.join(", ")));
+                        } else if let Some(p) = pin_problem(&exe, &sha) {
+                            problems.push(p);
+                        } else {
+                            found = true;
+                        }
+                    }
+                }
+            }
+            all &= found;
+        }
+        all
+    };
+    let pre = step(pre_events, false, &mut problems);
+    let post = step(post_events, true, &mut problems);
+    if any && !pre {
+        problems.push(format!(
+            "{file} does not run kojo guard before each tool call"
+        ));
+    }
+    if any && !post {
+        problems.push(format!(
+            "{file} does not run kojo guard --post after each tool call"
+        ));
+    }
+    problems.dedup();
+    (any, problems)
+}
+
+fn read_json(path: &Path) -> Result<Option<Value>, String> {
+    match std::fs::read_to_string(path) {
+        Err(_) => Ok(None),
+        Ok(t) => serde_json::from_str::<Value>(&t)
+            .map(Some)
+            .map_err(|e| format!("{} is not valid JSON: {e}", path.display())),
+    }
+}
+
+/// Drops every kojo guard hook under hooks.<event> (empty groups too), keeping the rest.
+fn drop_guard(v: &mut Value, event: &str) {
+    let Some(list) = v
+        .pointer_mut(&format!("/hooks/{event}"))
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    list.retain_mut(|e| {
+        if e.get("command")
+            .and_then(Value::as_str)
+            .is_some_and(looks_like_guard)
+        {
+            return false;
+        }
+        if let Some(hs) = e.get_mut("hooks").and_then(Value::as_array_mut) {
+            hs.retain(|h| {
+                !h.get("command")
+                    .and_then(Value::as_str)
+                    .is_some_and(looks_like_guard)
+            });
+            return !hs.is_empty();
+        }
+        true
+    });
+}
+
+fn push_event(v: &mut Value, event: &str, entry: Value) {
+    if !v["hooks"].is_object() {
+        v["hooks"] = json!({});
+    }
+    if !v["hooks"][event].is_array() {
+        v["hooks"][event] = json!([]);
+    }
+    if let Some(a) = v["hooks"][event].as_array_mut() {
+        a.push(entry);
+    }
+}
+
+/// Writes both steps, pinned to this binary, into .claude/settings.local.json and .cursor/hooks.json.
+/// Returns the files it changed.
+pub fn wire(root: &Path) -> Result<Vec<String>, String> {
+    let (exe, sha) = exe_pin()?;
+    wire_with(root, &exe.to_string_lossy(), &sha)
+}
+
+pub fn wire_with(root: &Path, exe: &str, sha: &str) -> Result<Vec<String>, String> {
+    if exe.contains('\'') {
+        return Err(format!("the kojo binary path {exe} has a quote; move it"));
+    }
+    let (pre, post) = (command(exe, sha, false), command(exe, sha, true));
+    let mut changed = Vec::new();
+    for file in [CLAUDE_SHARED, CLAUDE, CURSOR] {
+        let path = root.join(file);
+        let existing = read_json(&path)?;
+        if file == CLAUDE_SHARED && existing.is_none() {
+            continue;
+        }
+        let mut v = existing.unwrap_or_else(|| json!({}));
+        if !v.is_object() {
+            return Err(format!(
+                "{file} is not a JSON object; wire the hooks by hand"
+            ));
+        }
+        let before = v.clone();
+        let (pre_events, post_events) = events(file);
+        for ev in pre_events.iter().chain(post_events) {
+            drop_guard(&mut v, ev);
+        }
+        if file == CLAUDE_SHARED {
+            // Only clean out older guard entries here.
+        } else if file == CURSOR {
+            if v.get("version").is_none() {
+                v["version"] = json!(1);
+            }
+            push_event(
+                &mut v,
+                "beforeShellExecution",
+                json!({"command": pre, "timeout": 10}),
+            );
+            for e in ["afterShellExecution", "afterFileEdit"] {
+                push_event(&mut v, e, json!({"command": post, "timeout": 60}));
+            }
+        } else {
+            push_event(
+                &mut v,
+                "PreToolUse",
+                json!({"matcher": MATCHER, "hooks": [{"type": "command", "command": pre}]}),
+            );
+            push_event(
+                &mut v,
+                "PostToolUse",
+                json!({"matcher": MATCHER, "hooks": [{"type": "command", "command": post}]}),
+            );
+        }
+        if v != before {
+            if let Some(d) = path.parent() {
+                std::fs::create_dir_all(d)
+                    .map_err(|e| format!("cannot create {}: {e}", d.display()))?;
+            }
+            let text = serde_json::to_string_pretty(&v).map_err(|e| e.to_string())? + "\n";
+            std::fs::write(&path, text).map_err(|e| format!("cannot write {file}: {e}"))?;
+            changed.push(file.to_string());
+        }
+    }
+    Ok(changed)
+}
+
+/// Ok(summary) when at least one runtime file runs both pinned steps for every tool and no file
+/// has a broken guard entry; Err(why) otherwise.
+pub fn check(root: &Path) -> Result<String, String> {
+    let mut good = Vec::new();
+    let mut problems = Vec::new();
+    for file in [CLAUDE_SHARED, CLAUDE, CURSOR] {
+        let Some(v) = read_json(&root.join(file))? else {
+            continue;
+        };
+        let (any, p) = file_problems(file, &v);
+        if any && p.is_empty() {
+            good.push(file);
+        }
+        problems.extend(p);
+    }
+    if !problems.is_empty() {
+        return Err(problems.join("; "));
+    }
+    if good.is_empty() {
+        return Err(format!("neither {CLAUDE} nor {CURSOR} runs kojo guard before and kojo guard --post after each tool call"));
+    }
+    Ok(format!(
+        "pinned before and after guard steps wired in {}",
+        good.join(", ")
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fake_exe(d: &Path) -> (String, String) {
+        let p = d.join("bin/kojo");
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, b"#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let sha = file_sha(&p).unwrap();
+        (p.display().to_string(), sha)
+    }
+
+    #[test]
+    fn wire_adds_both_pinned_steps_and_check_passes() {
+        let d = tempfile::tempdir().unwrap();
+        let (exe, sha) = fake_exe(d.path());
+        assert!(check(d.path()).is_err());
+        assert_eq!(wire_with(d.path(), &exe, &sha).unwrap().len(), 2);
+        assert!(check(d.path()).is_ok(), "{:?}", check(d.path()));
+        assert!(
+            wire_with(d.path(), &exe, &sha).unwrap().is_empty(),
+            "wiring twice changes nothing"
+        );
+        let c: Value =
+            serde_json::from_str(&std::fs::read_to_string(d.path().join(CURSOR)).unwrap()).unwrap();
+        for e in [
+            "beforeShellExecution",
+            "afterShellExecution",
+            "afterFileEdit",
+        ] {
+            assert_eq!(commands(&c, e).len(), 1, "{e}");
+        }
+        assert!(parse(&command(&exe, &sha, true)).is_some_and(|p| p.0));
+    }
+
+    #[test]
+    fn round10_a_swapped_binary_fails_check_and_the_hook_refuses_it() {
+        let d = tempfile::tempdir().unwrap();
+        let (exe, sha) = fake_exe(d.path());
+        wire_with(d.path(), &exe, &sha).unwrap();
+        std::fs::write(&exe, b"#!/bin/sh\necho swapped\n").unwrap();
+        let e = check(d.path()).unwrap_err();
+        assert!(e.contains("not the pinned"), "{e}");
+        let o = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(command(&exe, &sha, false))
+            .output()
+            .unwrap();
+        assert_eq!(
+            o.status.code(),
+            Some(2),
+            "the hook itself refuses a swapped binary"
+        );
+        assert!(!String::from_utf8_lossy(&o.stdout).contains("swapped"));
+    }
+
+    #[test]
+    fn round10_bare_or_edited_commands_and_narrow_matchers_fail() {
+        let d = tempfile::tempdir().unwrap();
+        let (exe, sha) = fake_exe(d.path());
+        std::fs::create_dir_all(d.path().join(".claude")).unwrap();
+        let bare = r#"{"hooks":{"PreToolUse":[{"matcher":"Bash|Write|Edit|MultiEdit|NotebookEdit","hooks":[{"type":"command","command":"kojo guard"}]}],"PostToolUse":[{"matcher":"Bash|Write|Edit|MultiEdit|NotebookEdit","hooks":[{"type":"command","command":"echo kojo guard --post"}]}]}}"#;
+        std::fs::write(d.path().join(CLAUDE), bare).unwrap();
+        let e = check(d.path()).unwrap_err();
+        assert!(e.contains("not the pinned form"), "{e}");
+        let narrow = json!({"hooks": {
+            "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": command(&exe, &sha, false)}]}],
+            "PostToolUse": [{"matcher": "Bash|Write", "hooks": [{"type": "command", "command": command(&exe, &sha, true)}]}]
+        }});
+        std::fs::write(d.path().join(CLAUDE), narrow.to_string()).unwrap();
+        let e = check(d.path()).unwrap_err();
+        assert!(e.contains("does not cover"), "{e}");
+        // Re-wiring replaces the broken guard entries and keeps the owner's other hooks.
+        let mut v = narrow.clone();
+        v["hooks"]["PreToolUse"].as_array_mut().unwrap().push(
+            json!({"matcher": "Bash", "hooks": [{"type": "command", "command": "echo mine"}]}),
+        );
+        std::fs::write(d.path().join(CLAUDE), v.to_string()).unwrap();
+        wire_with(d.path(), &exe, &sha).unwrap();
+        assert!(check(d.path()).is_ok(), "{:?}", check(d.path()));
+        let v: Value =
+            serde_json::from_str(&std::fs::read_to_string(d.path().join(CLAUDE)).unwrap()).unwrap();
+        let pre = commands(&v, "PreToolUse");
+        assert_eq!(pre.len(), 2);
+        assert!(pre.iter().any(|(c, _)| c == "echo mine"));
+    }
+}

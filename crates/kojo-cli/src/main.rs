@@ -1,0 +1,630 @@
+//! `kojo`: one binary for the Kojo software factory.
+//! Simple outside (`kojo init`, `kojo doctor`, one `kojo.json`), deterministic inside.
+
+mod doctor;
+mod init;
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use kojo_core::gates::{self, Ctx};
+use kojo_core::report::Report;
+use kojo_core::{config, guard, install};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+#[derive(Parser)]
+#[command(
+    name = "kojo",
+    version,
+    about = "Kojo: a universal, vendor-free software factory. Every failure prints one exact FIX line."
+)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Onboard a repo: detect, ask 5 questions, write kojo.json (never overwrites).
+    Init(init::InitArgs),
+    /// Check that the repo, kojo.json, adapters, guard and skills are ready.
+    Doctor {
+        #[arg(long)]
+        repo_root: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Validate kojo.json (schema, invariants, adapters; paths with --repo-root).
+    Config {
+        path: Option<PathBuf>,
+        #[arg(long)]
+        repo_root: Option<PathBuf>,
+        #[arg(long)]
+        print_effective: bool,
+    },
+    /// Run one deterministic gate. Fixed exit codes, FIX lines on failure.
+    Check(CheckArgs),
+    /// PreToolUse hook: reads hook JSON on stdin, answers allow, ask or deny, and snapshots
+    /// the protected paths. With --post (PostToolUse): restores any protected path the command
+    /// changed and blocks (exit 2).
+    Guard {
+        /// Check the binary against its pinned <exe>.sha256.
+        #[arg(long)]
+        verify: bool,
+        /// The after-command check (PostToolUse hook).
+        #[arg(long)]
+        post: bool,
+        /// Owner only, in a terminal outside the agent: record the repo as it is now as the
+        /// checked state, clearing a refused step.
+        #[arg(long)]
+        accept: bool,
+    },
+    /// Rehearse one card locally: temp clone, synthetic branch, 1-line note, every core gate. No push, no merge.
+    Try {
+        #[arg(long)]
+        repo_root: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+        /// Keep the temp clone for debugging (default: always removed).
+        #[arg(long)]
+        keep: bool,
+        /// Print the plan without creating anything.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Install hash-pinned skills for a runtime.
+    Install {
+        #[arg(long, required_unless_present = "verify")]
+        harness: Option<String>,
+        #[arg(long)]
+        target: Option<PathBuf>,
+        /// Skills plugin folder (skills/, skills.lock.json). Default: found from the current dir.
+        #[arg(long)]
+        source: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        /// Only verify skills.lock.json against the skills folder.
+        #[arg(long)]
+        verify: bool,
+    },
+}
+
+#[derive(Args)]
+struct CheckArgs {
+    #[arg(long, global = true)]
+    repo_root: Option<PathBuf>,
+    /// Print the report as JSON.
+    #[arg(long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    gate: Gate,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum HashKind {
+    Spec,
+    Contract,
+}
+
+#[derive(Subcommand)]
+enum Gate {
+    /// Branch is <prefix><KEY>-<id>-<slug>. 0 ok, 1 invalid.
+    BranchName {
+        name: String,
+        #[arg(long)]
+        key: Option<String>,
+    },
+    /// Changed lines under the cap. 0 ok, 12 over.
+    SliceSize {
+        #[arg(long)]
+        base: Option<String>,
+        #[arg(long)]
+        cap: Option<u64>,
+    },
+    /// Tier 0 decided by code. 0 tier:0, 13 tier:1.
+    Tier0 {
+        #[arg(long)]
+        base: Option<String>,
+    },
+    /// No new skips, suppressions, deleted tests, loosened thresholds. 0 ok, 21 worse.
+    Ratchet {
+        #[arg(long)]
+        base: Option<String>,
+    },
+    /// Design tokens and forbidden patterns in added lines. 0 ok, 19 findings.
+    Tokens {
+        #[arg(long)]
+        base: Option<String>,
+    },
+    /// No file in the branch diff is a protected path (CI workflows, hooks, kojo.json...). 0 ok, 22 touched.
+    ProtectedPaths {
+        #[arg(long)]
+        base: Option<String>,
+    },
+    /// Changed files inside allowed paths, outside protected paths. 0 ok, 15 drift.
+    Scope {
+        #[arg(long)]
+        spec: Option<PathBuf>,
+        #[arg(long)]
+        allowed: Vec<String>,
+        #[arg(long)]
+        base: Option<String>,
+    },
+    /// Daily proactive card cap per station. 0 under, 16 at cap.
+    Cap {
+        #[arg(long)]
+        station: String,
+        #[arg(long)]
+        state: PathBuf,
+        #[arg(long)]
+        cap: Option<u64>,
+        #[arg(long)]
+        record: bool,
+        #[arg(long)]
+        card: Option<String>,
+        /// YYYY-MM-DD (default: today).
+        #[arg(long)]
+        date: Option<String>,
+        /// Day boundary offset like +05:30 (default: local time).
+        #[arg(long)]
+        utc_offset: Option<String>,
+    },
+    /// HEAD contains the latest base tip. 0 fresh, 10 stale.
+    Fresh {
+        #[arg(long)]
+        base: Option<String>,
+        #[arg(long, default_value = "origin")]
+        remote: String,
+        #[arg(long)]
+        no_fetch: bool,
+    },
+    /// sha256 of a frozen spec body or criteria contract. 0, 1 on missing markers.
+    #[command(alias = "hashes")]
+    Hash {
+        #[arg(value_enum)]
+        kind: HashKind,
+        file: PathBuf,
+    },
+    /// Same failure on the same SHA is sent once. 0 new, 20 seen.
+    Failsig {
+        #[arg(long)]
+        card: String,
+        #[arg(long)]
+        sha: String,
+        #[arg(long)]
+        check: String,
+        #[arg(long)]
+        status: String,
+        #[arg(long)]
+        log: Option<PathBuf>,
+        #[arg(long)]
+        state: Option<PathBuf>,
+        #[arg(long)]
+        record: bool,
+    },
+    /// PR body has every required part. 0 ok, 14 missing.
+    PrBody {
+        file: PathBuf,
+        #[arg(long)]
+        docs: bool,
+        #[arg(long, default_value_t = 40)]
+        max_lines: usize,
+    },
+    /// Ready for the owner, from a normalized PR snapshot (vcs adapter JSON). 0 ready, 1 not, 3 unknown.
+    Ready {
+        /// PrSnapshot JSON file, or - for stdin.
+        #[arg(long)]
+        snapshot: PathBuf,
+        #[arg(long)]
+        sha: String,
+        #[arg(long)]
+        base: Option<String>,
+        #[arg(long, default_value = "kojo:stop")]
+        stop_label: String,
+        #[arg(long)]
+        critic_sha: Option<String>,
+        #[arg(long)]
+        witness_sha: Option<String>,
+        #[arg(long)]
+        sentinel_sha: Option<String>,
+        /// The card carries a security or migration flag (Sentinel required). Additive:
+        /// a flag:* label on the PR also requires Sentinel.
+        #[arg(long)]
+        flagged: bool,
+        /// GateVerdict JSON (an array, or {"verdicts": [...]}). Critic and Witness, and
+        /// Sentinel when flagged, each need a PASS verdict on --sha.
+        #[arg(long)]
+        verdicts: Option<PathBuf>,
+    },
+}
+
+/// --repo-root, else the git top level of the current dir, else the current dir.
+pub fn resolve_root(given: Option<&Path>) -> PathBuf {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    match given {
+        Some(p) => std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()),
+        None => kojo_core::git::toplevel(&cwd).unwrap_or(cwd),
+    }
+}
+
+fn emit(r: &Report, json: bool) -> i32 {
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&r.to_json()).unwrap_or_default()
+        );
+    } else {
+        print!("{}", r.text());
+    }
+    r.code
+}
+
+fn read_snapshot(p: &Path) -> Result<kojo_core::protocol::PrSnapshot, String> {
+    let text = if p == Path::new("-") {
+        let mut s = String::new();
+        std::io::stdin()
+            .read_to_string(&mut s)
+            .map_err(|e| e.to_string())?;
+        s
+    } else {
+        std::fs::read_to_string(p).map_err(|e| format!("cannot read {}: {e}", p.display()))?
+    };
+    serde_json::from_str(&text).map_err(|e| format!("snapshot is not a PrSnapshot: {e}"))
+}
+
+fn read_verdicts(p: &Path) -> Result<Vec<kojo_core::protocol::GateVerdict>, String> {
+    let text =
+        std::fs::read_to_string(p).map_err(|e| format!("cannot read {}: {e}", p.display()))?;
+    let v: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("verdicts are not JSON: {e}"))?;
+    let list = v.get("verdicts").cloned().unwrap_or(v);
+    serde_json::from_value(list).map_err(|e| format!("verdicts are not GateVerdicts: {e}"))
+}
+
+fn run_check(a: CheckArgs) -> i32 {
+    let root = resolve_root(a.repo_root.as_deref());
+    let gate_base = match &a.gate {
+        Gate::SliceSize { base, .. }
+        | Gate::Tier0 { base }
+        | Gate::Ratchet { base }
+        | Gate::Tokens { base }
+        | Gate::ProtectedPaths { base }
+        | Gate::Scope { base, .. } => base.clone(),
+        _ => None,
+    };
+    let ctx = Ctx::for_base(&root, gate_base.as_deref());
+    let r = match a.gate {
+        Gate::BranchName { name, key } => gates::branch_name(&ctx, &name, key.as_deref()),
+        Gate::SliceSize { base, cap } => gates::slice_size(&ctx, base.as_deref(), cap),
+        Gate::Tier0 { base } => gates::tier0(&ctx, base.as_deref()),
+        Gate::Ratchet { base } => gates::ratchet(&ctx, base.as_deref()),
+        Gate::Tokens { base } => gates::tokens(&ctx, base.as_deref()),
+        Gate::ProtectedPaths { base } => gates::protected_paths(&ctx, base.as_deref()),
+        Gate::Scope {
+            spec,
+            allowed,
+            base,
+        } => gates::scope(&ctx, spec.as_deref(), &allowed, base.as_deref()),
+        Gate::Cap {
+            station,
+            state,
+            cap,
+            record,
+            card,
+            date,
+            utc_offset,
+        } => {
+            let date = match (date, utc_offset) {
+                (Some(d), _) => Some(d),
+                (None, Some(o)) => match gates::today(Some(&o)) {
+                    Ok(d) => Some(d),
+                    Err(e) => {
+                        let mut r = Report::new();
+                        r.out(format!("CAP   unknown: {e}"));
+                        r.fix("pass --utc-offset like +05:30, or --date YYYY-MM-DD");
+                        return emit(&r.done(gates::EXIT_CAP), a.json);
+                    }
+                },
+                _ => None,
+            };
+            gates::cap(
+                &ctx,
+                &gates::CapArgs {
+                    station: &station,
+                    state: &state,
+                    cap,
+                    record,
+                    card: card.as_deref(),
+                    date,
+                },
+            )
+        }
+        Gate::Fresh {
+            base,
+            remote,
+            no_fetch,
+        } => gates::fresh(&ctx, base.as_deref(), &remote, no_fetch),
+        Gate::Hash { kind, file } => gates::hash(
+            match kind {
+                HashKind::Spec => "spec",
+                HashKind::Contract => "contract",
+            },
+            &file,
+        ),
+        Gate::Failsig {
+            card,
+            sha,
+            check,
+            status,
+            log,
+            state,
+            record,
+        } => gates::failsig(&gates::FailsigArgs {
+            card: &card,
+            sha: &sha,
+            check: &check,
+            status: &status,
+            log: log.as_deref(),
+            state: state.as_deref(),
+            record,
+        }),
+        Gate::PrBody {
+            file,
+            docs,
+            max_lines,
+        } => gates::pr_body(&file, docs, max_lines),
+        Gate::Ready {
+            snapshot,
+            sha,
+            base,
+            stop_label,
+            critic_sha,
+            witness_sha,
+            sentinel_sha,
+            flagged,
+            verdicts,
+        } => {
+            let base = base.unwrap_or_else(|| ctx.base_name());
+            let verdicts = match verdicts.as_deref().map(read_verdicts).transpose() {
+                Ok(v) => v.unwrap_or_default(),
+                Err(e) => {
+                    let mut r = Report::new();
+                    r.out(format!("UNKNOWN {e}. Unknown counts as not ready."));
+                    r.fix("pass the recorded gate verdicts as JSON with --verdicts <file>");
+                    return emit(&r.done(3), a.json);
+                }
+            };
+            gates::ready(
+                read_snapshot(&snapshot),
+                &gates::ReadyArgs {
+                    sha: &sha,
+                    base: &base,
+                    stop_label: &stop_label,
+                    critic_sha: critic_sha.as_deref(),
+                    witness_sha: witness_sha.as_deref(),
+                    sentinel_sha: sentinel_sha.as_deref(),
+                    flagged,
+                    verdicts: &verdicts,
+                },
+            )
+        }
+    };
+    emit(&r, a.json)
+}
+
+fn run_guard(verify: bool, post: bool, accept: bool) -> i32 {
+    if accept {
+        use std::io::IsTerminal;
+        if !std::io::stdin().is_terminal() && std::env::var_os("KOJO_GUARD_ACCEPT_NO_TTY").is_none()
+        {
+            eprintln!(
+                "kojo guard --accept runs only from the owner's terminal (stdin is not a terminal)"
+            );
+            return 2;
+        }
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let Some(root) = kojo_core::git::toplevel(&cwd) else {
+            eprintln!("kojo guard --accept: not in a git repo");
+            return 1;
+        };
+        return match kojo_core::post_guard::accept(&root) {
+            Ok(s) => {
+                println!("ACCEPTED {s}");
+                0
+            }
+            Err(e) => {
+                eprintln!("ERROR {e}");
+                1
+            }
+        };
+    }
+    let exe = std::env::current_exe().ok();
+    let tamper = exe
+        .as_deref()
+        .map(guard::tamper_state)
+        .unwrap_or(guard::Tamper::Missing);
+    if verify {
+        println!("kojo-guard: {}", tamper.name());
+        if tamper == guard::Tamper::Ok {
+            return 0;
+        }
+        eprintln!("FIX: the owner pins the binary: sha256sum \"$(command -v kojo)\" | cut -d' ' -f1 > \"$(command -v kojo).sha256\"");
+        return 3;
+    }
+    guard::install_panic_hook();
+    let mut raw = String::new();
+    if std::io::stdin().read_to_string(&mut raw).is_err() {
+        let d = guard::unreadable_input();
+        println!("{}", d.to_json());
+        return d.exit_code();
+    }
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let root = kojo_core::git::toplevel(&cwd);
+    if post {
+        let blocked = |msg: &str| {
+            let a = kojo_core::post_guard::After::problem(msg);
+            eprintln!("{}", a.message());
+            println!("{}", a.to_json());
+            a.exit_code()
+        };
+        if raw.trim().is_empty() {
+            return blocked("the hook input is empty, so the step cannot be checked");
+        }
+        let Some(root) = root else {
+            let git_runs = std::process::Command::new("git")
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| o.status.success());
+            if !git_runs {
+                return blocked(
+                    "git is not installed or does not run, so protected paths cannot be checked",
+                );
+            }
+            println!("{}", serde_json::json!({"continue": true}));
+            return 0;
+        };
+        let a = kojo_core::post_guard::check(&raw, &root);
+        for w in &a.warnings {
+            eprintln!("kojo guard: warning: {w}");
+        }
+        if !a.clean() {
+            eprintln!("{}", a.message());
+        }
+        println!("{}", a.to_json());
+        return a.exit_code();
+    }
+    let mut d = guard::decide(&raw, root.as_deref(), tamper);
+    if let Some(root) = root.as_deref() {
+        if d.permission != guard::Permission::Deny {
+            if let Some((deny, why)) =
+                kojo_core::post_guard::before(&raw, root, d.permission == guard::Permission::Ask)
+            {
+                d = d.stronger(deny, &why);
+            }
+        }
+    }
+    if let Some(reason) = &d.reason {
+        eprintln!("{reason}");
+    }
+    println!("{}", d.to_json());
+    d.exit_code()
+}
+
+fn run_try(root: &Path, json: bool, keep: bool, dry_run: bool) -> i32 {
+    let opts = kojo_core::try_run::TryOpts {
+        root: root.to_path_buf(),
+        keep,
+        dry_run,
+        exe: std::env::current_exe().ok(),
+    };
+    let o = kojo_core::try_run::run(&opts, &doctor::try_step);
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&o.to_json()).unwrap_or_default()
+        );
+    } else {
+        print!("{}", o.text());
+    }
+    o.code
+}
+
+fn run_install(
+    harness: Option<String>,
+    target: Option<PathBuf>,
+    source: Option<PathBuf>,
+    dry_run: bool,
+    verify: bool,
+) -> i32 {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let plugin = match source {
+        Some(s) => Some(install::Plugin { root: s }),
+        None => install::find_plugin(&cwd),
+    };
+    let Some(plugin) = plugin else {
+        let mut r = Report::new();
+        r.out("STOP  no skills plugin found (skills/ and skills.lock.json)");
+        r.fix("pass --source <plugin dir> or set KOJO_PLUGIN_DIR");
+        return emit(&r.done(2), false);
+    };
+    if verify {
+        return emit(&install::verify(&plugin), false);
+    }
+    let h = harness.unwrap_or_default();
+    let known = install::HARNESSES.contains(&h.as_str())
+        || kojo_core::adapters::find(kojo_core::adapters::Slot::Runtime, &h).is_some();
+    if !known {
+        let mut r = Report::new();
+        r.out(format!("STOP  unknown harness {h}"));
+        r.fix(format!(
+            "use one of {} (or custom with --target)",
+            install::HARNESSES.join(", ")
+        ));
+        return emit(&r.done(2), false);
+    }
+    let code = emit(
+        &install::install(&plugin, &h, target.as_deref(), dry_run),
+        false,
+    );
+    if dry_run {
+        return code;
+    }
+    // Skills alone leave the guard unwired; wire both steps in the repo this runs in.
+    // Only a Kojo-ready repo (kojo.json at its root) is wired; kojo init wires the rest.
+    let ready = kojo_core::git::toplevel(&cwd).filter(|t| t.join(kojo_core::CONFIG_NAME).is_file());
+    match ready.map(|t| kojo_core::hooks::wire(&t)) {
+        Some(Ok(c)) if !c.is_empty() => {
+            eprintln!(
+                "WIRED kojo guard (before) and kojo guard --post (after) in {}",
+                c.join(", ")
+            );
+            code
+        }
+        Some(Err(e)) => {
+            eprintln!("ERROR hooks: {e}");
+            eprintln!("FIX: wire PreToolUse kojo guard and PostToolUse kojo guard --post by hand, then run kojo doctor");
+            code.max(1)
+        }
+        _ => code,
+    }
+}
+
+fn main() {
+    let cli = Cli::parse();
+    let code = match cli.cmd {
+        Cmd::Init(a) => init::run(a),
+        Cmd::Doctor { repo_root, json } => doctor::run(&resolve_root(repo_root.as_deref()), json),
+        Cmd::Config {
+            path,
+            repo_root,
+            print_effective,
+        } => {
+            let root = repo_root.as_deref().map(|r| resolve_root(Some(r)));
+            let path = path.unwrap_or_else(|| {
+                root.clone()
+                    .unwrap_or_else(|| resolve_root(None))
+                    .join(kojo_core::CONFIG_NAME)
+            });
+            emit(&config::run(&path, root.as_deref(), print_effective), false)
+        }
+        Cmd::Check(a) => run_check(a),
+        Cmd::Guard {
+            verify,
+            post,
+            accept,
+        } => run_guard(verify, post, accept),
+        Cmd::Try {
+            repo_root,
+            json,
+            keep,
+            dry_run,
+        } => run_try(&resolve_root(repo_root.as_deref()), json, keep, dry_run),
+        Cmd::Install {
+            harness,
+            target,
+            source,
+            dry_run,
+            verify,
+        } => run_install(harness, target, source, dry_run, verify),
+    };
+    std::process::exit(code);
+}

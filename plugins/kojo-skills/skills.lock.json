@@ -1,5 +1,16 @@
 {
   "algorithm": "sha256",
+  "harness": {
+    "claude.yaml": {
+      "sha256": "1be706a5a2780abbdab2e7dae13e5d2be312611271e52d1038441547357012a2"
+    },
+    "codex.yaml": {
+      "sha256": "bae6ee99a0c01c94701cab304b483b38996242afc8b983aabde1b7d7bbdeaeb0"
+    },
+    "grok.yaml": {
+      "sha256": "7c565f5034e847b6ff20c66fa0bde47f5e8d39a297b4fc42f8ba68ef86853c0a"
+    }
+  },
   "schema": 1,
   "skills": {
     "kojo-architecture-sweep": {

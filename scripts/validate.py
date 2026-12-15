@@ -267,6 +267,8 @@ def check_plugin(name, root):
             err(full, "needs a top-level hooks object")
             continue
         for cmd in re.findall(r'"command":\s*"([^"]+)"', open(full, encoding="utf-8").read()):
+            if cmd.startswith("kojo guard"):
+                continue  # the kojo binary on PATH; "|| exit 2" fails closed when it is missing
             script = cmd.replace("${CLAUDE_PLUGIN_ROOT}/", "").replace("${CURSOR_PLUGIN_ROOT}/", "")
             if script.startswith("./"):
                 script = script[2:]
@@ -315,7 +317,7 @@ def main():
         check_docs(src, skills)
         summary.append("%s: %d skills, %d rules, %d agents, %d commands" % (name, len(skills), len(rules), len(counts.get("agents", [])), len(counts.get("commands", []))))
     for dp, dn, files in os.walk(ROOT):
-        dn[:] = [d for d in dn if d != ".git"]
+        dn[:] = [d for d in dn if d not in (".git", "node_modules")]
         for f in files:
             scan_text(os.path.join(dp, f))
     for line in summary:

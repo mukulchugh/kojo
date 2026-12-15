@@ -44,6 +44,9 @@ Desk -> Spec -> Maker -> Critic (+ Sentinel on flags) -> Witness -> Merge packet
 
 | Path | Purpose |
 |---|---|
+| [`ARCHITECTURE.md`](ARCHITECTURE.md) | Universal, vendor-free architecture: core protocol, 6 adapter slots, onboarding flow |
+| [`crates/`](crates/) | Rust `kojo` CLI (`init`, `doctor`, `config`, `check`, `guard`, `try`, `install`): `cargo build --release`. `kojo try` rehearses one card in a temp clone and prints a pass/fail table (no push, no merge) |
+| [`packages/kojo-edge/`](packages/kojo-edge/README.md) | TypeScript edge control plane: signed webhook relay, local or custom queue, worker, tracker sync, HTTP server. Calls `kojo` for every decision. `npm test` |
 | [`SETUP.md`](SETUP.md) | End-to-end checklist to create bots, connectors, Linear labels, and QStash |
 | [`shared-template.md`](shared-template.md) | Prompt header prepended to every station |
 | [`conventions.md`](conventions.md) | Hard rules, handoff contract, SHA-bound verdicts, and gates |

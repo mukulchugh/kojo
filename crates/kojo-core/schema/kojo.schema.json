@@ -1,0 +1,1065 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:kojo:schema:kojo:2.0.0",
+  "title": "Kojo repo config (kojo.json at the repo root)",
+  "description": "The one Kojo repo file (kojo.json at the repo root). schemaVersion 2.0.0 adds the 6 pluggable adapter slots. 1.0.0 and 1.1.0 files stay valid.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "repo",
+    "docs",
+    "commands",
+    "boundaries",
+    "design",
+    "preview",
+    "ratchet",
+    "signals"
+  ],
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "Optional pointer to this schema for editors."
+    },
+    "schemaVersion": {
+      "enum": [
+        "1.0.0",
+        "1.1.0",
+        "2.0.0"
+      ],
+      "default": "2.0.0",
+      "description": "Config contract version. 1.1.0 adds design allowlists and warn patterns. 2.0.0 adds adapters. Bump only with a migration note."
+    },
+    "notes": {
+      "type": "array",
+      "maxItems": 50,
+      "items": {
+        "type": "string",
+        "maxLength": 300
+      },
+      "description": "Free text for humans (for example which commands are unverified). Never read as instructions."
+    },
+    "repo": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "defaultBaseBranch",
+        "branchPrefix",
+        "issueKeyPattern",
+        "ownerHandle",
+        "allowAutoMerge"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$",
+          "description": "owner/repo slug."
+        },
+        "defaultBaseBranch": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._/-]{1,100}$",
+          "description": "Branch every PR targets (G1). Example: staging."
+        },
+        "branchPrefix": {
+          "type": "string",
+          "pattern": "^[a-z0-9._-]+/$",
+          "default": "kojo/",
+          "description": "Branches are <prefix><ISSUE-KEY>-<slug>."
+        },
+        "issueKeyPattern": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 120,
+          "x-kojo-regex": true,
+          "description": "Regex a tracker key must match, for example ^[A-Z][A-Z0-9]+-[0-9]+$."
+        },
+        "ownerHandle": {
+          "type": "string",
+          "pattern": "^@?[A-Za-z0-9][A-Za-z0-9-]{0,38}$",
+          "description": "The one human who merges, releases and runs migrations."
+        },
+        "maxWipPrs": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 5,
+          "default": 5,
+          "description": "Open Kojo PR cap (G10). Can be lowered, never raised above 5."
+        },
+        "maxSliceLines": {
+          "type": "integer",
+          "minimum": 50,
+          "maximum": 1000,
+          "default": 1000,
+          "description": "Max changed lines per PR (G9). Can be lowered, never raised above 1000."
+        },
+        "requireRebaseOnBase": {
+          "type": "boolean",
+          "description": "PR branch must contain the tip of the base branch before review and proof (G1).",
+          "default": true
+        },
+        "allowAutoMerge": {
+          "const": false,
+          "x-kojo-invariant": "Kojo never merges. A human merges every PR.",
+          "description": "Safety invariant. Must be false."
+        },
+        "stack": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Detected stack. Used by setup and by humans, not required by gates.",
+          "properties": {
+            "languages": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "pattern": "^[a-z0-9+#.-]{1,30}$"
+              }
+            },
+            "packageManager": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "pattern": "^[a-z0-9.@-]{1,40}$"
+            },
+            "monorepo": {
+              "type": "boolean",
+              "default": false
+            },
+            "workspaceGlobs": {
+              "type": "array",
+              "description": "Workspace package roots, for example apps/* or packages/*.",
+              "items": {
+                "$ref": "#/$defs/glob"
+              },
+              "uniqueItems": true,
+              "minItems": 0,
+              "default": []
+            }
+          }
+        }
+      }
+    },
+    "adapters": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The 6 pluggable adapter slots (schemaVersion 2.0.0). Core never depends on a vendor; every peripheral lives here.",
+      "properties": {
+        "runtime": {
+          "$ref": "#/$defs/adapter"
+        },
+        "vcs": {
+          "$ref": "#/$defs/adapter"
+        },
+        "tracker": {
+          "$ref": "#/$defs/adapter"
+        },
+        "preview": {
+          "$ref": "#/$defs/adapter"
+        },
+        "queue": {
+          "$ref": "#/$defs/adapter"
+        },
+        "signals": {
+          "$ref": "#/$defs/adapter"
+        }
+      }
+    },
+    "docs": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "agentsGuide",
+        "decisionsDir"
+      ],
+      "properties": {
+        "agentsGuide": {
+          "$ref": "#/$defs/relPath",
+          "default": "AGENTS.md",
+          "description": "Root agent guide. Wins when another doc disagrees."
+        },
+        "designGuide": {
+          "$ref": "#/$defs/relPathOrNull",
+          "default": "DESIGN.md",
+          "description": "UI rules and tokens. null when the repo has no UI."
+        },
+        "decisionsDir": {
+          "$ref": "#/$defs/relPath",
+          "default": "docs/decisions",
+          "description": "Where decision records (ADRs) live."
+        },
+        "decisionsIndex": {
+          "$ref": "#/$defs/relPathOrNull",
+          "default": "docs/decisions/README.md"
+        },
+        "platformLimits": {
+          "$ref": "#/$defs/relPathOrNull",
+          "default": "docs/decisions/platform-limits.md"
+        },
+        "qualityFile": {
+          "$ref": "#/$defs/relPathOrNull",
+          "default": "quality.md",
+          "description": "Optional quality log. null means none."
+        },
+        "proceduresDir": {
+          "$ref": "#/$defs/relPathOrNull",
+          "description": "Deep procedures and gotchas. null means none."
+        },
+        "prTemplate": {
+          "$ref": "#/$defs/relPathOrNull",
+          "description": "PR template path. null means none."
+        },
+        "guideBudgetCommand": {
+          "$ref": "#/$defs/command",
+          "description": "Command that fails when a guide is over budget. null means no enforced budget."
+        },
+        "docBudgets": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Size budgets by guide type. Guides hold current truth only, so they stay small.",
+          "properties": {
+            "root": {
+              "$ref": "#/$defs/budget"
+            },
+            "folder": {
+              "$ref": "#/$defs/budget"
+            },
+            "pointer": {
+              "$ref": "#/$defs/budget"
+            },
+            "procedure": {
+              "$ref": "#/$defs/budget"
+            },
+            "design": {
+              "$ref": "#/$defs/budget"
+            },
+            "decision": {
+              "$ref": "#/$defs/budget"
+            }
+          }
+        }
+      }
+    },
+    "commands": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Exact runnable command per gate. A string runs. null means unavailable, so the run reports it under 'What did not run'.",
+      "required": [
+        "install",
+        "typecheck",
+        "lint",
+        "unitTest",
+        "integrationTest",
+        "e2eTest",
+        "a11yTest",
+        "build",
+        "designTokenCheck",
+        "deadCodeCheck"
+      ],
+      "properties": {
+        "install": {
+          "$ref": "#/$defs/command",
+          "description": "Install dependencies."
+        },
+        "typecheck": {
+          "$ref": "#/$defs/command",
+          "description": "Static type check."
+        },
+        "lint": {
+          "$ref": "#/$defs/command",
+          "description": "Lint."
+        },
+        "unitTest": {
+          "$ref": "#/$defs/command",
+          "description": "Fast unit tests."
+        },
+        "integrationTest": {
+          "$ref": "#/$defs/command",
+          "description": "Integration tests."
+        },
+        "e2eTest": {
+          "$ref": "#/$defs/command",
+          "description": "End to end tests against a running app or preview."
+        },
+        "a11yTest": {
+          "$ref": "#/$defs/command",
+          "description": "Accessibility checks."
+        },
+        "build": {
+          "$ref": "#/$defs/command",
+          "description": "Production build."
+        },
+        "designTokenCheck": {
+          "$ref": "#/$defs/command",
+          "description": "Fails on off-token colors, spacing or fonts."
+        },
+        "deadCodeCheck": {
+          "$ref": "#/$defs/command",
+          "description": "Finds unused exports, files or dependencies."
+        }
+      }
+    },
+    "boundaries": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "protectedPaths",
+        "riskPaths",
+        "tier0EligiblePaths",
+        "tier0BlockedPaths",
+        "primitiveDirs",
+        "forbiddenPatterns"
+      ],
+      "properties": {
+        "protectedPaths": {
+          "type": "array",
+          "uniqueItems": true,
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/glob"
+          },
+          "contains": {
+            "const": "kojo.json"
+          },
+          "x-kojo-contains-fix": "add \"kojo.json\" so no agent can edit its own config or ratchet baseline",
+          "description": "Never edited without owner approval. Must include kojo.json."
+        },
+        "riskPaths": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "blast",
+            "complexity",
+            "damage"
+          ],
+          "description": "Globs that raise a risk axis to high on any diff touching them.",
+          "properties": {
+            "blast": {
+              "type": "array",
+              "description": "Wide-reach code: shared libs, core types, routing.",
+              "items": {
+                "$ref": "#/$defs/glob"
+              },
+              "uniqueItems": true,
+              "minItems": 0,
+              "default": []
+            },
+            "complexity": {
+              "type": "array",
+              "description": "Hard-to-reason code: concurrency, parsers, state machines.",
+              "items": {
+                "$ref": "#/$defs/glob"
+              },
+              "uniqueItems": true,
+              "minItems": 0,
+              "default": []
+            },
+            "damage": {
+              "type": "array",
+              "description": "Costly-if-wrong code: money, data deletion, permissions.",
+              "items": {
+                "$ref": "#/$defs/glob"
+              },
+              "uniqueItems": true,
+              "minItems": 0,
+              "default": []
+            },
+            "sentinel": {
+              "type": "array",
+              "description": "Any match also requires the security review station.",
+              "items": {
+                "$ref": "#/$defs/glob"
+              },
+              "uniqueItems": true,
+              "minItems": 0,
+              "default": []
+            }
+          }
+        },
+        "tier0EligiblePaths": {
+          "type": "array",
+          "description": "Trivial-change allowlist (docs, copy, comments). A diff is tier 0 only if every file matches here and none matches tier0BlockedPaths.",
+          "items": {
+            "$ref": "#/$defs/glob"
+          },
+          "uniqueItems": true,
+          "minItems": 0,
+          "default": []
+        },
+        "tier0BlockedPaths": {
+          "type": "array",
+          "uniqueItems": true,
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/glob"
+          },
+          "contains": {
+            "const": "kojo.json"
+          },
+          "x-kojo-contains-fix": "add \"kojo.json\" to tier0BlockedPaths",
+          "description": "Never tier 0: migrations, auth, infra, CI, protobuf, billing, audit, kojo.json. Blocked wins over eligible."
+        },
+        "primitiveDirs": {
+          "type": "array",
+          "description": "Where Maker searches first for existing helpers and components before writing new ones (G6).",
+          "items": {
+            "$ref": "#/$defs/glob"
+          },
+          "uniqueItems": true,
+          "minItems": 0,
+          "default": []
+        },
+        "forbiddenPatterns": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "pattern",
+              "paths",
+              "message"
+            ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9-]{1,40}$"
+              },
+              "pattern": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 300,
+                "x-kojo-regex": true
+              },
+              "paths": {
+                "type": "array",
+                "description": "Files the pattern is scanned in.",
+                "items": {
+                  "$ref": "#/$defs/glob"
+                },
+                "uniqueItems": true,
+                "minItems": 1,
+                "default": []
+              },
+              "message": {
+                "type": "string",
+                "minLength": 3,
+                "maxLength": 200
+              }
+            }
+          },
+          "description": "Patterns that must never appear in added lines of matching files (for example banned imports). The tokens gate fails on them and prints message as the FIX."
+        }
+      }
+    },
+    "design": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "wcagLevel",
+        "viewports",
+        "themes",
+        "allowArbitraryColors",
+        "motionReducedCheck"
+      ],
+      "properties": {
+        "tokenSourcePaths": {
+          "type": "array",
+          "description": "CSS, Tailwind or theme files that define tokens.",
+          "items": {
+            "$ref": "#/$defs/glob"
+          },
+          "uniqueItems": true,
+          "minItems": 0,
+          "default": []
+        },
+        "componentLibraryPaths": {
+          "type": "array",
+          "description": "Shared component library roots.",
+          "items": {
+            "$ref": "#/$defs/glob"
+          },
+          "uniqueItems": true,
+          "minItems": 0,
+          "default": []
+        },
+        "wcagLevel": {
+          "enum": [
+            "AA",
+            "AAA"
+          ],
+          "default": "AA"
+        },
+        "viewports": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "default": [
+            {
+              "name": "mobile",
+              "width": 390,
+              "height": 844
+            },
+            {
+              "name": "desktop",
+              "width": 1440,
+              "height": 900
+            }
+          ],
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "name",
+              "width",
+              "height"
+            ],
+            "properties": {
+              "name": {
+                "type": "string",
+                "pattern": "^[a-z0-9-]{1,20}$"
+              },
+              "width": {
+                "type": "integer",
+                "minimum": 200,
+                "maximum": 7680
+              },
+              "height": {
+                "type": "integer",
+                "minimum": 200,
+                "maximum": 4320
+              }
+            }
+          }
+        },
+        "themes": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9-]{1,30}$"
+          },
+          "default": [
+            "light"
+          ]
+        },
+        "allowArbitraryColors": {
+          "type": "boolean",
+          "description": "Allow colors outside tokens (raw hex, arbitrary utility values).",
+          "default": false
+        },
+        "motionReducedCheck": {
+          "type": "boolean",
+          "description": "Require a reduced-motion check on animated UI.",
+          "default": true
+        },
+        "allowedArbitraryValues": {
+          "type": "array",
+          "uniqueItems": true,
+          "default": [],
+          "maxItems": 200,
+          "items": {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 80,
+            "pattern": "^[^\\s]+\\[[^\\]\\s]+\\]$"
+          },
+          "description": "Arbitrary utility values the design doc approves, for example text-[10px]. The tokens gate also allows any value written in docs.designGuide."
+        },
+        "allowedColors": {
+          "type": "array",
+          "uniqueItems": true,
+          "default": [],
+          "maxItems": 100,
+          "items": {
+            "type": "string",
+            "pattern": "^#([0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$"
+          },
+          "description": "Raw hex colors the design doc approves outside the token file."
+        },
+        "warnPatterns": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "pattern",
+              "paths",
+              "message"
+            ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9-]{1,40}$"
+              },
+              "pattern": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 300,
+                "x-kojo-regex": true
+              },
+              "paths": {
+                "type": "array",
+                "description": "Files the pattern is scanned in.",
+                "items": {
+                  "$ref": "#/$defs/glob"
+                },
+                "uniqueItems": true,
+                "minItems": 1,
+                "default": []
+              },
+              "message": {
+                "type": "string",
+                "minLength": 3,
+                "maxLength": 200
+              }
+            }
+          },
+          "description": "Like boundaries.forbiddenPatterns, but the tokens gate prints a warning instead of failing."
+        }
+      }
+    },
+    "preview": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "provider"
+      ],
+      "properties": {
+        "provider": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,39}$",
+          "default": "none",
+          "description": "Legacy preview host name (1.x). In 2.0.0 adapters.preview is the source of truth."
+        },
+        "urlPattern": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^https?://[^\\s]+$",
+          "description": "Preview URL with {pr} or {sha} placeholder."
+        },
+        "bypassHeaderEnvVar": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[A-Z][A-Z0-9_]{1,63}$",
+          "description": "NAME of the env var holding the protection bypass token. Never the token."
+        },
+        "smokePaths": {
+          "type": "array",
+          "uniqueItems": true,
+          "default": [],
+          "items": {
+            "type": "string",
+            "pattern": "^/[^\\s]*$"
+          }
+        },
+        "healthEndpoint": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^/[^\\s]*$"
+        }
+      },
+      "if": {
+        "properties": {
+          "provider": {
+            "const": "none"
+          }
+        },
+        "required": [
+          "provider"
+        ]
+      },
+      "then": {},
+      "else": {
+        "required": [
+          "urlPattern"
+        ],
+        "properties": {
+          "urlPattern": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "ratchet": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "blockNewSkips",
+        "blockNewSuppressions",
+        "blockDeletedTests",
+        "trackedMetrics",
+        "baseline"
+      ],
+      "properties": {
+        "blockNewSkips": {
+          "type": "boolean",
+          "description": "Fail if skipped tests increase.",
+          "default": true
+        },
+        "blockNewSuppressions": {
+          "type": "boolean",
+          "description": "Fail if type or lint suppressions increase.",
+          "default": true
+        },
+        "blockDeletedTests": {
+          "type": "boolean",
+          "description": "Fail if a test is deleted without a replacement.",
+          "default": true
+        },
+        "trackedMetrics": {
+          "type": "array",
+          "uniqueItems": true,
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "pattern": "^[a-zA-Z][a-zA-Z0-9_]{1,50}$"
+          },
+          "default": [
+            "skippedTests",
+            "typeSuppressions",
+            "lintSuppressions",
+            "a11yViolations",
+            "guideBudgetViolations"
+          ],
+          "description": "Names that must exist in ratchet.baseline (counts or metrics) once it is captured."
+        },
+        "baseline": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "default": null,
+          "additionalProperties": false,
+          "required": [
+            "capturedAt",
+            "commitSha",
+            "counts",
+            "metrics"
+          ],
+          "description": "null until kojo-setup --baseline runs, then exact counts that may fall but never rise. Only changed in an owner-approved PR.",
+          "properties": {
+            "capturedAt": {
+              "type": "string",
+              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$",
+              "description": "RFC 3339 timestamp with zone."
+            },
+            "commitSha": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$",
+              "description": "Full commit SHA of the base branch tip at capture."
+            },
+            "counts": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "skippedTests",
+                "typeSuppressions",
+                "lintSuppressions",
+                "a11yViolations",
+                "guideBudgetViolations"
+              ],
+              "description": "Built-in counts. Direction is always max: the number may only fall.",
+              "properties": {
+                "skippedTests": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "typeSuppressions": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "lintSuppressions": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "a11yViolations": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "guideBudgetViolations": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            },
+            "metrics": {
+              "type": "object",
+              "description": "Custom numeric metrics keyed by name (must match ratchet.trackedMetrics).",
+              "propertyNames": {
+                "pattern": "^[a-zA-Z][a-zA-Z0-9_]{1,50}$"
+              },
+              "additionalProperties": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "value",
+                  "direction"
+                ],
+                "properties": {
+                  "value": {
+                    "type": "number"
+                  },
+                  "direction": {
+                    "enum": [
+                      "max",
+                      "min"
+                    ],
+                    "description": "max: current must be <= value. min: current must be >= value."
+                  },
+                  "unit": {
+                    "type": "string",
+                    "maxLength": 20
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "signals": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "proactiveDailyCardCap",
+        "readOnlySources"
+      ],
+      "properties": {
+        "proactiveDailyCardCap": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 20,
+          "default": 3,
+          "description": "Max cards per day opened from monitors and improvement loops."
+        },
+        "readOnlySources": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "name",
+              "kind"
+            ],
+            "properties": {
+              "name": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9-]{0,40}$"
+              },
+              "kind": {
+                "enum": [
+                  "analytics",
+                  "errors",
+                  "logs",
+                  "chat",
+                  "deploys",
+                  "tickets",
+                  "docs",
+                  "other"
+                ]
+              },
+              "url": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "pattern": "^https://[^\\s]+$"
+              }
+            }
+          }
+        }
+      }
+    },
+    "stationOverrides": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Optional per-station additions.",
+      "properties": {
+        "desk": {
+          "$ref": "#/$defs/stationOverride"
+        },
+        "spec": {
+          "$ref": "#/$defs/stationOverride"
+        },
+        "maker": {
+          "$ref": "#/$defs/stationOverride"
+        },
+        "critic": {
+          "$ref": "#/$defs/stationOverride"
+        },
+        "witness": {
+          "$ref": "#/$defs/stationOverride"
+        },
+        "sentinel": {
+          "$ref": "#/$defs/stationOverride"
+        },
+        "inquiry": {
+          "$ref": "#/$defs/stationOverride"
+        },
+        "watch": {
+          "$ref": "#/$defs/stationOverride"
+        },
+        "recorder": {
+          "$ref": "#/$defs/stationOverride"
+        },
+        "foreman": {
+          "$ref": "#/$defs/stationOverride"
+        },
+        "scribe": {
+          "$ref": "#/$defs/stationOverride"
+        }
+      }
+    }
+  },
+  "$defs": {
+    "relPath": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 300,
+      "pattern": "^[^/\\n\\r\\\\][^\\n\\r\\\\]*$",
+      "description": "Relative path from repo root. No leading slash, no .. segments.",
+      "x-kojo-relpath": true
+    },
+    "relPathOrNull": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "minLength": 1,
+      "maxLength": 300,
+      "pattern": "^[^/\\n\\r\\\\][^\\n\\r\\\\]*$",
+      "x-kojo-relpath": true
+    },
+    "glob": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 300,
+      "pattern": "^[^/\\n\\r\\\\][^\\n\\r\\\\]*$",
+      "x-kojo-glob": true,
+      "description": "Repo-relative glob: *, **, ?, [abc], {a,b}.",
+      "x-kojo-relpath": true
+    },
+    "command": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "minLength": 1,
+      "maxLength": 500,
+      "pattern": "^[^\\n\\r]+$",
+      "x-kojo-command": true
+    },
+    "budget": {
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "properties": {
+        "maxChars": {
+          "type": "integer",
+          "minimum": 100
+        },
+        "maxLines": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "maxChainBytes": {
+          "type": "integer",
+          "minimum": 100,
+          "description": "Max total bytes of a guide plus everything it imports."
+        }
+      }
+    },
+    "stationOverride": {
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "description": "Extra skills and checks only. No key exists to disable or weaken a core invariant.",
+      "properties": {
+        "extraSkills": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9-]{1,62}$"
+          },
+          "maxItems": 3,
+          "description": "Skill names added to this station menu. Max 3 (small menus route better)."
+        },
+        "extraChecks": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/command"
+          },
+          "description": "Extra runnable checks. They add gates and never replace core ones."
+        }
+      }
+    },
+    "adapter": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind"
+      ],
+      "description": "One pluggable adapter. kind names a catalog adapter, or custom with a command or webhook escape hatch.",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,39}$",
+          "description": "Adapter name from the catalog, none, or custom."
+        },
+        "command": {
+          "$ref": "#/$defs/command",
+          "description": "Custom adapter CLI. Receives one JSON request on stdin, answers one JSON line on stdout."
+        },
+        "webhook": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^https://[^\\s]+$",
+          "description": "Custom adapter HTTPS endpoint. Same JSON contract as command."
+        },
+        "envVars": {
+          "type": "array",
+          "uniqueItems": true,
+          "default": [],
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Z][A-Z0-9_]{1,63}$"
+          },
+          "description": "NAMES of env vars the adapter reads. Never values."
+        },
+        "options": {
+          "type": "object",
+          "default": {},
+          "propertyNames": {
+            "pattern": "^[A-Za-z][A-Za-z0-9_.-]{0,62}$"
+          },
+          "additionalProperties": {
+            "type": [
+              "string",
+              "number",
+              "boolean",
+              "null"
+            ]
+          },
+          "description": "Adapter settings. Plain values only, never secrets."
+        }
+      }
+    }
+  }
+}

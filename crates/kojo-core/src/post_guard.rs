@@ -18829,6 +18829,39 @@ mod tests {
         );
     }
 
+    /// Round 46 (low): origin staging moved back to an older reviewed commit whose author has
+    /// terminal control characters: the "differs from the reviewed base" refusal lists the tip
+    /// in full first and the deny flags never name it.
+    #[test]
+    fn staging_moved_back_to_a_flagged_commit_lists_it_and_keeps_it_out_of_the_flags() {
+        let t = setup();
+        assert!(t.step("mb0", "true", "").1.clean());
+        let rp = remote_path(&t);
+        let other = tempfile::tempdir().unwrap();
+        let o = other.path();
+        sh(o, &format!("git clone -q '{rp}' c && cd c && git checkout -q staging && git config user.name o && git config user.email o@example.com && echo f > {CI} && git -c user.name=\"$(printf 'f\\033[2Jx')\" commit -qam f && echo g > {CI} && git commit -qam g && git push -q origin staging"));
+        sh(t.d(), "git fetch -q origin");
+        let g = git_line(t.d(), &["rev-parse", "origin/staging"]);
+        let f = git_line(t.d(), &["rev-parse", "origin/staging~1"]);
+        let e = staging_to_accept(t.st(), t.d(), &g, &[]).unwrap_err();
+        let (_, named, through, wiped) = printed_reset(&e);
+        assert_eq!(
+            reset_repo_accepting_full(t.st(), t.d(), Some(&g), &named, through.as_deref(), wiped),
+            Ok(true)
+        );
+        sh(
+            o,
+            &format!("cd c && git push -q -f origin {f}:refs/heads/staging"),
+        );
+        sh(t.d(), "git fetch -q origin");
+        let f12 = f[..12].to_string();
+        let e = staging_to_accept(t.st(), t.d(), &f, &[]).unwrap_err();
+        assert!(e.contains("differs from the reviewed base"), "{e}");
+        assert!(!has_term_ctl(&e) && listed_before_command(&e, &f12), "{e}");
+        assert!(e.contains("by f\\x1b[2Jx"), "{e}");
+        assert_eq!(accept_flags(t.st(), t.d(), &f), "");
+    }
+
     /// Round 43 (N247-1): each control and bidi character becomes a visible escape.
     #[test]
     fn term_safe_escapes_controls_and_bidi() {

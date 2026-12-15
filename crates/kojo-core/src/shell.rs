@@ -387,13 +387,12 @@ fn parse_into(src: &str, depth: usize, out: &mut Vec<SimpleCmd>) {
     }
 }
 
-const RESERVED: [&str; 16] = [
+const RESERVED: [&str; 15] = [
     "!", "{", "}", "if", "then", "else", "elif", "fi", "do", "done", "while", "until", "time",
-    "exec", "builtin", "coproc",
+    "builtin", "coproc",
 ];
-const SHELLS: [&str; 9] = [
-    "sh", "bash", "zsh", "dash", "ksh", "ash", "mksh", "fish", "busybox",
-];
+// busybox is a transparent wrapper (wrapper_skip): busybox sed / busybox sh -c run as the applet.
+const SHELLS: [&str; 8] = ["sh", "bash", "zsh", "dash", "ksh", "ash", "mksh", "fish"];
 
 fn is_assign(w: &str) -> bool {
     let Some((k, _)) = w.split_once('=') else {
@@ -427,7 +426,10 @@ fn wrapper_skip(name: &str, rest: &[String]) -> Option<usize> {
         ],
         "stdbuf" => &["-i", "-o", "-e"],
         "ionice" => &["-c", "-n", "-p"],
-        "command" | "nohup" | "setsid" | "unbuffer" | "caffeinate" | "watch" | "chronic" => &[],
+        // exec [-cl] [-a NAME] command: -a takes a name; the command is what runs.
+        "exec" => &["-a"],
+        "command" | "nohup" | "setsid" | "unbuffer" | "caffeinate" | "watch" | "chronic"
+        | "busybox" => &[],
         _ => return None,
     };
     let mut i = 0;
@@ -496,9 +498,24 @@ fn expand(mut c: SimpleCmd, depth: usize, out: &mut Vec<SimpleCmd>) {
                     .collect();
                 c.assigns.extend(moved);
             }
+            let mut stub = vec![first.clone()];
+            if name == "env" {
+                // Round 29 (N109): env -C <dir> is kept on the stub, so a check can follow it.
+                let words = &c.argv[1..=n.min(c.argv.len() - 1)];
+                let dir = words.iter().enumerate().find_map(|(i, w)| {
+                    if w == "-C" || w == "--chdir" {
+                        words.get(i + 1).cloned()
+                    } else {
+                        w.strip_prefix("--chdir=").map(str::to_string)
+                    }
+                });
+                if let Some(d) = dir {
+                    stub.extend(["-C".to_string(), d]);
+                }
+            }
             out.push(SimpleCmd {
                 assigns: c.assigns.clone(),
-                argv: vec![first.clone()],
+                argv: stub,
                 redirects: Vec::new(),
             });
             c.argv.drain(..=n.min(c.argv.len() - 1));

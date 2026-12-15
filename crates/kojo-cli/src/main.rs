@@ -3,6 +3,7 @@
 
 mod doctor;
 mod init;
+mod mcp;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use kojo_core::gates::{self, Ctx};
@@ -22,9 +23,48 @@ struct Cli {
     cmd: Cmd,
 }
 
+/// Owner-only guard commands. The agent's text check denies every `kojo guard` it runs.
+#[derive(Subcommand)]
+enum GuardAction {
+    /// Clear this repo's guard lock after reviewing the change: removes the repo's record, which
+    /// the next step rebuilds from HEAD. Needs a terminal on stdin and stderr.
+    Reset {
+        /// The repo to clear (default: the current folder's repo).
+        #[arg(long, default_value = ".", conflicts_with = "all")]
+        repo: PathBuf,
+        /// Clear every repo's record in the state folder.
+        #[arg(long)]
+        all: bool,
+        /// Also accept origin staging at this commit as the reviewed base for every checkout of
+        /// the repo. Prints the protected commits it holds first. Owner only.
+        #[arg(long, value_name = "SHA", conflicts_with = "all")]
+        accept_staging: Option<String>,
+        /// Each protected commit on origin staging the owner reviewed and accepts (repeat it per
+        /// commit): the guard cannot prove an agent did not push one, so each is named.
+        #[arg(
+            long = "accept-commit",
+            value_name = "SHA",
+            requires = "accept_staging"
+        )]
+        accept_commit: Vec<String>,
+        /// With no reviewed base yet (a first start), the one commit below origin staging up to
+        /// which the owner reviewed the history; only later protected commits need --accept-commit.
+        #[arg(
+            long = "accept-through",
+            value_name = "SHA",
+            requires = "accept_staging"
+        )]
+        accept_through: Option<String>,
+        /// After a wiped or blind start, with --accept-commit=<origin staging>: also take the
+        /// protected commits from before that start, which the refusal listed in full. Owner only.
+        #[arg(long = "accept-wiped-history", requires = "accept_staging")]
+        accept_wiped_history: bool,
+    },
+}
+
 #[derive(Subcommand)]
 enum Cmd {
-    /// Onboard a repo: detect, ask 5 questions, write kojo.json (never overwrites).
+    /// Onboard a repo: detect, ask up to 9 questions (7, plus the tracker team key and URL when a tracker is chosen), write kojo.json (never overwrites).
     Init(init::InitArgs),
     /// Check that the repo, kojo.json, adapters, guard and skills are ready.
     Doctor {
@@ -32,6 +72,24 @@ enum Cmd {
         repo_root: Option<PathBuf>,
         #[arg(long)]
         json: bool,
+        /// Preflight one station: what it can and cannot reach (repo, tracker, CI, preview, queue).
+        #[arg(long)]
+        station: Option<String>,
+    },
+    /// Self-contained station instructions for channels that cannot read the repo.
+    Station {
+        #[command(subcommand)]
+        what: StationWhat,
+    },
+    /// Portable routine specs and their runtime forms (cron, claude-code, grok-bot, github-actions).
+    Routines {
+        #[command(subcommand)]
+        what: RoutinesWhat,
+    },
+    /// Stdio MCP server: doctor, preflight, guard_check, card_status, handoff (read-only tools).
+    Mcp {
+        #[arg(long)]
+        repo_root: Option<PathBuf>,
     },
     /// Validate kojo.json (schema, invariants, adapters; paths with --repo-root).
     Config {
@@ -53,10 +111,16 @@ enum Cmd {
         /// The after-command check (PostToolUse hook).
         #[arg(long)]
         post: bool,
-        /// Owner only, in a terminal outside the agent: record the repo as it is now as the
-        /// checked state, clearing a refused step.
+        /// Set by the hook commands kojo init writes: the repo's own hook ran this, so a repo
+        /// that no longer looks managed is tampering.
         #[arg(long)]
-        accept: bool,
+        wired: bool,
+        /// The repo this hook serves (written by kojo init for runtimes that do not say it):
+        /// a step from a folder outside any git repo is checked as this repo's step.
+        #[arg(long)]
+        root: Option<PathBuf>,
+        #[command(subcommand)]
+        action: Option<GuardAction>,
     },
     /// Rehearse one card locally: temp clone, synthetic branch, 1-line note, every core gate. No push, no merge.
     Try {
@@ -71,9 +135,20 @@ enum Cmd {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Validate the Kojo marketplace: manifests, plugin layout, frontmatter, hook scripts,
+    /// em dashes and likely secrets. 0 clean, 1 errors.
+    Validate {
+        /// Marketplace root (default: the git top level).
+        root: Option<PathBuf>,
+    },
+    /// Lint Kojo content. Shellcheck is required (no quiet fallback).
+    Lint {
+        #[command(subcommand)]
+        what: LintWhat,
+    },
     /// Install hash-pinned skills for a runtime.
     Install {
-        #[arg(long, required_unless_present = "verify")]
+        #[arg(long, required_unless_present_any = ["verify", "write_lock"])]
         harness: Option<String>,
         #[arg(long)]
         target: Option<PathBuf>,
@@ -85,6 +160,65 @@ enum Cmd {
         /// Only verify skills.lock.json against the skills folder.
         #[arg(long)]
         verify: bool,
+        /// Owner only, after a reviewed skill change: re-pin skills.lock.json.
+        #[arg(long, conflicts_with_all = ["verify", "harness"])]
+        write_lock: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum StationWhat {
+    /// List the stations.
+    List,
+    /// Print one station's instructions block, placeholders filled from kojo.json when present.
+    Print {
+        name: String,
+        #[arg(long)]
+        repo_root: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum RoutinesWhat {
+    /// List the routine specs.
+    List,
+    /// Print ready-to-paste forms for one runtime: cron, claude-code, grok-bot, github-actions.
+    Print {
+        runtime: String,
+        #[arg(long)]
+        repo_root: Option<PathBuf>,
+    },
+    /// Print one routine's prompt with kojo.json values filled in (cron lines pipe this).
+    Prompt {
+        name: String,
+        #[arg(long)]
+        repo_root: Option<PathBuf>,
+    },
+    /// Write the forms under .kojo/routines/<runtime>/ (files only; nothing is scheduled or pushed).
+    Install {
+        runtime: String,
+        #[arg(long)]
+        repo_root: Option<PathBuf>,
+        /// Overwrite a form that was edited by hand (without it, such a file stops the install).
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum LintWhat {
+    /// Skill shape, safety, references, lock, harness menus, guard pin, shell scripts. 0 clean, 1 errors.
+    Skills {
+        #[arg(long)]
+        root: Option<PathBuf>,
+        /// A second copy of skills/ that must match byte for byte (INDEX.md allowed).
+        #[arg(long)]
+        mirror: Option<PathBuf>,
+        /// Path to shellcheck (default: PATH). Missing shellcheck is an error.
+        #[arg(long)]
+        shellcheck: Option<PathBuf>,
+        #[arg(long)]
+        verbose: bool,
     },
 }
 
@@ -404,6 +538,7 @@ fn run_check(a: CheckArgs) -> i32 {
                     sentinel_sha: sentinel_sha.as_deref(),
                     flagged,
                     verdicts: &verdicts,
+                    vendor: gates::VendorRule::from_config(ctx.cfg.as_ref().map(|c| &c.raw)),
                 },
             )
         }
@@ -411,43 +546,114 @@ fn run_check(a: CheckArgs) -> i32 {
     emit(&r, a.json)
 }
 
-fn run_guard(verify: bool, post: bool, accept: bool) -> i32 {
-    if accept {
-        use std::io::IsTerminal;
-        if !std::io::stdin().is_terminal() && std::env::var_os("KOJO_GUARD_ACCEPT_NO_TTY").is_none()
-        {
-            eprintln!(
-                "kojo guard --accept runs only from the owner's terminal (stdin is not a terminal)"
-            );
-            return 2;
-        }
-        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let Some(root) = kojo_core::git::toplevel(&cwd) else {
-            eprintln!("kojo guard --accept: not in a git repo");
-            return 1;
-        };
-        return match kojo_core::post_guard::accept(&root) {
-            Ok(s) => {
-                println!("ACCEPTED {s}");
+fn run_guard_reset(
+    repo: &std::path::Path,
+    all: bool,
+    accept: Option<&str>,
+    named: &[String],
+    through: Option<&str>,
+    wiped_ok: bool,
+) -> i32 {
+    use std::io::IsTerminal;
+    // Round 33 (N160): setsid, nohup and script keep the agent's variables.
+    let agent = kojo_core::post_guard::agent_env_here();
+    if !agent.is_empty() {
+        eprintln!("kojo guard reset: refused. It runs with an agent's variables ({}), so an agent started it (even through setsid, nohup or script). FIX: run kojo guard reset --repo . from your own terminal", agent.join(", "));
+        return 2;
+    }
+    if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
+        eprintln!("kojo guard reset: refused. Only the owner runs it, from their own terminal. FIX: review the change, then run it yourself");
+        return 2;
+    }
+    if all {
+        return match kojo_core::post_guard::reset_all(&kojo_core::post_guard::state_root()) {
+            Ok(n) => {
+                println!("kojo guard reset --all: cleared the records of {n} repo(s). Each repo's next step runs and records the state it finds");
                 0
             }
             Err(e) => {
-                eprintln!("ERROR {e}");
+                eprintln!("kojo guard reset --all: {e}");
                 1
             }
         };
     }
+    let Some(root) = kojo_core::git::toplevel(repo) else {
+        eprintln!(
+            "kojo guard reset: {} is not inside a git repo",
+            repo.display()
+        );
+        return 1;
+    };
+    let state = kojo_core::post_guard::state_root();
+    // Round 39 (L4): a reset that would be refused says so before any commit list.
+    if let Some(why) = kojo_core::post_guard::reset_refusal(&state, &root) {
+        eprintln!("kojo guard reset: {why}");
+        return 1;
+    }
+    if let Some(sha) = accept {
+        match kojo_core::post_guard::staging_to_accept_full(
+            &state, &root, sha, named, through, wiped_ok,
+        ) {
+            Ok(list) if list.is_empty() => {
+                println!("kojo guard reset --accept-staging: origin staging at {sha} holds no protected commits beyond the last recorded base")
+            }
+            Ok(list) => {
+                println!("kojo guard reset --accept-staging: origin staging at {sha} holds these protected commits beyond the last recorded base:");
+                for l in list {
+                    println!("  {l}");
+                }
+            }
+            Err(e) => {
+                eprintln!("kojo guard reset --accept-staging: {e}");
+                return 1;
+            }
+        }
+    }
+    // Round 38 (N232): unsigned "pushed" lines no signed list has are dropped and listed.
+    let dropped = kojo_core::post_guard::reset_unsigned_pushed(&state, &root);
+    if !dropped.is_empty() {
+        println!("kojo guard reset: the git-folder marker was not signed, so these \"pushed\" lines no signed list has are dropped:");
+        for p in &dropped {
+            println!("  {p}");
+        }
+    }
+    match kojo_core::post_guard::reset_repo_accepting_full(
+        &state, &root, accept, named, through, wiped_ok,
+    ) {
+        Ok(true) => {
+            println!("kojo guard reset: cleared (or, in a newly wired repo, started) the guard's record for {}. The next step runs and records the state it finds", root.display());
+            0
+        }
+        Ok(false) => {
+            println!(
+                "kojo guard reset: {} is not a repo kojo manages (no kojo guard hook, kojo.json, record or marker); nothing written",
+                root.display()
+            );
+            0
+        }
+        Err(e) => {
+            eprintln!("kojo guard reset: {e}");
+            1
+        }
+    }
+}
+
+fn run_guard(verify: bool, post: bool, wired: bool, root_flag: Option<PathBuf>) -> i32 {
     let exe = std::env::current_exe().ok();
+    let here = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let top = kojo_core::git::toplevel(&here);
     let tamper = exe
         .as_deref()
-        .map(guard::tamper_state)
+        .map(|e| guard::tamper_state(e, top.as_deref()))
         .unwrap_or(guard::Tamper::Missing);
     if verify {
         println!("kojo-guard: {}", tamper.name());
         if tamper == guard::Tamper::Ok {
             return 0;
         }
-        eprintln!("FIX: the owner pins the binary: sha256sum \"$(command -v kojo)\" | cut -d' ' -f1 > \"$(command -v kojo).sha256\"");
+        eprintln!(
+            "FIX: kojo init in this repo (wires the hooks and MCP entry, pinned to this binary)"
+        );
         return 3;
     }
     guard::install_panic_hook();
@@ -457,8 +663,39 @@ fn run_guard(verify: bool, post: bool, accept: bool) -> i32 {
         println!("{}", d.to_json());
         return d.exit_code();
     }
+    // A git that no longer matches its pin finds no repo, so every check below would see
+    // nothing. Refuse the step (the after step refuses too, further down).
+    if !post {
+        if let Some(msg) = kojo_core::git::pin_mismatch() {
+            let d = guard::deny_with(&msg);
+            eprintln!("{msg}");
+            println!("{}", d.to_json());
+            return d.exit_code();
+        }
+    }
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let root = kojo_core::git::toplevel(&cwd);
+    let git_root = kojo_core::git::toplevel(&cwd);
+    let root = git_root.clone();
+    // Round 26 (N75), round 27 (S1): with the hook kojo init writes, git's own toplevel is kept
+    // when it is managed or a linked worktree of a managed repo; only a plain nested repo, a
+    // submodule or a plain folder inside a managed repo is guarded as that managed repo's step.
+    // Round 27 (N90): outside any git repo, the project folder the runtime names (its adapter's
+    // variable) or the hook's --root decides which managed repo the step belongs to.
+    let project = root_flag
+        .filter(|p| p.is_absolute())
+        .or_else(kojo_core::adapters::hook_project_dir);
+    let root = if wired {
+        kojo_core::post_guard::hook_root(&cwd, root.as_deref(), project.as_deref())
+    } else {
+        root
+    };
+    // Round 29 (S3): when the runtime's project (or --root) is a different managed repo, the
+    // step is snapshotted and after-checked in both.
+    let second = if wired {
+        kojo_core::post_guard::second_root(root.as_deref(), project.as_deref())
+    } else {
+        None
+    };
     if post {
         let blocked = |msg: &str| {
             let a = kojo_core::post_guard::After::problem(msg);
@@ -469,20 +706,43 @@ fn run_guard(verify: bool, post: bool, accept: bool) -> i32 {
         if raw.trim().is_empty() {
             return blocked("the hook input is empty, so the step cannot be checked");
         }
+        if let Some(msg) = kojo_core::git::pin_mismatch() {
+            return blocked(msg.trim_end_matches('.'));
+        }
+        // Outside any git repo the --wired check is all there is. Inside one, the after-check
+        // runs first (it puts back what the step changed, CI files included), then the --wired
+        // check (round 25, N65).
+        if wired && git_root.is_none() {
+            if let Some(msg) = kojo_core::post_guard::wired_gap(&cwd, None) {
+                return blocked(&msg);
+            }
+        }
         let Some(root) = root else {
-            let git_runs = std::process::Command::new("git")
+            let git_runs = kojo_core::git::command(None)
                 .arg("--version")
                 .output()
                 .is_ok_and(|o| o.status.success());
             if !git_runs {
                 return blocked(
-                    "git is not installed or does not run, so protected paths cannot be checked",
+                    "git is not installed or does not run, so protected paths cannot be checked. The owner runs kojo init.",
                 );
             }
             println!("{}", serde_json::json!({"continue": true}));
             return 0;
         };
-        let a = kojo_core::post_guard::check(&raw, &root);
+        let mut a = kojo_core::post_guard::check(&raw, &root);
+        if let Some(s) = second.as_deref() {
+            let b = kojo_core::post_guard::check(&raw, s);
+            a.changed.extend(b.changed);
+            a.restored.extend(b.restored);
+            a.problems.extend(b.problems);
+            a.warnings.extend(b.warnings);
+        }
+        if wired {
+            if let Some(msg) = kojo_core::post_guard::wired_gap(&cwd, git_root.as_deref()) {
+                a.problems.push(msg);
+            }
+        }
         for w in &a.warnings {
             eprintln!("kojo guard: warning: {w}");
         }
@@ -492,11 +752,38 @@ fn run_guard(verify: bool, post: bool, accept: bool) -> i32 {
         println!("{}", a.to_json());
         return a.exit_code();
     }
-    let mut d = guard::decide(&raw, root.as_deref(), tamper);
-    if let Some(root) = root.as_deref() {
+    if wired {
+        if let Some(msg) = kojo_core::post_guard::wired_gap(&cwd, git_root.as_deref()) {
+            let d = guard::deny_with(&msg);
+            eprintln!("{msg}");
+            println!("{}", d.to_json());
+            return d.exit_code();
+        }
+    }
+    // Round 28 (M1): git aimed at another repo kojo guards (-C, --git-dir, --work-tree) is refused.
+    if let Some(msg) = kojo_core::post_guard::foreign_git_target(&raw, &cwd, root.as_deref()) {
+        let d = guard::deny_with(&msg);
+        eprintln!("{msg}");
+        println!("{}", d.to_json());
+        return d.exit_code();
+    }
+    // Round 29 (N108): when git's own toplevel is outside the project, the text checks run
+    // against that repo (its tracked scripts, its relative paths); the project's text verdict is
+    // kept only when it is a deny. The after-check stays the project's.
+    let outside = git_root
+        .as_deref()
+        .filter(|g| root.as_deref().is_some_and(|r| !g.starts_with(r)));
+    let mut d = guard::decide(&raw, outside.or(root.as_deref()), tamper);
+    if outside.is_some() {
+        let p = guard::decide(&raw, root.as_deref(), tamper);
+        if p.permission == guard::Permission::Deny {
+            d = d.stronger(true, p.reason.as_deref().unwrap_or_default());
+        }
+    }
+    for r in root.as_deref().into_iter().chain(second.as_deref()) {
         if d.permission != guard::Permission::Deny {
             if let Some((deny, why)) =
-                kojo_core::post_guard::before(&raw, root, d.permission == guard::Permission::Ask)
+                kojo_core::post_guard::before(&raw, r, d.permission == guard::Permission::Ask)
             {
                 d = d.stronger(deny, &why);
             }
@@ -534,6 +821,7 @@ fn run_install(
     source: Option<PathBuf>,
     dry_run: bool,
     verify: bool,
+    write_lock: bool,
 ) -> i32 {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let plugin = match source {
@@ -546,6 +834,9 @@ fn run_install(
         r.fix("pass --source <plugin dir> or set KOJO_PLUGIN_DIR");
         return emit(&r.done(2), false);
     };
+    if write_lock {
+        return emit(&install::write_lock(&plugin), false);
+    }
     if verify {
         return emit(&install::verify(&plugin), false);
     }
@@ -571,7 +862,7 @@ fn run_install(
     // Skills alone leave the guard unwired; wire both steps in the repo this runs in.
     // Only a Kojo-ready repo (kojo.json at its root) is wired; kojo init wires the rest.
     let ready = kojo_core::git::toplevel(&cwd).filter(|t| t.join(kojo_core::CONFIG_NAME).is_file());
-    match ready.map(|t| kojo_core::hooks::wire(&t)) {
+    match ready.map(|t| kojo_core::hooks::wire(&t, &kojo_core::hooks::Runtimes::for_repo(&t))) {
         Some(Ok(c)) if !c.is_empty() => {
             eprintln!(
                 "WIRED kojo guard (before) and kojo guard --post (after) in {}",
@@ -588,11 +879,131 @@ fn run_install(
     }
 }
 
+fn cfg_value(root: &Path) -> Option<serde_json::Value> {
+    config::load(root).ok().map(|c| c.raw)
+}
+
+fn run_station(what: StationWhat) -> i32 {
+    match what {
+        StationWhat::List => {
+            for n in kojo_core::stations::names() {
+                println!("{n}");
+            }
+            0
+        }
+        StationWhat::Print { name, repo_root } => {
+            let cfg = cfg_value(&resolve_root(repo_root.as_deref()));
+            match kojo_core::stations::print(&name, cfg.as_ref()) {
+                Some(t) => {
+                    print!("{t}");
+                    0
+                }
+                None => {
+                    eprintln!("ERROR unknown station {name}");
+                    eprintln!(
+                        "FIX: use one of {}",
+                        kojo_core::stations::names().join(", ")
+                    );
+                    2
+                }
+            }
+        }
+    }
+}
+
+fn run_routines(what: RoutinesWhat) -> i32 {
+    use kojo_core::routines;
+    match what {
+        RoutinesWhat::List => {
+            for r in routines::all() {
+                println!(
+                    "{:<24} {:<9} {:<14} needs {}",
+                    r.name,
+                    r.station,
+                    r.trigger.schedule,
+                    r.needs.join(", ")
+                );
+            }
+            0
+        }
+        RoutinesWhat::Print { runtime, repo_root } => {
+            let cfg = cfg_value(&resolve_root(repo_root.as_deref()));
+            match routines::print(&runtime, cfg.as_ref()) {
+                Ok(t) => {
+                    print!("{t}");
+                    0
+                }
+                Err(e) => {
+                    eprintln!("ERROR {e}");
+                    2
+                }
+            }
+        }
+        RoutinesWhat::Prompt { name, repo_root } => {
+            let cfg = cfg_value(&resolve_root(repo_root.as_deref()));
+            match routines::find(&name) {
+                Some(r) => {
+                    let (t, left) = routines::fill(&r.prompt, cfg.as_ref());
+                    println!("{t}");
+                    if !left.is_empty() {
+                        eprintln!(
+                            "WARN unfilled placeholders: {} (run inside a repo with kojo.json)",
+                            left.join(", ")
+                        );
+                    }
+                    0
+                }
+                None => {
+                    eprintln!("ERROR unknown routine {name}");
+                    eprintln!("FIX: kojo routines list");
+                    2
+                }
+            }
+        }
+        RoutinesWhat::Install {
+            runtime,
+            repo_root,
+            force,
+        } => {
+            let root = resolve_root(repo_root.as_deref());
+            let cfg = cfg_value(&root);
+            match routines::install(&root, &runtime, cfg.as_ref(), force) {
+                Ok(paths) => {
+                    for p in &paths {
+                        println!("WROTE {}", p.strip_prefix(&root).unwrap_or(p).display());
+                    }
+                    if runtime == "github-actions" {
+                        println!("note  workflows are files only; review them and move them to .github/workflows/ yourself. Kojo never pushes a workflow.");
+                    }
+                    0
+                }
+                Err(e) => {
+                    eprintln!("ERROR {e}");
+                    1
+                }
+            }
+        }
+    }
+}
+
 fn main() {
     let cli = Cli::parse();
     let code = match cli.cmd {
         Cmd::Init(a) => init::run(a),
-        Cmd::Doctor { repo_root, json } => doctor::run(&resolve_root(repo_root.as_deref()), json),
+        Cmd::Doctor {
+            repo_root,
+            json,
+            station,
+        } => {
+            let root = resolve_root(repo_root.as_deref());
+            match station {
+                Some(s) => doctor::run_station(&root, &s, json),
+                None => doctor::run(&root, json),
+            }
+        }
+        Cmd::Station { what } => run_station(what),
+        Cmd::Routines { what } => run_routines(what),
+        Cmd::Mcp { repo_root } => mcp::run(&resolve_root(repo_root.as_deref())),
         Cmd::Config {
             path,
             repo_root,
@@ -607,11 +1018,55 @@ fn main() {
             emit(&config::run(&path, root.as_deref(), print_effective), false)
         }
         Cmd::Check(a) => run_check(a),
+        Cmd::Validate { root } => {
+            let r = kojo_core::lint::validate(&resolve_root(root.as_deref()));
+            print!("{}", r.text(kojo_core::lint::VALIDATE_OK));
+            r.code()
+        }
+        Cmd::Lint {
+            what:
+                LintWhat::Skills {
+                    root,
+                    mirror,
+                    shellcheck,
+                    verbose,
+                },
+        } => {
+            let r = kojo_core::lint::lint_skills(&kojo_core::lint::SkillLintOpts {
+                root: resolve_root(root.as_deref()),
+                mirror,
+                shellcheck,
+                verbose,
+            });
+            print!("{}", r.text(kojo_core::lint::LINT_OK));
+            r.code()
+        }
+        Cmd::Guard {
+            action:
+                Some(GuardAction::Reset {
+                    repo,
+                    all,
+                    accept_staging,
+                    accept_commit,
+                    accept_through,
+                    accept_wiped_history,
+                }),
+            ..
+        } => run_guard_reset(
+            &repo,
+            all,
+            accept_staging.as_deref(),
+            &accept_commit,
+            accept_through.as_deref(),
+            accept_wiped_history,
+        ),
         Cmd::Guard {
             verify,
             post,
-            accept,
-        } => run_guard(verify, post, accept),
+            wired,
+            root,
+            ..
+        } => run_guard(verify, post, wired, root),
         Cmd::Try {
             repo_root,
             json,
@@ -624,7 +1079,8 @@ fn main() {
             source,
             dry_run,
             verify,
-        } => run_install(harness, target, source, dry_run, verify),
+            write_lock,
+        } => run_install(harness, target, source, dry_run, verify, write_lock),
     };
     std::process::exit(code);
 }

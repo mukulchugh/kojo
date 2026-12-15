@@ -8,11 +8,11 @@
     "ratchet.baseline stays null until kojo-setup.sh --baseline runs on the base branch tip."
   ],
   "repo": {
-    "name": "quivly/quivly-app",
+    "name": "your-org/sample-app",
     "defaultBaseBranch": "staging",
     "branchPrefix": "kojo/",
-    "issueKeyPattern": "^DESK-[0-9]+$",
-    "ownerHandle": "mukulchugh",
+    "issueKeyPattern": "^KEY-[0-9]+$",
+    "ownerHandle": "your-github-handle",
     "maxWipPrs": 5,
     "maxSliceLines": 1000,
     "requireRebaseOnBase": true,
@@ -38,7 +38,7 @@
     "qualityFile": null,
     "proceduresDir": ".claude/docs",
     "prTemplate": ".github/pull_request_template.md",
-    "guideBudgetCommand": "bun test apps/quivly-app/gate-baseline/agent-guides.test.ts",
+    "guideBudgetCommand": "bun test apps/sample-app/gate-baseline/agent-guides.test.ts",
     "docBudgets": {
       "root": {
         "maxChars": 10000,
@@ -69,24 +69,24 @@
       "kojo.json",
       ".github/workflows/**",
       ".github/CODEOWNERS",
-      "apps/quivly-app/supabase/migrations/**"
+      "apps/sample-app/supabase/migrations/**"
     ],
     "riskPaths": {
       "blast": [
         "packages/ui/src/**",
         "packages/ai/src/**",
-        "apps/quivly-app/lib/constants/**"
+        "apps/sample-app/lib/constants/**"
       ],
       "complexity": [
-        "apps/quivly-app/trigger/**"
+        "apps/sample-app/trigger/**"
       ],
       "damage": [
-        "apps/quivly-app/supabase/migrations/**",
-        "apps/quivly-app/lib/auth/**"
+        "apps/sample-app/supabase/migrations/**",
+        "apps/sample-app/lib/auth/**"
       ],
       "sentinel": [
-        "apps/quivly-app/lib/auth/**",
-        "apps/quivly-app/supabase/migrations/**"
+        "apps/sample-app/lib/auth/**",
+        "apps/sample-app/supabase/migrations/**"
       ]
     },
     "tier0EligiblePaths": [
@@ -96,8 +96,8 @@
     "tier0BlockedPaths": [
       "kojo.json",
       ".github/**",
-      "apps/quivly-app/supabase/migrations/**",
-      "apps/quivly-app/lib/auth/**",
+      "apps/sample-app/supabase/migrations/**",
+      "apps/sample-app/lib/auth/**",
       "**/*billing*/**",
       "**/*audit*/**",
       "**/*.proto",
@@ -107,8 +107,8 @@
       "packages/ui/src",
       "packages/ai/src",
       "packages/time/src",
-      "apps/quivly-app/lib",
-      "apps/quivly-app/components/ui"
+      "apps/sample-app/lib",
+      "apps/sample-app/components/ui"
     ],
     "forbiddenPatterns": [
       {
@@ -133,7 +133,7 @@
         "paths": [
           "**/*.{ts,tsx,js,jsx}"
         ],
-        "message": "use notify.success / notify.error from @quivly/ui"
+        "message": "use notify.success / notify.error from @sample/ui"
       },
       {
         "id": "legacy-ui-import",
@@ -141,7 +141,7 @@
         "paths": [
           "**/*.{ts,tsx,js,jsx}"
         ],
-        "message": "import from @quivly/ui instead of apps/quivly-app/components/ui"
+        "message": "import from @sample/ui instead of apps/sample-app/components/ui"
       },
       {
         "id": "direct-radix",
@@ -149,18 +149,18 @@
         "paths": [
           "**/*.{ts,tsx,js,jsx}"
         ],
-        "message": "compose the @quivly/ui primitive instead of Radix or cmdk directly"
+        "message": "compose the @sample/ui primitive instead of Radix or cmdk directly"
       }
     ]
   },
   "design": {
     "tokenSourcePaths": [
-      "apps/quivly-app/app/globals.css",
-      "apps/quivly-app/lib/constants/theme.ts"
+      "apps/sample-app/app/globals.css",
+      "apps/sample-app/lib/constants/theme.ts"
     ],
     "componentLibraryPaths": [
       "packages/ui/src",
-      "apps/quivly-app/components/ui"
+      "apps/sample-app/components/ui"
     ],
     "wcagLevel": "AA",
     "viewports": [
@@ -245,7 +245,7 @@
   "stationOverrides": {
     "scribe": {
       "extraChecks": [
-        "bun test apps/quivly-app/gate-baseline/agent-guides.test.ts"
+        "bun test apps/sample-app/gate-baseline/agent-guides.test.ts"
       ]
     }
   }

@@ -1,4 +1,12 @@
-/target
-__pycache__/
-node_modules/
+# Build output
+target/
 packages/kojo-edge/dist/
+node_modules/
+
+# Python caches (remaining gates are follow-ups to port)
+__pycache__/
+*.pyc
+
+# Per-machine agent files: kojo init writes these, so a fresh clone runs kojo init before kojo try
+.claude/settings.local.json
+.cursor/hooks.json

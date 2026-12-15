@@ -19,11 +19,15 @@ pub mod guard;
 pub mod hooks;
 pub mod host_request;
 pub mod install;
+pub mod lint;
 pub mod post_guard;
+pub mod preflight;
 pub mod protocol;
 pub mod report;
+pub mod routines;
 pub mod schema;
 pub mod shell;
+pub mod stations;
 pub mod try_run;
 
 /// The repo config file name. Always at the repo root.

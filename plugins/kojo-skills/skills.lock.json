@@ -2,13 +2,13 @@
   "algorithm": "sha256",
   "harness": {
     "claude.yaml": {
-      "sha256": "1be706a5a2780abbdab2e7dae13e5d2be312611271e52d1038441547357012a2"
+      "sha256": "c55b5240c3b2e2236bc5b5c94dab30bfe71ea3be4c21f989a1127de7d1d3d5e9"
     },
     "codex.yaml": {
-      "sha256": "bae6ee99a0c01c94701cab304b483b38996242afc8b983aabde1b7d7bbdeaeb0"
+      "sha256": "b7da87bbaa0ccc3d0ac8217183439fca45c1eee5c955805fc8f7fd2d9348e8b3"
     },
     "grok.yaml": {
-      "sha256": "7c565f5034e847b6ff20c66fa0bde47f5e8d39a297b4fc42f8ba68ef86853c0a"
+      "sha256": "4c13fd6136aba384b3378ca081c00abd3eab5c46499de3ebeba63bc2a02215ef"
     }
   },
   "schema": 1,
@@ -75,7 +75,7 @@
     },
     "kojo-lessons": {
       "files": 3,
-      "sha256": "a56471095f8af7764b36124087d96e22fefabb4f638b5b885617d96884d7b038",
+      "sha256": "82249ddf434ae0391840db712f6d20081edb3182b632199ad8f109619f22c058",
       "version": "2.1.0"
     },
     "kojo-merge-packet": {

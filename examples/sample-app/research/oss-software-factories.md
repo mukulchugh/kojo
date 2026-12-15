@@ -1,6 +1,6 @@
 # OSS software factories: code patterns for Kojo
 
-**Brief:** Inquiry for Desk, asked by Mukul. Read the real code of open-source software factories and pull out patterns Kojo should copy.
+**Brief:** Inquiry for Desk, asked by the Owner. Read the real code of open-source software factories and pull out patterns Kojo should copy.
 **Decision it informs:** what Kojo builds next in Conveyor, Maker's PR loop, Critic and Witness verdicts, Recorder and Foreman.
 **Date:** 2026-12-11 (IST). **Depth:** shallow clones at pinned SHAs, code read file by file. **Overall confidence:** High on what the code does; Medium on how it maps to Kojo.
 
@@ -14,7 +14,7 @@
   - [domain/pr.go L354-367 `MergeReadiness.ReadyToMerge`](https://github.com/OrchestratorInc/agent-orchestrator/blob/10ce70b2524c2b9dc651a240a699c5893c814bf4/backend/internal/domain/pr.go#L354-L367) ("AO only claims readiness it can actually prove")
   - [review/review.go L36 `ErrHeadAlreadyReviewed`](https://github.com/OrchestratorInc/agent-orchestrator/blob/10ce70b2524c2b9dc651a240a699c5893c814bf4/backend/internal/review/review.go#L36)
   - [review/planner.go `latestRunsByPRAndSHA`](https://github.com/OrchestratorInc/agent-orchestrator/blob/10ce70b2524c2b9dc651a240a699c5893c814bf4/backend/internal/review/planner.go#L128-L140)
-- **Kojo mapping:** merge packet. Write one `readyForMukul(card, sha)` rule: Critic PASS, Witness PASS per criterion, Sentinel PASS when flagged, CI green, no unresolved threads, all on the same SHA. Anything unknown means NOT ready. Matches D-006 and "verdicts never carry over".
+- **Kojo mapping:** merge packet. Write one `readyForOwner(card, sha)` rule: Critic PASS, Witness PASS per criterion, Sentinel PASS when flagged, CI green, no unresolved threads, all on the same SHA. Anything unknown means NOT ready. Matches D-006 and "verdicts never carry over".
 - **Confidence:** High
 
 ### 2. A PR watcher that exits with a reason code, bound to the head SHA
@@ -27,7 +27,7 @@
 - **What:** every CI failure, review comment and conflict becomes a "nudge" with a key (for example `ci:<prURL>`) and a signature (check name + commit + status + URL + log tail). A nudge is sent only if the signature changed and attempts are under budget (review comments: 3). State is persisted per PR so a restart does not resend. Send happens before persist on purpose: a crash costs one extra nudge, never a lost one. If the worker is blocked on input, the nudge is "suppressed" and re-fires later.
 - **Code:** [lifecycle/reactions.go L20 `reviewMaxNudge = 3`](https://github.com/OrchestratorInc/agent-orchestrator/blob/10ce70b2524c2b9dc651a240a699c5893c814bf4/backend/internal/lifecycle/reactions.go#L20), [L964-L970 `ciFailureSignature`](https://github.com/OrchestratorInc/agent-orchestrator/blob/10ce70b2524c2b9dc651a240a699c5893c814bf4/backend/internal/lifecycle/reactions.go#L964-L970), [L1155-L1226 `sendOnce`](https://github.com/OrchestratorInc/agent-orchestrator/blob/10ce70b2524c2b9dc651a240a699c5893c814bf4/backend/internal/lifecycle/reactions.go#L1155-L1226), [L1230-L1242 `nudgeDue`](https://github.com/OrchestratorInc/agent-orchestrator/blob/10ce70b2524c2b9dc651a240a699c5893c814bf4/backend/internal/lifecycle/reactions.go#L1230-L1242)
 - **Plus a hard CI-fix cap:** Memo counts `[ci-fix]` commits on the PR; at 3 it stops and asks a human. [pr-reviewer.yaml L70-L93](https://github.com/gitpod-io/memo/blob/01b521f3b56ea30b4482d232fcb8ec4da25a0b8e/.ona/automations/pr-reviewer.yaml#L70-L93)
-- **Kojo mapping:** the relay and Maker's fix loop. Dedup key = card + SHA + failure signature (extends upstash-plan.md's card + station + SHA). Cap CI fixes at 3 per card, then post a plain-language "needs Mukul" note.
+- **Kojo mapping:** the relay and Maker's fix loop. Dedup key = card + SHA + failure signature (extends upstash-plan.md's card + station + SHA). Cap CI fixes at 3 per card, then post a plain-language "needs the Owner" note.
 - **Confidence:** High (code read). Note Composio sets no cap on CI nudges (`maxAttempts: 0`, [L249](https://github.com/OrchestratorInc/agent-orchestrator/blob/10ce70b2524c2b9dc651a240a699c5893c814bf4/backend/internal/lifecycle/reactions.go#L249)); only the signature stops repeats. Kojo should add Memo's cap.
 
 ### 4. Durable retry and respawn circuit breakers, plus stall detection
@@ -35,7 +35,7 @@
   - Symphony: in-memory claim set blocks double dispatch; failures retry at 10s x 2^(n-1), capped (default 300,000 ms); a run with no agent activity for `stall_timeout_ms` (default 300,000) is killed and retried; issue state is re-fetched right before dispatch to skip stale work.
   - Gas Town: per-work-item respawn counter in a JSON file under a cross-process `flock`; at the max it escalates to the coordinator instead of re-dispatching ("primary circuit breaker for spawn storms"). A durable `safety_stop:*` label halts the merge queue until a human clears it.
 - **Code:** [orchestrator.ex L13-L14 delays](https://github.com/openai/symphony/blob/be10a1b79df723d6d7612b5651c8522704dafb2e/elixir/lib/symphony_elixir/orchestrator.ex#L13-L14), [L816-L829 `should_dispatch_issue?`](https://github.com/openai/symphony/blob/be10a1b79df723d6d7612b5651c8522704dafb2e/elixir/lib/symphony_elixir/orchestrator.ex#L816-L829), [L581-L640 stall restart](https://github.com/openai/symphony/blob/be10a1b79df723d6d7612b5651c8522704dafb2e/elixir/lib/symphony_elixir/orchestrator.ex#L581-L640), [L907-L938 refresh before dispatch](https://github.com/openai/symphony/blob/be10a1b79df723d6d7612b5651c8522704dafb2e/elixir/lib/symphony_elixir/orchestrator.ex#L907-L938), [L1232-L1243 `failure_retry_delay`](https://github.com/openai/symphony/blob/be10a1b79df723d6d7612b5651c8522704dafb2e/elixir/lib/symphony_elixir/orchestrator.ex#L1232-L1243), [config/schema.ex L154, L197 defaults](https://github.com/openai/symphony/blob/be10a1b79df723d6d7612b5651c8522704dafb2e/elixir/lib/symphony_elixir/config/schema.ex#L154); [witness/spawn_count.go L66-L129](https://github.com/gastownhall/gastown/blob/94cc82289d2ead275a62e1db4ef1d4ada4a1f98e/internal/witness/spawn_count.go#L66-L129), [refinery/safety_stop.go](https://github.com/gastownhall/gastown/blob/94cc82289d2ead275a62e1db4ef1d4ada4a1f98e/internal/refinery/safety_stop.go)
-- **Kojo mapping:** Conveyor + QStash. Keep a respawn count per card in Upstash; after N (suggest 3) stop and tell Desk. Add a Kojo-wide stop flag Mukul can set. Re-read the Linear card state right before every dispatch.
+- **Kojo mapping:** Conveyor + QStash. Keep a respawn count per card in Upstash; after N (suggest 3) stop and tell Desk. Add a Kojo-wide stop flag the Owner can set. Re-read the Linear card state right before every dispatch.
 - **Confidence:** High (code). Thresholds for Kojo are a suggestion, not measured.
 
 ### 5. Weekly self-audit that grades quality and proposes rule changes as a PR, gated by evals
@@ -44,7 +44,7 @@
   - Agate's retro parses `SKILL_UPDATE` blocks from a coach agent and appends them to skill files.
   - Gas Town keeps a promptfoo eval suite (94 cases) of role decisions, used to prove a cheaper model or changed prompt still decides right.
 - **Code:** [automation-auditor.yaml](https://github.com/gitpod-io/memo/blob/01b521f3b56ea30b4482d232fcb8ec4da25a0b8e/.ona/automations/automation-auditor.yaml), [.agents/quality.md](https://github.com/gitpod-io/memo/blob/01b521f3b56ea30b4482d232fcb8ec4da25a0b8e/.agents/quality.md), [feature-builder.yaml L204-L238 test counts into quality.md](https://github.com/gitpod-io/memo/blob/01b521f3b56ea30b4482d232fcb8ec4da25a0b8e/.ona/automations/feature-builder.yaml#L204-L238); [agate retro.go L97-L144](https://github.com/strongdm/agate/blob/ea95448fb317933001362f013d4e8eafea817905/internal/workflow/retro.go#L97-L144); [gt-model-eval/README.md](https://github.com/gastownhall/gastown/blob/94cc82289d2ead275a62e1db4ef1d4ada4a1f98e/gt-model-eval/README.md)
-- **Kojo mapping:** Foreman and Recorder. Recorder's weekly report adds per-station success rate and repeat failures; Foreman turns a repeat into a `lessons/LSN-*.yaml` proposal, never a direct edit; each station prompt change ships with a few golden decision cases (`golden/`) that must pass. Mukul approves every rule change.
+- **Kojo mapping:** Foreman and Recorder. Recorder's weekly report adds per-station success rate and repeat failures; Foreman turns a repeat into a `lessons/LSN-*.yaml` proposal, never a direct edit; each station prompt change ships with a few golden decision cases (`golden/`) that must pass. The Owner approves every rule change.
 - **Confidence:** Medium. Memo's auditor is prompt-only; there is no public data on how often its rule edits helped. Agate applies skill edits with no review, which Kojo must not copy.
 
 <details>
@@ -130,7 +130,7 @@
 - **Adversarial review:** separate reviewer harness; auto-review fires only when the worker is idle past a threshold; one review run per head SHA. [autoreview/coordinator.go L274-L291](https://github.com/OrchestratorInc/agent-orchestrator/blob/10ce70b2524c2b9dc651a240a699c5893c814bf4/backend/internal/autoreview/coordinator.go#L274-L291). **High**
 - **Self-improvement:** none found in `backend/internal`. **Medium** (searched, large repo)
 - **Human gate:** `ready_to_merge` notification and a Kanban "Ready to merge" lane; the human clicks merge. **High**
-- **Side note:** repo ships an `integrations/grok-bot` folder (skills `ao-actions`, `ao-answer`). Read 2026-12-11, see the follow-up section below; installing it would need Mukul's yes.
+- **Side note:** repo ships an `integrations/grok-bot` folder (skills `ao-actions`, `ao-answer`). Read 2026-12-11, see the follow-up section below; installing it would need the Owner's yes.
 </details>
 
 <details>
@@ -155,7 +155,7 @@
 - **Caps vs signatures.** Memo caps CI fixes at 3. Composio has no CI cap, only signature dedup. A new failure signature each push could loop forever without a cap. Use both.
 - **One action per run vs long-lived agent.** Memo forces one action per run (easy to audit); Symphony keeps one agent thread through up to `max_turns: 20`. Kojo stations already favor one responsibility per run.
 - **Polling vs events.** Symphony polls (5s in its WORKFLOW.md), land_watch polls 10s, Memo mixes cron and webhooks. Kojo's QStash can deliver events; still keep a slow cron sweep like Memo's Shepherd for missed events.
-- **Self-improvement autonomy.** agate edits skills with no review; Memo's auditor opens a PR. Kojo should be stricter: proposals only, Mukul approves.
+- **Self-improvement autonomy.** agate edits skills with no review; Memo's auditor opens a PR. Kojo should be stricter: proposals only, the Owner approves.
 - **Serial graph vs fan-out.** Attractor traverses one node at a time; Kojo (D-020) fans out about 4 workers per station. Attractor's cloned-context rule for parallel branches is a good guard.
 
 ## Unknowns and gaps

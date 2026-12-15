@@ -55,6 +55,6 @@
     </g>
     <path d="M66 1140H1014" stroke="#ffebc8" opacity=".4" stroke-width="2"/>
     <text x="65" y="1211" font-size="40" font-weight="600" letter-spacing="-1">New commit? Every check runs again.</text>
-    <text x="66" y="1292" font-family="Menlo,monospace" font-size="25">github.com/mukulchugh/kojo</text>
+    <text x="66" y="1292" font-family="Menlo,monospace" font-size="25">github.com/your-org/kojo</text>
   </g>
 </svg>

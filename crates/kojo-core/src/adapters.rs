@@ -185,6 +185,24 @@ pub const CATALOG: &[AdapterSpec] = &[
 ];
 
 /// Catalog rows for one slot.
+/// Round 27 (N90): the variable each runtime sets for its hooks naming the project folder the
+/// session serves. Vendor names live here, in the adapter table, not in the guard.
+const HOOK_PROJECT_ENV: &[(&str, &str)] = &[("claude-code", "CLAUDE_PROJECT_DIR")];
+
+/// The project folder the agent runtime says this hook serves, when it says one (an absolute
+/// folder that exists). Runtimes that set none get `--root` in their hook command instead.
+pub fn hook_project_dir() -> Option<PathBuf> {
+    hook_project_dir_from(&|k| std::env::var(k).ok())
+}
+
+pub fn hook_project_dir_from(var: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    HOOK_PROJECT_ENV
+        .iter()
+        .filter_map(|(_, k)| var(k))
+        .map(PathBuf::from)
+        .find(|p| p.is_absolute() && p.is_dir())
+}
+
 pub fn catalog(slot: Slot) -> impl Iterator<Item = &'static AdapterSpec> {
     CATALOG.iter().filter(move |s| s.slot == slot)
 }

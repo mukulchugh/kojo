@@ -7,7 +7,7 @@ Follow these steps in order to stand up a new Kojo instance for your team.
 ## Step 1: Prepare your config repo
 
 - [ ] Clone or fork `kojo` into a private repository.
-- [ ] Copy `examples/quivly/` to `examples/<your-org>/` and update:
+- [ ] Copy `examples/sample-app/` to `examples/<your-org>/` and update:
   - Target application repository (`<org>/<app-repo>`)
   - Target base branch (`staging`) and production branch (`main`)
   - Linear workspace and team key (`<LINEAR_TEAM>`)
@@ -15,12 +15,13 @@ Follow these steps in order to stand up a new Kojo instance for your team.
   - Any protected paths or modules
 - [ ] Verify GitHub Actions is enabled so `.github/workflows/check.yml` runs on every push and PR.
 - [ ] Protect `main` in your config repo: require pull requests and disallow direct pushes.
+- [ ] In every fresh clone of the app repo, run `kojo init` before `kojo try` (hook files are per machine and gitignored), then `kojo doctor`.
 
 ---
 
 ## Step 2: Configure Linear
 
-- [ ] Choose or create the dedicated Linear team for factory cards (for example, `DESK`).
+- [ ] Choose or create the dedicated Linear team for factory cards (for example, `KEY`).
 - [ ] Keep standard workflow states: `Triage`, `Backlog`, `Todo`, `In Progress`, `Done`, `Canceled`, `Duplicate`.
 - [ ] Create the `factory` label group and all labels listed in [`linear-labels.md`](linear-labels.md):
   - Routes: `route:bug`, `route:small`, `route:large`, `route:product`

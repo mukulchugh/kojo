@@ -1,6 +1,6 @@
-# Quivly design map (instance adapter for kojo-design-system)
+# Sample design map (instance adapter for kojo-design-system)
 
-Source of truth: `quivly/quivly-app` `DESIGN.md`, `packages/ui/AGENTS.md`, `apps/quivly-app/components/AGENTS.md` and `apps/quivly-app/components/ui/AGENTS.md`, read on `staging` on 2026-12-12. When this page and `DESIGN.md` disagree, `DESIGN.md` wins and this page is stale: open a `kojo-lessons` note. Kojo's generic skill is `plugins/kojo-skills/skills/kojo-design-system`; this file is Quivly's filled-in design map, and `kojo.json` (in `examples/quivly/` of the Kojo repo, and `repo-schema/examples/quivly.kojo.json` here) is the one Kojo file to commit at the quivly-app root.
+Source of truth: `your-org/sample-app` `DESIGN.md`, `packages/ui/AGENTS.md`, `apps/sample-app/components/AGENTS.md` and `apps/sample-app/components/ui/AGENTS.md`, read on `staging` on 2026-12-12. When this page and `DESIGN.md` disagree, `DESIGN.md` wins and this page is stale: open a `kojo-lessons` note. Kojo's generic skill is `plugins/kojo-skills/skills/kojo-design-system`; this file is the sample org's filled-in design map, and `kojo.json` (in `examples/sample-app/` of the Kojo repo, and `examples/sample-app/kojo.json` here) is the one Kojo file to commit at the sample-app root.
 
 ## Contents
 1. Where tokens live
@@ -19,8 +19,8 @@ Source of truth: `quivly/quivly-app` `DESIGN.md`, `packages/ui/AGENTS.md`, `apps
 14. Library rules
 
 ## 1. Where tokens live
-- `apps/quivly-app/app/globals.css` is the whole Tailwind configuration (CSS-first, no config file). Token values are HSL CSS variables.
-- Class scanning is explicit: only `@source` folders generate classes (the app's `app/` and `components/`, `packages/ui/src`, Streamdown's `dist`). A class written only in `apps/quivly-app/lib` does not exist.
+- `apps/sample-app/app/globals.css` is the whole Tailwind configuration (CSS-first, no config file). Token values are HSL CSS variables.
+- Class scanning is explicit: only `@source` folders generate classes (the app's `app/` and `components/`, `packages/ui/src`, Streamdown's `dist`). A class written only in `apps/sample-app/lib` does not exist.
 - Default Tailwind color names carry fixed hex values in `@theme`; each text size has a fixed line height.
 - Gradients are written `bg-linear-to-*/srgb` (without `/srgb` the blend is OKLab and mid tones differ).
 - A new token means editing `globals.css` and adding a row to the `DESIGN.md` Decisions Log in the same PR (G11).
@@ -93,7 +93,7 @@ Exceptions that are not indigo: the CommandBar selected row is flat neutral (`bg
 - Library: `motion/react` only, never `framer-motion`. `MotionConfig reducedMotion="user"` is mounted once in the root layout.
 - Springs: `SPRING_FAST` (stiffness 400, damping 25), `SPRING_SMOOTH` (300, 30, mass 1), sidebar (300, 30). Constants are local to each file.
 - Durations: enter 200 ms `cubic-bezier(0, 0, 0.2, 1)`, exit 150 ms `cubic-bezier(0.4, 0, 1, 1)`, state change 150 ms `cubic-bezier(0.4, 0, 0.2, 1)`. Never over 400 ms for interactive UI.
-- Lists stagger with `staggerDelay(index)` from `@quivly/ui` (capped at 0.3 s total); never a raw `index * n` delay. Cached revisits draw at once (`useEnterOnce`).
+- Lists stagger with `staggerDelay(index)` from `@sample/ui` (capped at 0.3 s total); never a raw `index * n` delay. Cached revisits draw at once (`useEnterOnce`).
 
 ## 11. Dark mode
 Class based: `dark:` applies under `.dark`, except inside a `.light` subtree. Every component has dark mode. `bg-white` pairs with `dark:bg-zinc-900`; `bg-zinc-50` with `dark:bg-zinc-800`; inset highlights drop to 0.03 to 0.05; active states use the dark row of section 3.
@@ -109,7 +109,7 @@ These appear in `DESIGN.md` and are allowed; `kojo-check.py tokens` uses the sam
 accordion, alert, alert-dialog, avatar, badge, button, calendar, card, category-header, chart-legend, chart-tooltip, code-block, command, dashboard-card, dialog, dropdown-menu, form-elements, hover-card, icon-chip, info-box, info-tooltip, inline-reference-link, input, kbd, label, list-item, modal-layer-guard, multi-select, option-button, pagination, popover, progress-badge, scroll-area, select, selected-surface, separator, sheet, skeleton, slider, sparkline, switch, table, tabs, text-shimmer, time-input, toggle-group, tooltip, virtual-list. Components: command-bar, confirm-dialog, data-state, empty-state, error-boundary, filter-picker, form-dialog, animate-loader, logo, search-toolbar, sidebar, timeline and more in `packages/ui/src/components`.
 
 ## 14. Library rules
-- Every UI element lives in `@quivly/ui`; app code composes it. `apps/quivly-app/components/ui` is legacy: add nothing, import nothing new, fold toward the library when touched.
+- Every UI element lives in `@sample/ui`; app code composes it. `apps/sample-app/components/ui` is legacy: add nothing, import nothing new, fold toward the library when touched.
 - One component per concept: a difference is a CVA variant or typed prop, never a copy, restyle wrapper or long `className` override. Keep variants few and used.
 - Components use `React.forwardRef`, a `cva()` object next to the component and `cn()`; polymorphic parts take `asChild`.
 - Icon-only buttons take `aria-label`; custom interactive elements use `tabIndex={disabled ? -1 : 0}` and an explicit `role`.

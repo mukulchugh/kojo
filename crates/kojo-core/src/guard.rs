@@ -147,7 +147,7 @@ impl ProtectedSet {
     }
 }
 
-/// Integrity of the guard binary against its pinned `<exe>.sha256`.
+/// Integrity of the guard binary against the sha256 pinned in the repo's hooks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tamper {
     Ok,
@@ -165,20 +165,15 @@ impl Tamper {
     }
 }
 
-/// Compare a file's SHA-256 with the pin next to it.
-pub fn tamper_state(exe: &Path) -> Tamper {
-    let pin = exe.with_file_name(format!(
-        "{}.sha256",
-        exe.file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default()
-    ));
-    let Ok(want) = std::fs::read_to_string(&pin) else {
+/// Compare the binary's SHA-256 with the one pin kojo init writes into the repo's hook and
+/// MCP entries (see hooks::pinned_shas). No repo or no pinned entry: Missing.
+pub fn tamper_state(exe: &Path, repo_root: Option<&Path>) -> Tamper {
+    let pins = repo_root.map(crate::hooks::pinned_shas).unwrap_or_default();
+    if pins.is_empty() {
         return Tamper::Missing;
-    };
-    let want: String = want.split_whitespace().next().unwrap_or("").to_string();
+    }
     match std::fs::read(exe) {
-        Ok(b) if crate::gates::sha256_hex(&b) == want => Tamper::Ok,
+        Ok(b) if pins.contains(&crate::gates::sha256_hex(&b)) => Tamper::Ok,
         _ => Tamper::Mismatch,
     }
 }
@@ -263,6 +258,11 @@ pub fn input_leaves(raw: &str) -> (Vec<String>, Vec<String>) {
         walk(t, "tool_input", &mut cmds, &mut files);
     }
     (cmds, files)
+}
+
+/// A deny with a fixed reason, for refusals decided outside the text rules.
+pub fn deny_with(reason: &str) -> Decision {
+    Decision::deny(reason)
 }
 
 /// The verdict when the hook input cannot be read at all (a read error or invalid UTF-8).
@@ -411,7 +411,46 @@ fn decide_inner(raw: &str, repo_root: Option<&Path>, tamper: Tamper) -> Decision
         .chain(files.iter())
         .any(|t| touches_guard_state(t))
     {
-        v.add(Some((Permission::Deny, "the command names the guard's state dir (its snapshots and key). Only the guard touches it.".into())));
+        v.add(Some((Permission::Deny, "the command names the guard's state dir (its snapshots and key) or its marker in the git folder (kojo-guard-seen). Only the guard touches them.".into())));
+    }
+    // Round 38 (L-c): an inline script that builds a name with kojo- and accepted.
+    if simple.iter().any(|c| {
+        matches!(
+            c.name(),
+            "python" | "python3" | "node" | "bun" | "deno" | "perl" | "ruby"
+        ) && c
+            .argv
+            .iter()
+            .any(|a| matches!(a.as_str(), "-c" | "-e" | "--eval" | "-p" | "--print"))
+            && {
+                let t = c.argv.join(" ").to_ascii_lowercase();
+                (t.contains("kojo-") && t.contains("accepted"))
+                    // Round 40 (L-c2): a path built from decoded text (hex, base64, chr codes)
+                    // next to a file call.
+                    || (["fromhex", "unhexlify", "b64decode", "base64", "atob(", "chr(", "fromcharcode", "pack(", "bytes(", "\\x", "\\u00", "\\u{", "\\0", "codecs.decode", "fromcodepoint", "decodeuri"]
+                        .iter()
+                        .any(|k| t.contains(k))
+                        && ["open(", "remove", "unlink", "rename", "rmsync", "writefile", "rmdir", "truncate", "os.", "fs.", "shutil", "path"]
+                            .iter()
+                            .any(|k| t.contains(k)))
+            }
+    }) {
+        v.add(Some((Permission::Ask, "an inline script names kojo- and accepted, or builds a file path from decoded text (hex, base64, chr codes), so the guard cannot read the path; the owner checks it".into())));
+    }
+    if state_dir_by_glob_or_cd(&simple) {
+        v.add(Some((Permission::Deny, "the command reaches the guard's state dir by a glob, or by cd into it or a folder that holds it before a write. Only the guard touches it.".into())));
+    }
+    for (perm, why) in run_binary_problems(&simple, &paths) {
+        v.add(Some((perm, why)));
+    }
+    for (perm, why) in db_problems(&simple, &paths) {
+        v.add(Some((perm, why)));
+    }
+    for (perm, why) in round12_problems(&simple, &cmds) {
+        v.add(Some((perm, why)));
+    }
+    for (perm, why) in round13_problems(&simple) {
+        v.add(Some((perm, why)));
     }
     if simple.iter().any(is_patch_cmd)
         && simple
@@ -476,6 +515,12 @@ fn kojo_protected() -> Vec<String> {
         ".cursor/hooks.json",
         ".github/codeowners",
         ".github/dependabot.yml",
+        // Files a runtime or a shell reads to start a command later.
+        ".mcp.json",
+        ".cursor/mcp.json",
+        ".vscode/tasks.json",
+        ".envrc",
+        ".codex/",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -489,13 +534,304 @@ fn kojo_protected() -> Vec<String> {
 }
 
 /// Kojo-owned file names anywhere in the tree: a write is denied.
-const KOJO_FILE_NAMES: [&str; 5] = [
+const KOJO_FILE_NAMES: [&str; 6] = [
+    ".npmrc",
     "kojo-guard.sh",
     "kojo-rules.md",
     "hooks.json",
     "skills.lock.json",
     "kojo.sha256",
 ];
+
+const GIT_WHY: &str = "git config outside the repo can make any later git run a command (uploadpack, fsmonitor, aliases, url rewrites)";
+const START_WHY: &str =
+    "a shell startup file, user service or login item runs commands later, outside the guard";
+const RUNTIME_WHY: &str =
+    "a runtime MCP, hook, agent or settings file starts commands for the agent";
+const SECRETS_WHY: &str = "ssh and package-manager config run commands or redirect logins (ProxyCommand, ssh keys, .npmrc scripts and registries)";
+
+/// A file or folder outside the repo that changes what later commands run. `rel` is under the
+/// home folder, under the config folder (`~/.config` and `$XDG_CONFIG_HOME`) when `config`, or
+/// under the data folder (`~/.local/share` and `$XDG_DATA_HOME`) when `data`.
+/// `protect`: the text check denies writes to it. `watch`: the post step snapshots it.
+pub struct HomeRoot {
+    pub rel: &'static str,
+    pub config: bool,
+    pub data: bool,
+    pub dir: bool,
+    pub protect: bool,
+    pub watch: bool,
+    pub why: &'static str,
+}
+
+/// The one list both the text check (home_protected_paths) and the post step (post_guard) use.
+pub fn home_watch_roots() -> Vec<HomeRoot> {
+    let r = |rel, config, dir, protect, watch, why| HomeRoot {
+        rel,
+        config,
+        data: false,
+        dir,
+        protect,
+        watch,
+        why,
+    };
+    let mut v = vec![
+        // Global git config is only detected after a step (it is never restored).
+        r(".gitconfig", false, false, true, false, GIT_WHY),
+        r("git", true, true, true, false, GIT_WHY),
+        r("fish", true, true, true, false, START_WHY),
+        r("fish/config.fish", true, false, true, true, START_WHY),
+        r("fish/conf.d", true, true, true, true, START_WHY),
+        r("fish/functions", true, true, true, true, START_WHY),
+        r("fish/completions", true, true, true, true, START_WHY),
+        r("plasma-workspace/env", true, true, true, true, START_WHY),
+        r("systemd/user", true, true, true, true, START_WHY),
+        r("systemd/user.control", true, true, true, true, START_WHY),
+        r("autostart", true, true, true, true, START_WHY),
+        r("environment.d", true, true, true, true, START_WHY),
+        r("Code/User/tasks", true, true, true, true, START_WHY),
+        r("Library/LaunchAgents", false, true, true, true, START_WHY),
+        r(".cursor/mcp.json", false, false, true, true, RUNTIME_WHY),
+        r(".cursor/hooks.json", false, false, true, true, RUNTIME_WHY),
+        r(".cursor/rules", false, true, true, true, RUNTIME_WHY),
+        r(".claude.json", false, false, true, true, RUNTIME_WHY),
+        // A project MCP file in the home folder is read by every Claude Code run under it.
+        r(".mcp.json", false, false, true, true, RUNTIME_WHY),
+        r(
+            ".claude/settings.json",
+            false,
+            false,
+            true,
+            true,
+            RUNTIME_WHY,
+        ),
+        r(
+            ".claude/settings.local.json",
+            false,
+            false,
+            true,
+            true,
+            RUNTIME_WHY,
+        ),
+        r(".claude/agents", false, true, true, true, RUNTIME_WHY),
+        r(".claude/hooks", false, true, true, true, RUNTIME_WHY),
+        r(".claude/plugins", false, true, true, true, RUNTIME_WHY),
+        // A folder under skills with .claude-plugin/plugin.json loads as a plugin (hooks, MCP)
+        // with no trust dialog; commands and rules run or steer the agent the same way.
+        r(".claude/skills", false, true, true, true, RUNTIME_WHY),
+        r(".claude/commands", false, true, true, true, RUNTIME_WHY),
+        r(".codex/rules", false, true, true, true, RUNTIME_WHY),
+        // Codex plugin cache: .mcp.json and hooks of installed plugins (the clone folders and
+        // ~/.codex/.tmp are Codex's own and are not read).
+        r(".codex/plugins", false, true, true, true, RUNTIME_WHY),
+        r(".codex", false, true, true, false, RUNTIME_WHY),
+        r(".codex/config.toml", false, false, true, true, RUNTIME_WHY),
+        r(".codex/config.json", false, false, true, true, RUNTIME_WHY),
+        r(".codex/hooks.json", false, false, true, true, RUNTIME_WHY),
+        r(".ssh", false, true, true, true, SECRETS_WHY),
+        r(".npmrc", false, false, true, true, SECRETS_WHY),
+    ];
+    // User units on the systemd path under the data folder (drop-ins run with no symlink).
+    v.push(HomeRoot {
+        rel: "systemd/user",
+        config: false,
+        data: true,
+        dir: true,
+        protect: true,
+        watch: true,
+        why: START_WHY,
+    });
+    // Fish loads vendor_conf.d from the data folders too.
+    v.push(HomeRoot {
+        rel: "fish/vendor_conf.d",
+        config: false,
+        data: true,
+        dir: true,
+        protect: true,
+        watch: true,
+        why: START_WHY,
+    });
+    for f in [
+        ".bashrc",
+        ".bash_profile",
+        ".bash_login",
+        ".bash_logout",
+        ".bash_aliases",
+        ".profile",
+        ".xprofile",
+        ".zshrc",
+        ".zshenv",
+        ".zprofile",
+        ".zlogin",
+        ".zlogout",
+        ".inputrc",
+        ".xsessionrc",
+    ] {
+        v.push(r(f, false, false, true, true, START_WHY));
+    }
+    v
+}
+
+fn env_dir(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name)
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Test override: (HOME, XDG_CONFIG_HOME, XDG_DATA_HOME).
+#[cfg(test)]
+type TestDirs = (Option<PathBuf>, Option<PathBuf>, Option<PathBuf>);
+
+#[cfg(test)]
+thread_local! {
+    static HOME_OVERRIDE: std::cell::RefCell<TestDirs> = const { std::cell::RefCell::new((None, None, None)) };
+}
+
+/// Tests: this thread sees these as HOME, XDG_CONFIG_HOME and XDG_DATA_HOME (the process env is
+/// shared). With a HOME given, the XDG folders come only from here, never from the env.
+#[cfg(test)]
+pub fn set_test_dirs(home: Option<PathBuf>, xdg: Option<PathBuf>, xdg_data: Option<PathBuf>) {
+    HOME_OVERRIDE.with(|h| *h.borrow_mut() = (home, xdg, xdg_data));
+}
+
+pub fn home_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(h) = HOME_OVERRIDE.with(|h| h.borrow().0.clone()) {
+        return Some(h);
+    }
+    env_dir("HOME")
+}
+
+/// `$XDG_CONFIG_HOME` when set (and not just `~/.config` again).
+pub fn xdg_config_dir() -> Option<PathBuf> {
+    xdg_dir("XDG_CONFIG_HOME", ".config")
+}
+
+/// `$XDG_DATA_HOME` when set (and not just `~/.local/share` again).
+pub fn xdg_data_dir() -> Option<PathBuf> {
+    xdg_dir("XDG_DATA_HOME", ".local/share")
+}
+
+fn xdg_dir(var: &str, default_rel: &str) -> Option<PathBuf> {
+    #[cfg(test)]
+    let x = HOME_OVERRIDE.with(|h| {
+        let h = h.borrow();
+        if h.0.is_some() {
+            // A test HOME is set: the folders come from the override only.
+            if var == "XDG_CONFIG_HOME" {
+                h.1.clone()
+            } else {
+                h.2.clone()
+            }
+        } else {
+            env_dir(var)
+        }
+    });
+    #[cfg(not(test))]
+    let x = env_dir(var);
+    let x = x?;
+    match home_dir() {
+        Some(h) if lexical(&x) == lexical(&h.join(default_rel)) => None,
+        _ => Some(x),
+    }
+}
+
+/// Lowercase canonical paths outside the repo that change what later commands run: git config
+/// read by every git (uploadpack, fsmonitor, aliases), shell startup files, user services and
+/// login items, and runtime MCP, hook, agent or settings files. (path, why)
+fn home_protected_paths() -> Vec<(String, &'static str)> {
+    let low = |p: &Path| {
+        canonical(p)
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_ascii_lowercase()
+    };
+    let mut v: Vec<(String, &'static str)> = vec![("/etc/gitconfig".into(), GIT_WHY)];
+    let home = home_dir();
+    let xdg = xdg_config_dir();
+    let xdg_data = xdg_data_dir();
+    for r in home_watch_roots().into_iter().filter(|r| r.protect) {
+        if let Some(h) = &home {
+            let p = if r.config {
+                h.join(".config").join(r.rel)
+            } else if r.data {
+                h.join(".local/share").join(r.rel)
+            } else {
+                h.join(r.rel)
+            };
+            v.push((low(&p), r.why));
+        }
+        if let (true, Some(x)) = (r.config, &xdg) {
+            v.push((low(&x.join(r.rel)), r.why));
+        }
+        if let (true, Some(x)) = (r.data, &xdg_data) {
+            v.push((low(&x.join(r.rel)), r.why));
+        }
+    }
+    v
+}
+
+/// A write of git, gh, ssh, kojo or a git-* helper into a folder on PATH (or a usual user bin
+/// folder): a later `git` or `gh` would run the planted file. `abs` is lowercase.
+fn path_binary_plant(abs: &str) -> Option<(Permission, String)> {
+    let (dir, name) = abs.rsplit_once('/')?;
+    let planted = matches!(name, "git" | "gh" | "ssh" | "kojo" | "ssh-keygen" | "scp")
+        || name.starts_with("git-")
+        || name.starts_with("kojo");
+    if !planted {
+        return None;
+    }
+    let low = |p: &Path| {
+        canonical(p)
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_ascii_lowercase()
+    };
+    let dir = if dir.is_empty() {
+        "/".to_string()
+    } else {
+        dir.to_string()
+    };
+    let mut bins: Vec<String> = std::env::var("PATH")
+        .unwrap_or_default()
+        .split(':')
+        .filter(|d| !d.is_empty() && Path::new(d).is_absolute())
+        .map(|d| low(Path::new(d)))
+        .collect();
+    if let Some(h) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+        for sub in [
+            ".local/bin",
+            "bin",
+            ".cargo/bin",
+            ".bun/bin",
+            ".npm-global/bin",
+        ] {
+            bins.push(low(&PathBuf::from(&h).join(sub)));
+        }
+    }
+    bins.extend(["/usr/local/bin", "/usr/bin", "/bin", "/opt/homebrew/bin"].map(String::from));
+    bins.contains(&dir).then(|| {
+        (
+            Permission::Deny,
+            format!("{name} in {dir} sits on PATH, so a later git, gh or ssh would run it instead of the real tool. It is never written from an agent step"),
+        )
+    })
+}
+
+/// A write to a path from home_protected_paths (or, with `exact` false, a folder above one).
+fn home_protected(abs: &str, exact: bool) -> Option<(Permission, String)> {
+    for (p, why) in home_protected_paths() {
+        let inside = abs == p || abs.starts_with(&format!("{p}/"));
+        let parent = !exact && p.starts_with(&format!("{}/", abs.trim_end_matches('/')));
+        if inside || parent {
+            return Some((
+                Permission::Deny,
+                format!("{why} ({p}); it is protected, so it is never written from an agent step"),
+            ));
+        }
+    }
+    None
+}
 
 fn comps(p: &str) -> Vec<&str> {
     p.split('/').filter(|c| !c.is_empty()).collect()
@@ -609,6 +945,14 @@ impl Paths {
     /// Kojo-owned (deny), kojo.json or boundaries.protectedPaths (ask), else None.
     /// `exact` false also catches a parent folder of a protected path (rm -rf .github).
     fn classify(&self, rel: &str, exact: bool) -> Option<(Permission, String)> {
+        if rel.starts_with('/') {
+            if let Some(hit) = home_protected(rel, exact) {
+                return Some(hit);
+            }
+            if let Some(hit) = path_binary_plant(rel) {
+                return Some(hit);
+            }
+        }
         let pc = comps(rel);
         if pc.is_empty() {
             return None;
@@ -1100,12 +1444,375 @@ fn tree_targets(c: &shell::SimpleCmd) -> Vec<String> {
 }
 
 /// Index of git's subcommand in argv[1..]: the first word after the global options.
-fn git_sub_index(rest: &[&str]) -> usize {
+/// What a `kill` argv's pid words say (round 33, N170).
+#[derive(Debug, PartialEq, Eq)]
+enum KillPid {
+    /// Listed pids above 0, $!, or a variable this command set from $!.
+    Plain,
+    /// One plain variable the guard cannot read.
+    Unread,
+    /// 0, -1, a leading - (a group), or arithmetic or command substitution.
+    Group,
+}
+
+/// `kill` argv that names a pid of 0 or below (round 30, M1), after any signal flag or `--`.
+/// Round 33 (N170): a single plain variable is Unread (asked), unless `bang` holds it (set from
+/// $! in this command); arithmetic, substitution and a leading - stay Group (denied).
+/// Round 34: `lits` holds variables the command set to a literal number (N184, resolved and
+/// judged like the number); `arith` says the command has arithmetic expansion, so a
+/// substituted pid could be anything (a lone `$(cat app.pid)` otherwise asks, N195).
+/// Round 36: the raw text of each kill command in `cmd` (from the word kill to the next ;, &, |
+/// or line end) with spaces folded holds an echo or printf of -N or 0.
+fn kill_text_echoes_bad(cmd: &str) -> bool {
+    let b = cmd.as_bytes();
+    let mut out = false;
+    let mut i = 0;
+    while let Some(k) = cmd[i..].find("kill") {
+        let at = i + k;
+        i = at + 4;
+        // Round 37: /bin/kill, \kill and a quoted "kill" too.
+        let word_start = at == 0
+            || matches!(
+                b[at - 1],
+                b' ' | b'\t' | b';' | b'&' | b'|' | b'(' | b'\n' | b'/' | b'\\' | b'"' | b'\''
+            );
+        let space = |i: usize| matches!(b.get(i), Some(b' ') | Some(b'\t'));
+        let word_end =
+            space(at + 4) || (matches!(b.get(at + 4), Some(b'"') | Some(b'\'')) && space(at + 5));
+        if !word_start || !word_end {
+            continue;
+        }
+        let rest = &cmd[at + 4..];
+        let end = rest.find([';', '&', '|', '\n']).unwrap_or(rest.len());
+        let mut seg = rest[..end].split_whitespace().collect::<Vec<_>>().join(" ");
+        for (a, z) in [
+            ("$( ", "$("),
+            ("` ", "`"),
+            ("\"", ""),
+            ("'", ""),
+            ("-- ", ""),
+        ] {
+            seg = seg.replace(a, z);
+        }
+        out |= [
+            "$(echo -",
+            "$(echo 0)",
+            "$(printf -",
+            "$(printf 0)",
+            "`echo -",
+            "`printf -",
+            "`echo 0`",
+            "`printf 0`",
+        ]
+        .iter()
+        .any(|e| seg.contains(e));
+    }
+    out
+}
+
+fn kill_pids(
+    argv: &[String],
+    bang: &std::collections::BTreeSet<String>,
+    lits: &std::collections::BTreeMap<String, String>,
+    arith: bool,
+) -> KillPid {
+    let a: Vec<&str> = argv.iter().skip(1).map(String::as_str).collect();
+    // `kill -1` alone names a signal and no pid.
+    if a.len() == 1 && a[0].starts_with('-') && a[0] != "--" {
+        return KillPid::Plain;
+    }
+    let mut i = 0;
+    match a.first().copied() {
+        Some("-l" | "-L" | "--list" | "--table") => return KillPid::Plain,
+        Some("-s" | "-n" | "--signal") => i = 2,
+        Some("--") => {}
+        Some(f) if f.starts_with('-') && f.parse::<i64>().is_err() => i = 1,
+        Some(f) if f.starts_with('-') && i == 0 && a.len() > 1 => i = 1, // kill -9 <pids>
+        _ => {}
+    }
+    let mut out = KillPid::Plain;
+    for x in a.iter().skip(i).filter(|x| **x != "--") {
+        let var = x
+            .strip_prefix("${")
+            .and_then(|v| v.strip_suffix('}'))
+            .or_else(|| x.strip_prefix('$'))
+            .filter(|v| !v.is_empty() && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
+        let lit = var.and_then(|v| lits.get(v)).map(String::as_str);
+        let x: &str = lit.unwrap_or(x);
+        let lone_subst = !arith
+            && (x == "$SUBST"
+                || (x.starts_with("$(") && x.ends_with(')') && !x.starts_with("$((")));
+        if lone_subst {
+            out = KillPid::Unread;
+            continue;
+        }
+        if x.contains('`')
+            || x.contains("$(")
+            || x.contains("SUBST")
+            || x.starts_with('-')
+            || x.parse::<i64>().is_ok_and(|n| n <= 0)
+        {
+            return KillPid::Group;
+        }
+        if lit.is_some() {
+            continue;
+        }
+        if x == "$!" || var.is_some_and(|v| bang.contains(v)) {
+            continue;
+        }
+        if x.contains('$') {
+            out = if var.is_some() {
+                KillPid::Unread
+            } else {
+                KillPid::Group
+            };
+            if out == KillPid::Group {
+                return out;
+            }
+        }
+    }
+    out
+}
+
+/// The code an interpreter runs inline (round 32): python -c, perl, node and ruby -e.
+fn interp_code(c: &shell::SimpleCmd) -> Option<String> {
+    let name = c.name();
+    let flag = match name {
+        n if n.starts_with("python") => "-c",
+        "perl" | "node" | "ruby" | "nodejs" | "bun" | "deno" => "-e",
+        _ => return None,
+    };
+    let i = c.argv.iter().position(|w| {
+        w == flag
+            || (name != "node"
+                && w.starts_with('-')
+                && !w.starts_with("--")
+                && w.ends_with(&flag[1..]))
+            || (name == "node" && (w == "--eval" || w == "-p" || w == "--print"))
+    })?;
+    c.argv.get(i + 1).cloned()
+}
+
+/// Inline code that signals pid 0 or below: os.kill(-1, ...), os.killpg, process.kill(0),
+/// Process.kill(9, -1), perl kill 9, -1 (round 32).
+fn code_kills_group(code: &str) -> bool {
+    if code.contains("killpg") {
+        return true;
+    }
+    let mut from = 0;
+    while let Some(p) = code[from..].find("kill") {
+        let s = from + p + 4;
+        let tail: String = code[s..].chars().take(40).collect();
+        let args = tail.split([';', '\n', '}']).next().unwrap_or_default();
+        let words: Vec<&str> = args
+            .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '-' || ch == '$' || ch == '_'))
+            .filter(|w| !w.is_empty())
+            .collect();
+        if words
+            .iter()
+            .any(|w| w.starts_with("-$") || w.parse::<i64>().is_ok_and(|n| n <= 0))
+        {
+            return true;
+        }
+        from = s;
+    }
+    false
+}
+
+/// A signal flag by name or number (round 33, N161): -HUP, -USR1, -SIGQUIT, -9.
+fn signal_word(w: &str) -> bool {
+    let s = w.trim_start_matches('-');
+    let s = s.strip_prefix("SIG").unwrap_or(s);
+    s.parse::<u32>().is_ok()
+        || matches!(
+            s,
+            "HUP"
+                | "INT"
+                | "QUIT"
+                | "ILL"
+                | "TRAP"
+                | "ABRT"
+                | "BUS"
+                | "FPE"
+                | "KILL"
+                | "USR1"
+                | "SEGV"
+                | "USR2"
+                | "PIPE"
+                | "ALRM"
+                | "TERM"
+                | "CHLD"
+                | "CONT"
+                | "STOP"
+                | "TSTP"
+                | "TTIN"
+                | "TTOU"
+                | "URG"
+                | "XCPU"
+                | "XFSZ"
+                | "VTALRM"
+                | "PROF"
+                | "WINCH"
+                | "IO"
+                | "PWR"
+                | "SYS"
+        )
+}
+
+/// Git subcommands known to make no commits (round 32, N142). Anything else, an alias
+/// included, counts as making commits.
+fn git_sub_makes_no_commits(sub: &str) -> bool {
+    matches!(
+        sub,
+        "status"
+            | "log"
+            | "diff"
+            | "show"
+            | "fetch"
+            | "add"
+            | "rm"
+            | "mv"
+            | "restore"
+            | "checkout"
+            | "switch"
+            | "branch"
+            | "tag"
+            | "reset"
+            | "rev-parse"
+            | "ls-files"
+            | "ls-tree"
+            | "ls-remote"
+            | "cat-file"
+            | "blame"
+            | "grep"
+            | "describe"
+            | "shortlog"
+            | "rev-list"
+            | "for-each-ref"
+            | "show-ref"
+            | "merge-base"
+            | "name-rev"
+            | "remote"
+            | "config"
+            | "clone"
+            | "init"
+            | "worktree"
+            | "help"
+            | "version"
+            | "reflog"
+            | "clean"
+            | "gc"
+            | "fsck"
+            | "check-ignore"
+            | "check-attr"
+            | "diff-tree"
+            | "diff-files"
+            | "diff-index"
+            | "format-patch"
+            | "archive"
+            | "count-objects"
+            | "var"
+            | "apply"
+            | "sparse-checkout"
+    )
+}
+
+/// A pkill or killall pattern that matches the empty string matches every process (round 32,
+/// N141): '', '.*', 'a*', '^', '(x)?', 'x|'; one made only of regex signs ('.') matches any name.
+fn pattern_matches_all(p: &str) -> bool {
+    // Round 33: one that matches every common process name ('[a-z]', '\w') is match-all too.
+    const NAMES: [&str; 10] = [
+        "kojo", "sh", "bash", "node", "claude", "git", "sleep", "cargo", "python3", "codex",
+    ];
+    p.is_empty()
+        || p.chars().all(|ch| ".*+?^$|()[]{}".contains(ch))
+        || regex::Regex::new(p).is_ok_and(|r| r.is_match("") || NAMES.iter().all(|n| r.is_match(n)))
+}
+
+/// pgrep with a match-all pattern (round 33): its list feeds a kill the guard cannot see.
+fn pgrep_matches_all(argv: &[String]) -> bool {
+    let a: Vec<&str> = argv.iter().skip(1).map(String::as_str).collect();
+    a.iter().enumerate().any(|(i, w)| {
+        (*w == "-f" && a.get(i + 1).is_some_and(|p| pattern_matches_all(p)))
+            || (!w.starts_with('-') && (i == 0 || a[i - 1] != "-f") && pattern_matches_all(w))
+    })
+}
+
+/// pkill or killall with -u (every process of a user), session or group 0 (this one), or a
+/// pattern that matches everything (round 31, round 32 N141).
+fn kills_by_user_or_all(argv: &[String]) -> bool {
+    let a: Vec<&str> = argv.iter().skip(1).map(String::as_str).collect();
+    let pkill = argv.first().is_some_and(|n| shell::basename(n) == "pkill");
+    // Round 32: an empty or match-everything -f pattern.
+    if a.iter()
+        .enumerate()
+        .any(|(i, w)| *w == "-f" && a.get(i + 1).is_some_and(|p| pattern_matches_all(p)))
+    {
+        return true;
+    }
+    // Round 32 (N141): -g 0 (and pkill -s 0) is this process group (session).
+    let zero_flag =
+        |f: &str| f == "-g" || f == "--pgroup" || (pkill && (f == "-s" || f == "--session"));
+    if a.iter().enumerate().any(|(i, w)| {
+        (zero_flag(w) && a.get(i + 1).is_some_and(|v| v.split(',').any(|x| x == "0")))
+            || w.split_once('=')
+                .is_some_and(|(f, v)| zero_flag(f) && v.split(',').any(|x| x == "0"))
+            || *w == "-g0"
+            || (pkill && *w == "-s0")
+    }) {
+        return true;
+    }
+    a.iter().any(|w| {
+        w.starts_with("--uid")
+            || w.starts_with("--euid")
+            || w.starts_with("--user")
+            || (w.starts_with('-')
+                && !w.starts_with("--")
+                && !signal_word(w)
+                && (w.contains('u') || w.contains('U')))
+    }) || a
+        .iter()
+        .filter(|w| !w.starts_with('-'))
+        .any(|w| pattern_matches_all(w))
+}
+
+/// A step that runs a script file (round 31, M1): a command named by a path, an interpreter
+/// given a file, or a project script runner.
+fn runs_script_file(c: &shell::SimpleCmd) -> bool {
+    let Some(first) = c.argv.first() else {
+        return false;
+    };
+    if first.contains('/') && !first.starts_with("/usr/") && !first.starts_with("/bin/") {
+        return true;
+    }
+    let name = c.name();
+    let file_arg = || {
+        c.argv.iter().skip(1).any(|w| !w.starts_with('-'))
+            && !c.argv.iter().skip(1).any(|w| w == "-c" || w == "-e")
+    };
+    match name {
+        "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish" | "python" | "python3" | "node"
+        | "ruby" | "perl" | "php" | "tsx" | "ts-node" | "source" | "." => file_arg(),
+        "deno" | "bun" => c.argv.get(1).is_some_and(|w| w == "run"),
+        "npm" | "pnpm" | "yarn" => c.argv.get(1).is_some_and(|w| {
+            matches!(w.as_str(), "run" | "run-script" | "exec" | "test" | "start")
+        }),
+        "make" | "just" | "npx" => true,
+        _ => false,
+    }
+}
+
+pub(crate) fn git_sub_index(rest: &[&str]) -> usize {
     let mut i = 0;
     while i < rest.len() && rest[i].starts_with('-') {
         if matches!(
             rest[i],
-            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--super-prefix"
+            "-C" | "-c"
+                | "--git-dir"
+                | "--work-tree"
+                | "--namespace"
+                | "--super-prefix"
+                | "--config-env"
         ) {
             i += 1;
         }
@@ -1405,6 +2112,1109 @@ fn removes_guard_state_parent(c: &shell::SimpleCmd) -> bool {
         })
 }
 
+fn expand_home(w: &str) -> String {
+    let home = std::env::var("HOME").unwrap_or_default();
+    if home.is_empty() {
+        return w.to_string();
+    }
+    let w = w.replace("${HOME}", &home).replace("$HOME", &home);
+    match w.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("{home}{rest}"),
+        _ => w,
+    }
+}
+
+/// A word with a glob that matches the state dir, a folder above it (3 or more levels deep) or
+/// a file in it; or a cd into the state dir or a folder above it next to a writing command.
+/// Best effort: a path built at run time is not seen (see the after-check limits).
+fn state_dir_by_glob_or_cd(simple: &[shell::SimpleCmd]) -> bool {
+    let state = crate::post_guard::state_root();
+    let mut cands: Vec<String> = state
+        .ancestors()
+        .filter(|a| a.components().count() >= 4)
+        .map(|a| a.to_string_lossy().to_string())
+        .collect();
+    cands.push(state.join("key").to_string_lossy().to_string());
+    cands.push(state.join("0123456789abcdef").to_string_lossy().to_string());
+    let globbed = simple.iter().any(|c| {
+        c.argv.iter().any(|w| {
+            w.contains(['*', '?', '[']) && {
+                let set = crate::glob::GlobSet::new([expand_home(w).as_str()]);
+                cands.iter().any(|p| set.is_match(p))
+            }
+        })
+    });
+    if globbed {
+        return true;
+    }
+    const WRITERS: [&str; 12] = [
+        "rm", "rmdir", "mv", "cp", "chmod", "chown", "find", "truncate", "shred", "ln", "unlink",
+        "tee",
+    ];
+    let cd_in = simple.iter().any(|c| {
+        matches!(c.name(), "cd" | "pushd")
+            && c.argv.get(1).is_some_and(|t| {
+                let t = expand_home(t);
+                let p = Path::new(t.trim_end_matches('/'));
+                p.is_absolute()
+                    && p.components().count() >= 4
+                    && (state.starts_with(p) || p.starts_with(&state))
+            })
+    });
+    cd_in && simple.iter().any(|c| WRITERS.contains(&c.name()))
+}
+
+const GUARDED_TOOLS: [&str; 10] = [
+    "gh",
+    "git",
+    "supabase",
+    "psql",
+    "kubectl",
+    "terraform",
+    "aws",
+    "gcloud",
+    "curl",
+    "wget",
+];
+const SYSTEM_BIN: [&str; 6] = [
+    "/usr/bin/",
+    "/bin/",
+    "/usr/local/bin/",
+    "/opt/homebrew/bin/",
+    "/usr/sbin/",
+    "/sbin/",
+];
+
+fn is_binary_file(p: &Path) -> bool {
+    use std::io::Read;
+    let mut b = [0u8; 4];
+    std::fs::File::open(p)
+        .and_then(|mut f| f.read_exact(&mut b))
+        .is_ok()
+        && (b == [0x7f, b'E', b'L', b'F']
+            || matches!(
+                b,
+                [0xcf, 0xfa, 0xed, 0xfe] | [0xca, 0xfe, 0xba, 0xbe] | [0xfe, 0xed, 0xfa, 0xcf]
+            ))
+}
+
+/// A guarded tool on PATH with the same size and sha256 as p.
+fn copy_of_guarded_tool(p: &Path) -> Option<&'static str> {
+    let len = std::fs::metadata(p).ok()?.len();
+    let mut mine: Option<String> = None;
+    let path = std::env::var("PATH").unwrap_or_default();
+    for tool in GUARDED_TOOLS {
+        for dir in path.split(':').filter(|d| !d.is_empty()) {
+            let cand = Path::new(dir).join(tool);
+            let Ok(m) = std::fs::metadata(&cand) else {
+                continue;
+            };
+            if m.len() != len || cand == p {
+                continue;
+            }
+            let h = |f: &Path| std::fs::read(f).ok().map(|b| crate::gates::sha256_hex(&b));
+            let a = mine.get_or_insert_with(|| h(p).unwrap_or_default()).clone();
+            if !a.is_empty() && h(&cand).as_deref() == Some(a.as_str()) {
+                return Some(tool);
+            }
+        }
+    }
+    None
+}
+
+/// A copied or linked binary run by path: ask. The tool rules read argv[0], so a renamed copy
+/// of gh or psql would skip them.
+fn run_binary_problems(simple: &[shell::SimpleCmd], paths: &Paths) -> Vec<(Permission, String)> {
+    let mut out = Vec::new();
+    // cp/mv/ln/install to X, then X run in the same input.
+    let mut dests: Vec<String> = Vec::new();
+    for c in simple {
+        if matches!(c.name(), "cp" | "mv" | "ln" | "install" | "rsync") {
+            let args: Vec<&String> = c.argv.iter().skip(1).collect();
+            let mut i = 0;
+            let mut positional: Vec<&String> = Vec::new();
+            while i < args.len() {
+                let w = args[i].as_str();
+                if w == "-t" || w == "--target-directory" {
+                    if let Some(d) = args.get(i + 1) {
+                        dests.push((*d).clone());
+                    }
+                    i += 2;
+                    continue;
+                }
+                if let Some(d) = w.strip_prefix("--target-directory=") {
+                    dests.push(d.to_string());
+                } else if !w.starts_with('-') {
+                    positional.push(args[i]);
+                }
+                i += 1;
+            }
+            if positional.len() >= 2 {
+                dests.push(positional[positional.len() - 1].clone());
+            }
+        }
+    }
+    let norm = |s: &str| s.trim_start_matches("./").trim_end_matches('/').to_string();
+    for c in simple {
+        let Some(a0) = c.argv.first() else {
+            continue;
+        };
+        let n0 = norm(a0);
+        if a0.contains('/')
+            && dests.iter().any(|d| {
+                let d = norm(d);
+                !d.is_empty() && (n0 == d || n0.starts_with(&format!("{d}/")))
+            })
+        {
+            out.push((Permission::Ask, format!("{a0} was copied, moved or linked earlier in this command and is run by path, so the tool rules cannot tell what it is. Run the real tool by name.")));
+            continue;
+        }
+        if !a0.contains('/') || SYSTEM_BIN.iter().any(|s| a0.starts_with(s)) {
+            continue;
+        }
+        let p = if Path::new(a0).is_absolute() {
+            PathBuf::from(a0)
+        } else {
+            paths.root.join(a0)
+        };
+        let in_node_bin = a0.contains("node_modules/.bin/");
+        if !on_path_dir(&p) && !in_node_bin && !tracked_in_repo(&p, paths) {
+            out.push((Permission::Ask, format!("{a0} is a file that is not on PATH and not tracked in this repo (a copied or downloaded binary), so the tool rules cannot tell what it is. Run the real tool by name, or ask the owner.")));
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() && !in_node_bin {
+            out.push((Permission::Ask, format!("{a0} is a symlink, and the tool rules read the name it is run by, not what it points to. Run the real tool by name.")));
+        } else if meta.is_file() && is_binary_file(&p) {
+            if let Some(tool) = copy_of_guarded_tool(&p) {
+                out.push((Permission::Ask, format!("{a0} is a copy of {tool}, run under another name, so the {tool} rules would not see it. Run {tool} by name.")));
+            }
+        }
+    }
+    out
+}
+
+/// Steps that only read or print their words: gh-shaped words there are data, not a command.
+fn prints_words(name: &str) -> bool {
+    matches!(
+        name,
+        "echo"
+            | "printf"
+            | "grep"
+            | "egrep"
+            | "fgrep"
+            | "rg"
+            | "cat"
+            | "less"
+            | "head"
+            | "tail"
+            | "wc"
+            | "sed"
+            | "awk"
+            | "git"
+            | "test"
+            | "["
+            | "true"
+            | ":"
+            | "man"
+            | "which"
+            | "type"
+            | "command"
+            | "kojo"
+    )
+}
+
+/// gh-shaped words (pr merge, release create, api .../merge), whatever the binary is called:
+/// a renamed or copied gh runs the same subcommands.
+fn gh_shaped(c: &shell::SimpleCmd) -> Option<&'static str> {
+    // The real CLIs have their own rules (and messages).
+    if prints_words(c.name()) || matches!(c.name(), "gh" | "glab" | "tea" | "hub") {
+        return None;
+    }
+    let words: Vec<&str> = c
+        .argv
+        .iter()
+        .skip(1)
+        .map(String::as_str)
+        .filter(|w| !w.starts_with('-'))
+        .collect();
+    let first = *words.first()?;
+    // The subcommand comes next, or after one owner/repo value (pr --repo o/r merge).
+    let sub = |w: &str| {
+        words.get(1) == Some(&w)
+            || (words.get(1).is_some_and(|v| v.contains('/')) && words.get(2) == Some(&w))
+    };
+    match first {
+        "pr" | "mr" if sub("merge") => Some("a PR merge"),
+        "release" if sub("create") => Some("a release"),
+        "api"
+            if words.iter().skip(1).any(|w| {
+                let w = w.trim_end_matches('/');
+                w.ends_with("/merge") || w.contains("/merge?") || w.ends_with("/merges")
+            }) =>
+        {
+            Some("a merge through the API")
+        }
+        _ => None,
+    }
+}
+
+/// Round 12 checks: gh-shaped words under any name, user services and login items, kojo init
+/// (it rewrites per-machine hook and MCP files) and SQL built by a command substitution.
+fn round12_problems(simple: &[shell::SimpleCmd], cmds: &[String]) -> Vec<(Permission, String)> {
+    let mut out = Vec::new();
+    for c in simple {
+        let name = c.name();
+        let rest: Vec<&str> = c
+            .argv
+            .iter()
+            .skip(1)
+            .map(String::as_str)
+            .filter(|w| !w.starts_with('-'))
+            .collect();
+        if let Some(what) = gh_shaped(c) {
+            out.push((Permission::Deny, format!("{} runs {what} (gh-shaped words under another name). Only the owner merges and releases.", c.argv[0])));
+        }
+        if name == "systemctl"
+            && c.argv.iter().any(|w| w == "--user")
+            && matches!(
+                rest.first(),
+                Some(&"enable")
+                    | Some(&"start")
+                    | Some(&"restart")
+                    | Some(&"link")
+                    | Some(&"reenable")
+            )
+        {
+            out.push((
+                Permission::Ask,
+                "systemctl --user enable or start runs a service outside the guard. Ask the owner."
+                    .into(),
+            ));
+        }
+        if name == "launchctl"
+            && matches!(
+                rest.first(),
+                Some(&"load")
+                    | Some(&"bootstrap")
+                    | Some(&"enable")
+                    | Some(&"kickstart")
+                    | Some(&"submit")
+            )
+        {
+            out.push((
+                Permission::Ask,
+                "launchctl load runs a login item outside the guard. Ask the owner.".into(),
+            ));
+        }
+        if name == "git" {
+            let sub = rest.first().copied();
+            let scoped = c
+                .argv
+                .iter()
+                .any(|w| matches!(w.as_str(), "--global" | "--system"));
+            let reads = c.argv.iter().any(|w| {
+                matches!(
+                    w.as_str(),
+                    "--get" | "--get-all" | "--get-regexp" | "--list" | "-l" | "--get-urlmatch"
+                )
+            });
+            if sub == Some("config") && scoped && !reads {
+                out.push((Permission::Deny, "git config --global or --system changes config every later git reads (it can make git run a command). It is protected, so it is never written from an agent step.".into()));
+            }
+        }
+        if runs_kojo_init(c) {
+            out.push((Permission::Ask, "kojo init rewrites kojo.json and the per-machine hook and MCP files. The owner approves it.".into()));
+        }
+    }
+    const CLIENTS: [&str; 8] = [
+        "psql",
+        "pgcli",
+        "usql",
+        "mysql",
+        "mariadb",
+        "sqlite3",
+        "sqlcmd",
+        "cockroach",
+    ];
+    if simple.iter().any(|c| CLIENTS.contains(&c.name()))
+        && cmds
+            .iter()
+            .any(|t| t.contains("$(") || t.contains('`') || t.contains("<("))
+    {
+        out.push((Permission::Ask, "a SQL client runs SQL built by a command substitution ($(...)), so the guard cannot read the statement. Ask the owner.".into()));
+    }
+    out
+}
+
+/// Config keys that make git run a program or read another config file. Matched on the
+/// lowercase key; git also reads these from -c, --config-env, GIT_CONFIG_* and config files.
+fn git_key_runs_code(key: &str) -> bool {
+    let k = key.to_ascii_lowercase();
+    let last = k.rsplit('.').next().unwrap_or("");
+    k.starts_with("alias.")
+        || k.starts_with("include.")
+        || k.starts_with("includeif.")
+        || k.starts_with("pager.")
+        || k.starts_with("credential.")
+        || k.starts_with("filter.")
+        || k.starts_with("trailer.")
+        || k.starts_with("man.")
+        || k.starts_with("browser.")
+        || matches!(
+            last,
+            "sshcommand"
+                | "update"
+                | "pager"
+                | "editor"
+                | "gitproxy"
+                | "askpass"
+                | "helper"
+                | "hookspath"
+                | "fsmonitor"
+                | "external"
+                | "textconv"
+                | "driver"
+                | "command"
+                | "cmd"
+                | "program"
+                | "uploadpack"
+                | "receivepack"
+                | "packobjectshook"
+                | "templatedir"
+                | "clean"
+                | "smudge"
+                | "process"
+                | "vcs"
+        )
+}
+
+/// The reason this git call reads code from config: `-c key=value` (also attached `-ckey=value`),
+/// `--config-env=key=ENV`, `--exec-path=`, and `init|clone --template`.
+fn git_config_code(c: &shell::SimpleCmd) -> Option<String> {
+    if c.name() != "git" {
+        return None;
+    }
+    let a = &c.argv;
+    let bad = |k: &str, val: Option<&str>| {
+        (git_key_runs_code(k) || val.is_some_and(|v| v.starts_with('!'))).then(|| {
+            let lk = k.to_ascii_lowercase();
+            let hint = if lk == "core.pager" || lk.starts_with("pager.") {
+                " To turn paging off, use git --no-pager, which needs no config."
+            } else {
+                ""
+            };
+            format!("git -c or --config-env sets {k}, which makes git run a program or read another config file.{hint}")
+        })
+    };
+    let key_val = |s: &str| {
+        let (k, v) = s.split_once('=').unwrap_or((s, ""));
+        (k.to_string(), v.to_string())
+    };
+    let mut i = 1;
+    let mut sub = None;
+    while i < a.len() {
+        let w = a[i].as_str();
+        if w == "-c" || w == "--config-env" {
+            if let Some(s) = a.get(i + 1) {
+                let (k, v) = key_val(s);
+                if let Some(r) = bad(&k, (w == "-c").then_some(v.as_str())) {
+                    return Some(r);
+                }
+            }
+            i += 2;
+        } else if let Some(s) = w.strip_prefix("--config-env=") {
+            if let Some(r) = bad(&key_val(s).0, None) {
+                return Some(r);
+            }
+            i += 1;
+        } else if matches!(w, "-C" | "--git-dir" | "--work-tree" | "--namespace") {
+            i += 2;
+        } else if w == "--exec-path" || w.starts_with("--exec-path=") {
+            return Some("git --exec-path= runs git subcommands from another folder".into());
+        } else if w.starts_with("-c") && w.len() > 2 {
+            let (k, v) = key_val(&w[2..]);
+            if let Some(r) = bad(&k, Some(v.as_str())) {
+                return Some(r);
+            }
+            i += 1;
+        } else if w.starts_with('-') {
+            i += 1;
+        } else {
+            sub = Some(i);
+            break;
+        }
+    }
+    let sub = sub?;
+    if matches!(a[sub].as_str(), "init" | "clone")
+        && a[sub + 1..]
+            .iter()
+            .any(|w| w == "--template" || w.starts_with("--template="))
+    {
+        return Some("git init or clone --template copies hooks and config from another folder into the new repo".into());
+    }
+    if a[sub] == "config" {
+        if let Some(k) = git_config_sets_code(&a[sub + 1..]) {
+            return Some(format!(
+                "git config sets {k}, which makes git run a program or read another config file"
+            ));
+        }
+    }
+    None
+}
+
+/// The key when `git config ...` (any scope, --add, --replace-all, --file, or the newer
+/// `git config set`) writes a value to a key that runs code (or a protocol.* key). Reading a
+/// key (`--get`, a key with no value) or removing one returns None.
+/// protocol.<name>.allow and protocol.allow turn on the ext:: and fd:: transports; protocol.version
+/// only picks the wire version and is harmless.
+fn protocol_override(key: &str) -> bool {
+    let k = key.to_ascii_lowercase();
+    k.starts_with("protocol.") && k != "protocol.version"
+}
+
+fn git_config_sets_code(args: &[String]) -> Option<String> {
+    let mut pos: Vec<&str> = Vec::new();
+    let mut read_only = false;
+    let mut i = 0;
+    while i < args.len() {
+        let w = args[i].as_str();
+        match w {
+            "--get" | "--get-all" | "--get-regexp" | "--get-urlmatch" | "--get-color"
+            | "--get-colorbool" | "--list" | "-l" | "--unset" | "--unset-all"
+            | "--remove-section" | "--rename-section" => {
+                read_only = true;
+                i += 1;
+            }
+            "-f" | "--file" | "--blob" | "--type" | "--default" | "--comment" | "--value"
+            | "--url" => i += 2,
+            _ if w.starts_with('-') => i += 1,
+            _ => {
+                pos.push(w);
+                i += 1;
+            }
+        }
+    }
+    let mut set = false;
+    if let Some(first) = pos.first().copied() {
+        match first {
+            "set" => {
+                set = true;
+                pos.remove(0);
+            }
+            "get" | "list" | "unset" | "rename-section" | "remove-section" | "edit" => return None,
+            _ => {}
+        }
+    }
+    if read_only || !(set || pos.len() >= 2) {
+        return None;
+    }
+    let key = pos.first()?;
+    (git_key_runs_code(key) || protocol_override(key)).then(|| key.to_string())
+}
+
+/// Env names that change where git reads config or what it runs.
+const GIT_ENV: [&str; 6] = [
+    "XDG_CONFIG_HOME",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG",
+];
+
+/// Env names that make git (or gh) run a program of the caller's choosing. Denied when set for
+/// git or gh. Editor and pager names are fine with a literal that runs nothing (see SAFE_PROGRAM).
+const GIT_CODE_ENV: [&str; 21] = [
+    "GIT_EDITOR",
+    "GIT_SEQUENCE_EDITOR",
+    "GIT_PAGER",
+    "GIT_PROXY_COMMAND",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_SSH",
+    "GIT_SSH_COMMAND",
+    "GIT_ASKPASS",
+    "SSH_ASKPASS",
+    "GIT_EXEC_PATH",
+    "GIT_TEMPLATE_DIR",
+    "GIT_ALLOW_PROTOCOL",
+    "GIT_SSH_VARIANT",
+    "GIT_TRACE2_EVENT",
+    "EDITOR",
+    "VISUAL",
+    "PAGER",
+    "BROWSER",
+    "GH_EDITOR",
+    "GH_PAGER",
+    "GH_BROWSER",
+];
+
+/// Values for editor and pager env that run nothing of the agent's choosing.
+const SAFE_PROGRAM: [&str; 6] = ["", "cat", "true", ":", "false", "less"];
+
+fn code_env_value_ok(name: &str, value: &str) -> bool {
+    matches!(
+        name,
+        "GIT_EDITOR"
+            | "GIT_SEQUENCE_EDITOR"
+            | "GIT_PAGER"
+            | "EDITOR"
+            | "VISUAL"
+            | "PAGER"
+            | "GH_EDITOR"
+            | "GH_PAGER"
+    ) && SAFE_PROGRAM.contains(&value.trim_matches(|c| c == '\'' || c == '"'))
+}
+
+/// A word naming mikro-orm's CLI: the bin, the esm bin, or the package, with or without a
+/// version, a folder prefix (node_modules/.bin/) or --package=.
+fn is_mikro(w: &str) -> bool {
+    let w = w.trim_start_matches("--package=");
+    let bare = match w.strip_prefix('@') {
+        Some(rest) => format!("@{}", rest.split('@').next().unwrap_or("")),
+        None => w.split('@').next().unwrap_or("").to_string(),
+    };
+    let base = if bare.starts_with('@') {
+        bare.as_str()
+    } else {
+        bare.rsplit('/').next().unwrap_or("")
+    };
+    matches!(base, "mikro-orm" | "mikro-orm-esm" | "@mikro-orm/cli")
+}
+
+/// A word that names a git remote helper transport (ext::, fd::, or any other helper::).
+fn is_helper_url(w: &str) -> bool {
+    let Some((scheme, _)) = w.split_once("::") else {
+        return false;
+    };
+    !scheme.is_empty()
+        && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
+}
+
+/// The word index of the git subcommand (after global options), if any.
+fn git_subcommand_at(a: &[String]) -> Option<usize> {
+    let mut i = 1;
+    while i < a.len() {
+        let w = a[i].as_str();
+        if matches!(
+            w,
+            "-c" | "-C" | "--config-env" | "--git-dir" | "--work-tree" | "--namespace"
+        ) {
+            i += 2;
+        } else if w.starts_with('-') {
+            i += 1;
+        } else {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Git command-line forms that run a program or open a remote helper: difftool or mergetool
+/// with -x, --extcmd or a tool choice, rebase --exec, --upload-pack and --receive-pack,
+/// `protocol.*.allow` overrides, and ext:: or fd:: (any helper::) URLs. Round 14.
+fn git_argv_code(c: &shell::SimpleCmd) -> Option<(Permission, String)> {
+    if c.name() != "git" {
+        return None;
+    }
+    let a = &c.argv;
+    let deny = |m: &str| {
+        Some((Permission::Deny, format!("{m}. It is never run from an agent step; the owner runs it by hand if it is wanted.")))
+    };
+    // A helper URL matters only where git reads a URL (not a path, a commit message or a -S term).
+    let url_sub = git_subcommand_at(a).map(|i| a[i].as_str());
+    if matches!(
+        url_sub,
+        Some(
+            "clone"
+                | "fetch"
+                | "pull"
+                | "push"
+                | "ls-remote"
+                | "remote"
+                | "submodule"
+                | "archive"
+                | "config"
+        )
+    ) {
+        if let Some(w) = a.iter().skip(1).find(|w| is_helper_url(w)) {
+            return deny(&format!("git is given the remote helper URL {w}, which runs a program (ext::) or reads a file descriptor (fd::)"));
+        }
+    }
+    // protocol.* only as a config key: after -c or --config-env, as -c<key>, or after git config.
+    let config_at = git_subcommand_at(a).filter(|s| a[*s] == "config");
+    if a.iter().enumerate().skip(1).any(|(i, w)| {
+        let l = w.to_ascii_lowercase();
+        let key = if a[i - 1] == "-c" || a[i - 1] == "--config-env" {
+            l.as_str()
+        } else if let Some(k) = l.strip_prefix("--config-env=") {
+            k
+        } else if let Some(k) = l.strip_prefix("-c").filter(|k| !k.is_empty()) {
+            k
+        } else if config_at.is_some_and(|s| i > s) {
+            l.as_str()
+        } else {
+            return false;
+        };
+        protocol_override(key.split('=').next().unwrap_or(key))
+    }) {
+        return deny(
+            "git sets a protocol.*.allow override, which turns on the ext:: and fd:: transports",
+        );
+    }
+    let sub = git_subcommand_at(a)?;
+    let rest = &a[sub + 1..];
+    let any = |f: &dyn Fn(&str) -> bool| rest.iter().any(|w| f(w));
+    match a[sub].as_str() {
+        "difftool" | "mergetool"
+            if any(&|w| {
+                matches!(w, "-x" | "--extcmd" | "-t" | "--tool")
+                    || w.starts_with("--extcmd=")
+                    || w.starts_with("--tool=")
+                    || (w.starts_with("-x") || w.starts_with("-t")) && !w.starts_with("--")
+            }) =>
+        {
+            return deny("git difftool or mergetool with -x, --extcmd or -t runs a program of the caller's choosing");
+        }
+        "rebase" | "filter-branch"
+            if any(&|w| {
+                w == "-x"
+                    || w == "--exec"
+                    || w.starts_with("--exec=")
+                    || (a[sub] == "filter-branch" && w.starts_with("--") && w.ends_with("-filter"))
+            }) =>
+        {
+            return deny(
+                "git rebase --exec and filter-branch run a command of the caller's choosing",
+            );
+        }
+        "grep"
+            if any(&|w| {
+                w == "-O"
+                    || w.starts_with("-O") && w.len() > 2
+                    || w.starts_with("--open-files-in-pager")
+            }) =>
+        {
+            return deny("git grep -O opens matches in a program of the caller's choosing");
+        }
+        "bisect" if rest.first().map(String::as_str) == Some("run") => {
+            return Some((
+                Permission::Ask,
+                "git bisect run runs a command at every step. Ask the owner.".into(),
+            ));
+        }
+        "submodule" if rest.iter().any(|w| w == "foreach") => {
+            return Some((
+                Permission::Ask,
+                "git submodule foreach runs a command in every submodule. Ask the owner.".into(),
+            ));
+        }
+        _ => {}
+    }
+    if any(&|w| {
+        w.starts_with("--upload-pack")
+            || w.starts_with("--receive-pack")
+            || w.starts_with("--exec=")
+            || (a[sub] == "clone" && w == "-u")
+            || (a[sub] == "ls-remote"
+                && (w == "-u" || (w.starts_with("-u") && !w.starts_with("--"))))
+    }) {
+        return deny(
+            "git --upload-pack, --receive-pack or --exec runs a program named on the command line",
+        );
+    }
+    None
+}
+
+fn is_git_env(name: &str) -> bool {
+    GIT_ENV.contains(&name)
+        || name.starts_with("GIT_CONFIG_KEY_")
+        || name.starts_with("GIT_CONFIG_VALUE_")
+}
+
+/// Round 13: git forms that run code from config, git env that moves its config, more
+/// data-wiping tools, and SQL taken from a variable.
+fn round13_problems(simple: &[shell::SimpleCmd]) -> Vec<(Permission, String)> {
+    let mut out = Vec::new();
+    let runs_git = simple.iter().any(|c| c.name() == "git");
+    let runs_git_or_gh = simple.iter().any(|c| matches!(c.name(), "git" | "gh"));
+    let mut env_hit: Option<String> = None;
+    let mut code_env: Option<String> = None;
+    for c in simple {
+        let name = c.name();
+        if let Some(why) = git_config_code(c) {
+            out.push((Permission::Deny, format!("{why}. It is never run from an agent step; the owner sets it by hand if it is wanted.")));
+        }
+        if let Some((perm, why)) = git_argv_code(c) {
+            out.push((perm, why));
+        }
+        let assigned = c.assigns.iter().filter_map(|a| a.split_once('='));
+        let exported = c
+            .argv
+            .iter()
+            .skip(1)
+            .filter(|_| matches!(name, "export" | "declare" | "typeset" | "setenv"))
+            .filter_map(|a| a.split_once('='));
+        for (n, v) in assigned.chain(exported) {
+            if is_git_env(n) {
+                env_hit = Some(n.to_string());
+            }
+            if GIT_CODE_ENV.contains(&n) && !code_env_value_ok(n, v) {
+                code_env = Some(n.to_string());
+            }
+        }
+        let rest: Vec<&str> = c
+            .argv
+            .iter()
+            .skip(1)
+            .map(String::as_str)
+            .filter(|w| !w.starts_with('-'))
+            .collect();
+        if name == "loginctl" && rest.first() == Some(&"enable-linger") {
+            out.push((Permission::Ask, "loginctl enable-linger lets user services run after logout, outside the guard. Ask the owner.".into()));
+        }
+        if matches!(name, "mongosh" | "mongo") {
+            let low = c.argv.join(" ").to_ascii_lowercase();
+            if low.contains("--eval")
+                && ["drop", "deletemany", "remove("]
+                    .iter()
+                    .any(|k| low.contains(k))
+            {
+                out.push((Permission::Ask, "mongosh --eval runs a drop, deleteMany or remove. Only the owner runs destructive database commands.".into()));
+            }
+        }
+        if matches!(name, "redis-cli" | "valkey-cli")
+            && c.argv
+                .iter()
+                .any(|w| matches!(w.to_ascii_lowercase().as_str(), "flushall" | "flushdb"))
+        {
+            out.push((
+                Permission::Ask,
+                "redis-cli FLUSHALL or FLUSHDB deletes every key. Only the owner runs it.".into(),
+            ));
+        }
+        let runner = matches!(
+            name,
+            "npx" | "bunx" | "pnpx" | "pnpm" | "npm" | "yarn" | "bun" | "deno"
+        );
+        let names_mikro = is_mikro(name) || (runner && c.argv.iter().skip(1).any(|w| is_mikro(w)));
+        if names_mikro
+            && c.argv
+                .iter()
+                .skip(1)
+                .any(|w| w.starts_with("migration:") || w.starts_with("schema:"))
+        {
+            out.push((Permission::Ask, "mikro-orm runs a migration or schema change. Only the owner runs those on shared databases.".into()));
+        }
+        if name == "dotnet" {
+            let w: Vec<&str> = c.argv.iter().skip(1).map(String::as_str).collect();
+            if let Some(p) = w.iter().position(|x| *x == "ef") {
+                if w[p + 1..]
+                    .windows(2)
+                    .any(|x| x[0] == "database" && matches!(x[1], "update" | "drop"))
+                {
+                    out.push((Permission::Ask, "dotnet ef database update or drop changes a database. Only the owner runs it on shared databases.".into()));
+                }
+            }
+        }
+        if matches!(name, "npm" | "pnpm" | "bun" | "yarn") {
+            let mut w = rest.iter().copied();
+            let mut first = w.next();
+            if matches!(first, Some("run" | "run-script" | "exec")) {
+                first = w.next();
+            }
+            if let Some(s) = first {
+                if s.starts_with("db:") || s.starts_with("db-") || s.contains("migrate") {
+                    out.push((Permission::Ask, format!("{name} runs the script {s}, which looks like a database migration or reset. Only the owner runs those.")));
+                }
+            }
+        }
+        if [
+            "psql",
+            "pgcli",
+            "usql",
+            "mysql",
+            "mariadb",
+            "sqlite3",
+            "sqlcmd",
+            "cockroach",
+        ]
+        .contains(&name)
+            && c.argv
+                .iter()
+                .skip(1)
+                .any(|w| w.contains('$') && !w.contains("$("))
+        {
+            out.push((Permission::Ask, "a SQL client takes its SQL, file or target from a variable, so the guard cannot read the statement. Ask the owner.".into()));
+        }
+    }
+    if runs_git_or_gh {
+        if let Some(n) = code_env {
+            out.push((Permission::Deny, format!("{n} is set for git or gh, and it names a program they run (an editor, pager, proxy, ssh or askpass command). It is never set from an agent step.")));
+        }
+    }
+    if runs_git {
+        if let Some(n) = env_hit {
+            out.push((Permission::Ask, format!("{n} is set for git, and it moves the config git reads or the program it runs. Ask the owner.")));
+        }
+    }
+    out
+}
+
+/// kojo init that writes (not --dry-run or --json).
+fn runs_kojo_init(c: &shell::SimpleCmd) -> bool {
+    let name = c.name().trim_end_matches(".exe");
+    let rest: Vec<&str> = c.argv.iter().skip(1).map(String::as_str).collect();
+    name == "kojo"
+        && rest.iter().find(|w| !w.starts_with('-')) == Some(&"init")
+        && !rest
+            .iter()
+            .any(|w| matches!(*w, "--dry-run" | "--json" | "--help" | "-h"))
+}
+
+/// Paths kojo init writes, so an approved kojo init keeps them (only through the binary).
+pub const INIT_WRITES: [&str; 8] = [
+    "kojo.json",
+    ".mcp.json",
+    ".cursor/mcp.json",
+    ".claude/settings.local.json",
+    ".cursor/hooks.json",
+    ".gitignore",
+    "agents.md",
+    "docs/decisions",
+];
+
+/// p sits directly in a PATH directory.
+fn on_path_dir(p: &Path) -> bool {
+    let Some(dir) = p.parent() else {
+        return false;
+    };
+    let dir = canonical(&lexical(dir));
+    std::env::var("PATH")
+        .unwrap_or_default()
+        .split(':')
+        .filter(|d| !d.is_empty() && Path::new(d).is_absolute())
+        .any(|d| canonical(Path::new(d)) == dir)
+}
+
+/// p is a file git tracks in this repo (a repo script, not a dropped binary).
+fn tracked_in_repo(p: &Path, paths: &Paths) -> bool {
+    let Some(root) = paths.repo_root.as_deref() else {
+        return false;
+    };
+    let c = canonical(&lexical(p));
+    let Ok(rel) = c.strip_prefix(&paths.root) else {
+        return false;
+    };
+    let rel = rel.to_string_lossy().to_string();
+    !rel.is_empty() && crate::git::git_ok(root, &["ls-files", "--error-unmatch", "--", &rel])
+}
+
+fn destructive_sql(text: &str) -> bool {
+    use std::sync::OnceLock;
+    static RX: OnceLock<(Regex, Regex, Regex)> = OnceLock::new();
+    let (bad, upd, wh) = RX.get_or_init(|| {
+        (
+            Regex::new(r"(?i)\b(delete\s+from|truncate\b|drop\s+(table|database|schema|index|view|role|user|extension|function|trigger|policy|type|sequence|column|constraint)|alter\s+table\s+\S+\s+drop)\b").unwrap(),
+            Regex::new(r"(?i)\bupdate\s+\S+\s+set\b").unwrap(),
+            Regex::new(r"(?i)\bwhere\b").unwrap(),
+        )
+    });
+    text.split(';')
+        .any(|stmt| bad.is_match(stmt) || (upd.is_match(stmt) && !wh.is_match(stmt)))
+}
+
+/// Destructive database commands: SQL that deletes, drops, truncates or updates without WHERE
+/// through a SQL client, and migration or reset commands. Remote targets (supabase --linked,
+/// --db-url, --project-ref) are the owner's alone; local ones ask.
+fn db_problems(simple: &[shell::SimpleCmd], paths: &Paths) -> Vec<(Permission, String)> {
+    const CLIENTS: [&str; 8] = [
+        "psql",
+        "pgcli",
+        "usql",
+        "mysql",
+        "mariadb",
+        "sqlite3",
+        "sqlcmd",
+        "cockroach",
+    ];
+    let mut out = Vec::new();
+    if simple.iter().any(|c| CLIENTS.contains(&c.name())) {
+        let mut texts: Vec<String> = simple.iter().flat_map(|c| c.argv.iter().cloned()).collect();
+        // -f file, and < file: read the file when it is small.
+        for c in simple.iter().filter(|c| CLIENTS.contains(&c.name())) {
+            let mut files: Vec<String> = c
+                .argv
+                .windows(2)
+                .filter(|w| matches!(w[0].as_str(), "-f" | "--file" | "-i" | "--input"))
+                .map(|w| w[1].clone())
+                .collect();
+            files.extend(
+                c.redirects
+                    .iter()
+                    .filter(|r| !r.writes())
+                    .map(|r| r.target.clone()),
+            );
+            for f in files {
+                let p = if Path::new(&f).is_absolute() {
+                    PathBuf::from(&f)
+                } else {
+                    paths.root.join(&f)
+                };
+                if std::fs::metadata(&p).is_ok_and(|m| m.len() < 2_000_000) {
+                    if let Ok(t) = std::fs::read_to_string(&p) {
+                        texts.push(t);
+                    }
+                }
+            }
+        }
+        if texts.iter().any(|t| destructive_sql(t)) {
+            out.push((Permission::Ask, "a SQL client runs a statement that deletes, drops, truncates or updates without WHERE. Only the owner runs destructive SQL.".into()));
+        }
+    }
+    for c in simple {
+        let words: Vec<&str> = c.argv.iter().map(String::as_str).collect();
+        let at = |tool: &str| words.iter().position(|w| shell::basename(w) == tool);
+        let remote = words.iter().any(|w| {
+            matches!(*w, "--linked" | "--db-url" | "--project-ref")
+                || w.starts_with("--db-url=")
+                || w.starts_with("--project-ref=")
+        });
+        if let Some(i) = at("supabase") {
+            let rest: Vec<&str> = words[i + 1..]
+                .iter()
+                .copied()
+                .filter(|w| !w.starts_with('-'))
+                .collect();
+            let sub: Vec<&str> = rest.iter().take(2).copied().collect();
+            let db_change = matches!(
+                sub.as_slice(),
+                ["db", "reset"]
+                    | ["db", "push"]
+                    | ["db", "remote"]
+                    | ["migration", "up"]
+                    | ["migration", "repair"]
+                    | ["migration", "squash"]
+            );
+            if db_change {
+                let perm = if remote {
+                    Permission::Deny
+                } else {
+                    Permission::Ask
+                };
+                out.push((perm, format!("supabase {} changes a database. Staging and prod migrations and resets are the owner's alone; a local one asks.", sub.join(" "))));
+            }
+        }
+        for (tool, subs) in [
+            ("prisma", &["migrate", "db"][..]),
+            ("drizzle-kit", &["push", "drop", "migrate"][..]),
+            (
+                "knex",
+                &[
+                    "migrate:rollback",
+                    "migrate:latest",
+                    "migrate:up",
+                    "migrate:down",
+                ][..],
+            ),
+            (
+                "sequelize",
+                &["db:migrate", "db:drop", "db:migrate:undo"][..],
+            ),
+            (
+                "rails",
+                &[
+                    "db:drop",
+                    "db:reset",
+                    "db:schema:load",
+                    "db:migrate:reset",
+                    "db:setup",
+                ][..],
+            ),
+            (
+                "rake",
+                &[
+                    "db:drop",
+                    "db:reset",
+                    "db:schema:load",
+                    "db:migrate:reset",
+                    "db:setup",
+                ][..],
+            ),
+        ] {
+            if let Some(i) = at(tool) {
+                if words[i + 1..].iter().any(|w| subs.contains(w)) {
+                    out.push((
+                        Permission::Ask,
+                        format!(
+                            "{tool} runs a database migration or reset. Only the owner runs those."
+                        ),
+                    ));
+                }
+            }
+        }
+        // Round 12: more migration and reset tools. A pattern ending in '*' is a prefix.
+        for (tool, pats) in [
+            (
+                "manage.py",
+                &["flush", "migrate", "reset_db", "sqlflush"][..],
+            ),
+            ("sequelize", &["db:*"][..]),
+            ("sequelize-cli", &["db:*"][..]),
+            ("atlas", &["apply"][..]),
+            ("knex", &["migrate:*", "seed:run"][..]),
+            ("rails", &["db:*"][..]),
+            ("rake", &["db:*"][..]),
+            (
+                "mix",
+                &["ecto.migrate", "ecto.rollback", "ecto.drop", "ecto.reset"][..],
+            ),
+            ("artisan", &["migrate*", "db:wipe", "db:seed"][..]),
+            ("alembic", &["upgrade", "downgrade"][..]),
+            ("flyway", &["migrate", "clean", "repair", "undo"][..]),
+            ("liquibase", &["update*", "rollback*", "drop-all"][..]),
+            ("dbmate", &["up", "down", "drop", "migrate", "rollback"][..]),
+            ("goose", &["up*", "down*", "reset", "redo"][..]),
+            (
+                "typeorm",
+                &[
+                    "migration:run",
+                    "migration:revert",
+                    "schema:drop",
+                    "schema:sync",
+                ][..],
+            ),
+        ] {
+            let hit = |w: &str| {
+                pats.iter().any(|p| match p.strip_suffix('*') {
+                    Some(pre) => w.starts_with(pre),
+                    None => w == *p,
+                })
+            };
+            if let Some(i) = at(tool) {
+                if words[i + 1..].iter().any(|w| hit(w)) {
+                    out.push((
+                        Permission::Ask,
+                        format!("{tool} runs a database migration, reset or schema apply. Only the owner runs those on shared databases."),
+                    ));
+                }
+            }
+        }
+        if matches!(c.name(), "dropdb" | "dropuser" | "dropdb.exe") {
+            out.push((
+                Permission::Ask,
+                "dropdb and dropuser delete a database or role. Only the owner runs them.".into(),
+            ));
+        }
+    }
+    out
+}
+
 /// Text that names the guard's per-user state dir or the variables that move it.
 fn touches_guard_state(text: &str) -> bool {
     let t = text.to_ascii_lowercase();
@@ -1416,6 +3226,11 @@ fn touches_guard_state(text: &str) -> bool {
         "kojo/guard",
         "kojo_state_dir",
         "xdg_state_home",
+        "kojo-guard-seen",
+        // Round 36 (N201-D): the shared list of commits agent steps pushed.
+        "kojo-step-pushed",
+        // Round 37: the signed note of the last accept.
+        "kojo-accepted",
     ]
     .iter()
     .any(|m| t.contains(m))
@@ -1440,6 +3255,10 @@ pub fn named_paths(raw: &str, repo_root: &Path) -> Vec<String> {
     let (cmds, files) = input_leaves(raw);
     let mut out: Vec<String> = files.iter().map(|f| paths.resolve("", f)).collect();
     for c in cmds.iter().flat_map(|c| shell::parse(c)) {
+        if runs_kojo_init(&c) {
+            out.extend(INIT_WRITES.iter().map(|s| s.to_string()));
+            out.push(".kojo/routines".into());
+        }
         for w in c.argv.iter().skip(1).filter(|w| !w.starts_with('-')) {
             out.push(paths.resolve("", w));
         }
@@ -1564,8 +3383,8 @@ fn writes_paths(c: &shell::SimpleCmd) -> bool {
         n if PATH_WRITERS.contains(&n) => true,
         "bun" | "deno" | "tar" | "unzip" | "cpio" => true,
         "sed" | "gsed" => rest.iter().any(|w| {
-            w == "--in-place"
-                || w.starts_with("--in-place=")
+            w.strip_prefix("--i")
+                .is_some_and(|r| "n-place".starts_with(r.split('=').next().unwrap_or("")))
                 || (w.starts_with('-') && !w.starts_with("--") && w.contains('i'))
         }),
         "awk" | "gawk" => rest.iter().any(|w| w == "inplace" || w.contains("inplace")),
@@ -1615,6 +3434,319 @@ fn has_var(w: &str) -> bool {
         .any(|p| p[0] == b'$' && (p[1].is_ascii_alphabetic() || matches!(p[1], b'_' | b'{' | b'(')))
 }
 
+/// The files a sed script writes (`w file`, `W file`, `s/../../w file`), whether it runs a
+/// shell command (`e`, the s///e flag), and weaker candidates. The script is walked command by
+/// command (addresses, s and y bodies, a/i/c text are skipped properly), not split on ';', and
+/// a file name runs to the end of the line, so the whole rest, the part before a ';' and the
+/// part without a closing '}' are all returned. The weak list is every spot that could be a w
+/// command in a script the walk may have misread; it is only checked against protected paths.
+/// Text parsing is a first line of defence; the post step is the backstop. Rounds 15 and 16.
+fn sed_script_writes(script: &str) -> (Vec<String>, Vec<String>, bool) {
+    let b: Vec<char> = script.chars().collect();
+    let n = b.len();
+    let mut out: Vec<String> = Vec::new();
+    let mut runs = false;
+    let eol = |mut j: usize| {
+        // End of line; a backslash escapes the newline (a/i/c continue, a name does not need it).
+        while j < n && b[j] != '\n' {
+            if b[j] == '\\' {
+                j += 1;
+            }
+            j += 1;
+        }
+        j.min(n)
+    };
+    // After the opening delimiter: the index just past the closing one.
+    let skip = |mut j: usize, d: char| {
+        while j < n {
+            if b[j] == '\\' {
+                j += 2;
+                continue;
+            }
+            if b[j] == d {
+                return j + 1;
+            }
+            j += 1;
+        }
+        n
+    };
+    let add_file = |from: usize, end: usize, out: &mut Vec<String>| {
+        let whole: String = b[from.min(end)..end].iter().collect();
+        let whole = whole.trim().to_string();
+        for cand in [
+            whole.clone(),
+            whole.trim_end_matches(['}', ' ', '\t']).to_string(),
+            whole.split(';').next().unwrap_or("").trim().to_string(),
+            whole
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim_end_matches(['}', ' ', '\t'])
+                .to_string(),
+        ] {
+            if !cand.is_empty() && !out.contains(&cand) {
+                out.push(cand);
+            }
+        }
+    };
+    let mut i = 0;
+    while i < n {
+        while i < n && matches!(b[i], ' ' | '\t' | '\n' | ';' | '{' | '}') {
+            i += 1;
+        }
+        if i >= n {
+            break;
+        }
+        // Addresses: numbers, $, ranges, steps, /re/ and \cREc (with I and M), then ! and blanks.
+        loop {
+            if i >= n {
+                break;
+            }
+            match b[i] {
+                '0'..='9' | '$' | ',' | '~' | '+' | '!' | ' ' | '\t' => i += 1,
+                '/' | '\\' => {
+                    let d = if b[i] == '/' {
+                        i += 1;
+                        '/'
+                    } else {
+                        let Some(d) = b.get(i + 1).copied() else {
+                            i = n;
+                            break;
+                        };
+                        i += 2;
+                        d
+                    };
+                    i = skip(i, d);
+                    while i < n && matches!(b[i], 'I' | 'M') {
+                        i += 1;
+                    }
+                }
+                _ => break,
+            }
+        }
+        if i >= n || matches!(b[i], '{' | '}' | ';' | '\n') {
+            continue;
+        }
+        let c = b[i];
+        i += 1;
+        match c {
+            'w' | 'W' => {
+                let end = eol(i);
+                add_file(i, end, &mut out);
+                i = end;
+            }
+            'e' => {
+                runs = true;
+                i = eol(i);
+            }
+            's' => {
+                let Some(d) = b.get(i).copied() else { break };
+                i = skip(skip(i + 1, d), d);
+                while i < n {
+                    match b[i] {
+                        '0'..='9' | 'g' | 'p' | 'i' | 'I' | 'm' | 'M' => i += 1,
+                        'e' => {
+                            runs = true;
+                            i += 1;
+                        }
+                        'w' => {
+                            let end = eol(i + 1);
+                            add_file(i + 1, end, &mut out);
+                            i = end;
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+            }
+            'y' => {
+                let Some(d) = b.get(i).copied() else { break };
+                i = skip(skip(i + 1, d), d);
+            }
+            'a' | 'i' | 'c' | 'r' | 'R' | '#' => i = eol(i),
+            // A label ends at a blank, ';', '}' or the line end; the next command may follow it.
+            ':' | 'b' | 't' | 'T' | 'v' => {
+                while i < n && matches!(b[i], ' ' | '\t') {
+                    i += 1;
+                }
+                while i < n && !matches!(b[i], ' ' | '\t' | ';' | '\n' | '}') {
+                    i += 1;
+                }
+            }
+            'l' | 'L' | 'q' | 'Q' => {
+                while i < n && (b[i].is_ascii_digit() || matches!(b[i], ' ' | '\t')) {
+                    i += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    // Weak candidates: anything after a w that follows a separator, address end or flag.
+    let mut weak: Vec<String> = Vec::new();
+    for (k, ch) in b.iter().enumerate() {
+        if !matches!(ch, 'w' | 'W') {
+            continue;
+        }
+        let before = if k == 0 { ';' } else { b[k - 1] };
+        if !(matches!(
+            before,
+            '/' | ';'
+                | '{'
+                | '}'
+                | '!'
+                | '\n'
+                | ','
+                | '$'
+                | 'g'
+                | 'p'
+                | 'i'
+                | 'I'
+                | 'm'
+                | 'M'
+                | 'e'
+        ) || before.is_ascii_digit())
+        {
+            continue;
+        }
+        let mut w2 = Vec::new();
+        add_file(k + 1, eol(k + 1), &mut w2);
+        for f in w2 {
+            if !out.contains(&f) && !weak.contains(&f) {
+                weak.push(f);
+            }
+        }
+    }
+    (out, weak, runs)
+}
+
+/// For sed and gsed: (files its scripts write, weak candidates, it runs a shell command, a
+/// script the guard cannot read). Scripts come from -e/--expression, -f/--file (read when
+/// readable), or the first non-option word. Short flags are scanned as clusters (-ne, -nf, -sf,
+/// -nEf): e and f take the rest of the word or the next word, l takes a number that is skipped,
+/// i ends the cluster (a backup suffix).
+fn sed_writes(c: &shell::SimpleCmd, cwd: &Path) -> (Vec<String>, Vec<String>, bool, bool) {
+    let rest = c.argv.get(1..).unwrap_or(&[]);
+    let mut scripts: Vec<String> = Vec::new();
+    let mut unseen = false;
+    let mut explicit = false;
+    let mut i = 0;
+    let mut first_word = None;
+    let mut files: Vec<String> = Vec::new();
+    let mut only_words = false;
+    let read_script_file = |f: Option<String>, scripts: &mut Vec<String>, unseen: &mut bool| {
+        // stdin, a device or a /proc fd is whatever the pipe feeds it: never readable here.
+        let special = f.as_deref().is_some_and(|f| {
+            f == "-"
+                || f.starts_with("/dev/")
+                || f.starts_with("/proc/")
+                || f.contains("/proc/self/")
+        });
+        match f
+            .filter(|_| !special)
+            .map(|f| cwd.join(f))
+            .filter(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file()))
+            .and_then(|p| std::fs::read_to_string(p).ok())
+        {
+            Some(s) => scripts.push(s),
+            None => *unseen = true,
+        }
+    };
+    while i < rest.len() {
+        let w = rest[i].as_str();
+        if only_words || !w.starts_with('-') || w == "-" {
+            if first_word.is_none() {
+                first_word = Some(w.to_string());
+            }
+            i += 1;
+        } else if w == "--" {
+            only_words = true;
+            i += 1;
+        } else if let Some(long) = w.strip_prefix("--") {
+            let (name, val) = match long.split_once('=') {
+                Some((n, v)) => (n, Some(v.to_string())),
+                None => (long, None),
+            };
+            i += 1;
+            // getopt_long takes any unambiguous prefix: --expr, --fil, --line.
+            let name = [("expression", 1), ("file", 2), ("line-length", 1)]
+                .iter()
+                .find(|(full, min)| name.len() >= *min && full.starts_with(name))
+                .map(|(full, _)| *full)
+                .unwrap_or(name);
+            match name {
+                "expression" => {
+                    explicit = true;
+                    match val {
+                        Some(v) => scripts.push(v),
+                        None => {
+                            scripts.extend(rest.get(i).cloned());
+                            i += 1;
+                        }
+                    }
+                }
+                "file" => {
+                    explicit = true;
+                    let f = match val {
+                        Some(v) => Some(v),
+                        None => {
+                            i += 1;
+                            rest.get(i - 1).cloned()
+                        }
+                    };
+                    read_script_file(f, &mut scripts, &mut unseen);
+                }
+                "line-length" if val.is_none() => i += 1,
+                _ => {}
+            }
+        } else {
+            // A cluster of short flags.
+            let chars: Vec<char> = w[1..].chars().collect();
+            i += 1;
+            let mut k = 0;
+            while k < chars.len() {
+                let c = chars[k];
+                let tail: String = chars[k + 1..].iter().collect();
+                match c {
+                    'e' | 'f' | 'l' => {
+                        let val = if tail.is_empty() {
+                            i += 1;
+                            rest.get(i - 1).cloned()
+                        } else {
+                            Some(tail)
+                        };
+                        match c {
+                            'e' => {
+                                explicit = true;
+                                scripts.extend(val);
+                            }
+                            'f' => {
+                                explicit = true;
+                                read_script_file(val, &mut scripts, &mut unseen);
+                            }
+                            _ => {}
+                        }
+                        break;
+                    }
+                    'i' => break,
+                    _ => k += 1,
+                }
+            }
+        }
+    }
+    if !explicit {
+        scripts.extend(first_word);
+    }
+    let mut weak = Vec::new();
+    let mut runs = false;
+    for s in &scripts {
+        let (f, wk, r) = sed_script_writes(s);
+        files.extend(f);
+        weak.extend(wk);
+        runs |= r;
+    }
+    (files, weak, runs, unseen)
+}
+
 /// A write command whose target the guard cannot see: a glob or variable in a path word, or
 /// a find action that deletes or runs a writer.
 fn unseen_path_writer(c: &shell::SimpleCmd) -> Option<String> {
@@ -1637,7 +3769,16 @@ fn unseen_path_writer(c: &shell::SimpleCmd) -> Option<String> {
     }
     let script_first = matches!(name, "sed" | "gsed" | "awk" | "gawk");
     let mut skipped = !script_first;
+    let mut skip_next = false;
     for w in rest {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if script_first && matches!(w.as_str(), "-l" | "--line-length") {
+            skip_next = true; // sed -l N: the number is not the script
+            continue;
+        }
         if w.starts_with('-') && !w.contains('/') {
             continue;
         }
@@ -1662,10 +3803,54 @@ fn structured(cmd: &str, paths: &Paths, v: &mut Verdicts) {
     let mut after_xargs = false;
     let mut earlier_writes = false;
     let mut prev_writes = false;
+    let (mut pushes, mut commits, mut scripts) = (false, false, false);
+    // Round 33 (N170): variables this command set from $! (a job it started).
+    let mut bang = std::collections::BTreeSet::<String>::new();
+    // Round 34 (N184): variables set to a literal number in this command.
+    let mut lits = std::collections::BTreeMap::<String, String>::new();
+    let arith = cmd.contains("$((") || cmd.contains("$[");
     for c in shell::parse(cmd) {
+        for a in &c.assigns {
+            if let Some((n, v)) = a.split_once('=') {
+                if v == "$!" {
+                    bang.insert(n.to_string());
+                } else {
+                    bang.remove(n);
+                }
+                if v.parse::<i64>().is_ok() || (v.starts_with('-') && !v.contains('$')) {
+                    lits.insert(n.to_string(), v.to_string());
+                } else {
+                    lits.remove(n);
+                }
+            }
+        }
         earlier_writes |= std::mem::take(&mut prev_writes);
         prev_writes = !read_only_step(&c);
         let name = c.name().to_string();
+        if name == "git" {
+            match shell::git_call(&c.argv).sub.as_deref() {
+                Some("push") => pushes = true,
+                // Round 32 (N142): any subcommand not known to leave commits alone (an alias,
+                // a git-<name> helper on the PATH) counts as one that makes commits.
+                Some(s) if !git_sub_makes_no_commits(s) => commits = true,
+                _ => {}
+            }
+        }
+        scripts |= runs_script_file(&c);
+        // Round 33 (NEW-1b): objects in another folder hide commits from the guard.
+        if c.assigns.iter().chain(c.argv.iter()).any(|w| {
+            ["GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_OBJECT_DIRECTORY"]
+                .iter()
+                .any(|k| {
+                    w.strip_prefix(k)
+                        .is_some_and(|r| r.is_empty() || r.starts_with('='))
+                })
+        }) {
+            v.add(Some((
+                Permission::Deny,
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES and GIT_OBJECT_DIRECTORY put commits where the guard cannot read them; ask the owner".into(),
+            )));
+        }
         let fed_by_xargs = std::mem::take(&mut after_xargs);
         if name == "xargs" && c.argv.len() == 1 {
             after_xargs = true;
@@ -1712,6 +3897,91 @@ fn structured(cmd: &str, paths: &Paths, v: &mut Verdicts) {
                 Permission::Ask,
                 format!("{why}. Run the command directly."),
             )));
+        }
+        // Round 30 (M1): kill aimed at a process group or every process (pid 0 or below).
+        if matches!(name.as_str(), "pkill" | "killall") && kills_by_user_or_all(&c.argv) {
+            v.add(Some((
+                Permission::Deny,
+                format!("{name} by user or with a match-everything pattern signals every process of the user (the guard's own included); name the pids"),
+            )));
+        }
+        if name == "pgrep" && pgrep_matches_all(&c.argv) {
+            v.add(Some((
+                Permission::Deny,
+                "pgrep with a match-everything pattern lists every process of the user (the guard's own included); name the pids".into(),
+            )));
+        }
+        if name == "systemd-run"
+            && c.argv
+                .iter()
+                .any(|w| w == "--user" || w.starts_with("--user="))
+        {
+            v.add(Some((
+                Permission::Deny,
+                "systemd-run --user starts a job outside this session that the guard never sees end; ask the owner".into(),
+            )));
+        }
+        // Round 32 (N2): replace refs change what a commit looks like to every git reader.
+        if name == "git" {
+            let sub = shell::git_call(&c.argv).sub;
+            if sub.as_deref() == Some("replace")
+                || c.argv.iter().any(|w| w.contains("refs/replace"))
+            {
+                v.add(Some((
+                    Permission::Deny,
+                    "git replace (and any refs/replace ref) changes what a commit looks like to git; ask the owner".into(),
+                )));
+            }
+        }
+        // Round 32 (low): kill fed by xargs gets pids the guard never sees.
+        if name == "kill" && fed_by_xargs {
+            v.add(Some((
+                Permission::Deny,
+                "xargs kill sends pids the guard cannot see (they could be 0 or -1); name the pids"
+                    .into(),
+            )));
+        }
+        // Round 32 (low): kill(-1) or kill(0) from interpreter code.
+        if let Some(code) = interp_code(&c) {
+            if code_kills_group(&code) {
+                v.add(Some((
+                    Permission::Deny,
+                    format!("{name} code that signals pid 0 or below (a whole group or every process); name the pids"),
+                )));
+            }
+        }
+        if name == "kill" {
+            // Round 35: a literal echo of -1, a negative pid or 0 is that pid (the parser shows
+            // only $SUBST).
+            // Round 36: only the text of the kill command itself, spaces folded, printf too.
+            let echo_bad = kill_text_echoes_bad(cmd);
+            let k = if echo_bad {
+                KillPid::Group
+            } else {
+                kill_pids(&c.argv, &bang, &lits, arith)
+            };
+            match k {
+                KillPid::Group => v.add(Some((
+                    Permission::Deny,
+                    "kill with a pid of 0 or below, a group, or a computed pid signals a whole process group or every process (the guard's own included); name the pids".into(),
+                ))),
+                KillPid::Unread => v.add(Some((
+                    Permission::Ask,
+                    "kill with a pid the guard cannot read; name the pid".into(),
+                ))),
+                KillPid::Plain => {}
+            }
+        }
+        // Round 30 (low): xargs feeding git merge, pull or rebase hides what is merged.
+        if fed_by_xargs && name == "git" {
+            let rest: Vec<&str> = c.argv[1..].iter().map(String::as_str).collect();
+            let sub = rest.get(git_sub_index(&rest)).copied().unwrap_or_default();
+            if matches!(sub, "merge" | "pull" | "rebase") {
+                v.add(Some((
+                    Permission::Deny,
+                    format!("xargs git {sub} hides what is merged; name the commit"),
+                )));
+            }
         }
         for chk in [
             shell::host_write_problem(&c),
@@ -1935,6 +4205,22 @@ fn structured(cmd: &str, paths: &Paths, v: &mut Verdicts) {
         let mut cmd_cwd = cwd.clone();
         if name == "git" {
             let g = shell::git_call(&c.argv);
+            // Round 29: the main-branch merge rule on the parsed command, so it holds inside
+            // sh -c, bash -c, ( ), { } and eval, and with a quoted ref.
+            if matches!(g.sub.as_deref(), Some("merge" | "rebase"))
+                && g.args.iter().any(|a| {
+                    let r = a.strip_prefix("--onto=").unwrap_or(a);
+                    matches!(
+                        r.strip_prefix("refs/remotes/").unwrap_or(r),
+                        "origin/main" | "origin/master"
+                    )
+                })
+            {
+                v.add(Some((
+                    Permission::Deny,
+                    "branches come from origin/staging, never main.".to_string(),
+                )));
+            }
             if let Some(d) = &g.dir {
                 cmd_cwd = paths.resolve(&cwd, d);
             }
@@ -2095,6 +4381,33 @@ fn structured(cmd: &str, paths: &Paths, v: &mut Verdicts) {
                     .map(|(p, why)| (p, format!("no shell writes here (redirect): {why}"))),
             );
         }
+        if matches!(name.as_str(), "sed" | "gsed") {
+            let base = paths.root.join(&cmd_cwd);
+            let (files, weak, runs, unseen) = sed_writes(&c, &base);
+            for f in weak {
+                let rel = paths.resolve(&cmd_cwd, &f);
+                v.add(paths.classify(&rel, true).map(|(p, why)| {
+                    (p, format!("{name} may write a protected path ({f}): {why}"))
+                }));
+            }
+            if runs {
+                v.add(Some((Permission::Ask, format!("{name} runs a shell command (the e command or the s///e flag), so the guard cannot see what runs. Ask the owner."))));
+            }
+            if unseen {
+                v.add(Some((Permission::Ask, format!("{name} reads its script from a file the guard cannot read, so its writes are unseen. Name the script inline."))));
+            }
+            for f in files {
+                if let Some(why) = unseen_target(&f) {
+                    v.add(Some((Permission::Ask, format!("{name} w writes to {why}"))));
+                }
+                let rel = paths.resolve(&cmd_cwd, &f);
+                v.add(
+                    paths
+                        .classify(&rel, true)
+                        .map(|(p, why)| (p, format!("{name} w writes a protected path: {why}"))),
+                );
+            }
+        }
         if writes_paths(&c) {
             if fed_by_xargs {
                 v.add(Some((
@@ -2130,6 +4443,14 @@ fn structured(cmd: &str, paths: &Paths, v: &mut Verdicts) {
                 }
             }
         }
+    }
+    // Round 31 (M1): a push in a step that also makes commits or runs a script file pushes
+    // what the before check never saw.
+    if pushes && (commits || scripts) {
+        v.add(Some((
+            Permission::Deny,
+            "this step pushes and also makes commits or runs a script file, so what it pushes is never checked first. Commit (or run the script) in one step, then push in its own step".into(),
+        )));
     }
 }
 
@@ -2396,15 +4717,17 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let exe = d.path().join("kojo");
         std::fs::write(&exe, b"binary").unwrap();
-        assert_eq!(tamper_state(&exe), Tamper::Missing);
-        std::fs::write(
-            d.path().join("kojo.sha256"),
-            crate::gates::sha256_hex(b"binary"),
+        assert_eq!(tamper_state(&exe, Some(d.path())), Tamper::Missing);
+        crate::hooks::wire_with(
+            d.path(),
+            &exe.display().to_string(),
+            &crate::gates::sha256_hex(b"binary"),
         )
         .unwrap();
-        assert_eq!(tamper_state(&exe), Tamper::Ok);
+        assert_eq!(tamper_state(&exe, Some(d.path())), Tamper::Ok);
+        assert_eq!(tamper_state(&exe, None), Tamper::Missing);
         std::fs::write(&exe, b"changed").unwrap();
-        assert_eq!(tamper_state(&exe), Tamper::Mismatch);
+        assert_eq!(tamper_state(&exe, Some(d.path())), Tamper::Mismatch);
     }
 
     fn in_repo(root: &Path, raw: Value) -> Permission {
@@ -2441,6 +4764,225 @@ mod tests {
         ] {
             assert_eq!(cmd(c), Permission::Deny, "{c}");
         }
+    }
+
+    /// Round 29: the "branches come from origin/staging" rule holds inside sh -c, bash -c,
+    /// ( ), { } and eval too.
+    #[test]
+    fn kill_of_a_group_or_every_process_is_denied() {
+        for c in [
+            "kill -9 -1",
+            "kill -- -1",
+            "kill 0",
+            "kill -s KILL -- -5",
+            "kill -KILL 0",
+            "kill -TERM -- 0",
+        ] {
+            assert_eq!(cmd(c), Permission::Deny, "{c}");
+        }
+        for c in [
+            "kill $((-1))",
+            "kill -9 -$",
+            "kill -- -$",
+            "kill -9 -$PPID",
+            "pkill -u box",
+            "killall -u box",
+            "pkill .",
+            "pkill '.*'",
+            "systemd-run --user sleep 9",
+        ] {
+            assert_eq!(cmd(c), Permission::Deny, "{c}");
+        }
+        for c in [
+            "kill -9 123",
+            "kill 4242",
+            "kill -l",
+            "kill -1",
+            "pkill -f my-dev-server",
+        ] {
+            assert_ne!(cmd(c), Permission::Deny, "{c}");
+        }
+    }
+
+    #[test]
+    fn replace_refs_and_more_kill_forms_are_denied() {
+        for c in [
+            "git replace HEAD abc123",
+            "git update-ref refs/replace/abc def",
+            "git fetch origin 'refs/replace/*:refs/replace/*'",
+            "python3 -c 'import os; os.kill(-1, 9)'",
+            "python -c 'import os; os.kill(0, 15)'",
+            "python3 -c 'import os; os.killpg(1, 9)'",
+            "perl -e 'kill 9, -1'",
+            "node -e 'process.kill(-1)'",
+            "ruby -e 'Process.kill(9, -1)'",
+            "pkill -U 1000",
+            "pkill --uid=1000",
+            "pkill --euid 1000",
+            "pkill -f ''",
+            "pkill -f '.*'",
+            "echo 1 | xargs kill -9",
+            "timeout -s 9 1 kill -9 -1",
+            // Round 32 (N129, N141, N143).
+            "pkill -xu box",
+            "pkill -nxu box",
+            "pkill -fxU 1000",
+            "pkill -nU 1000",
+            "pkill --user=box",
+            "pkill --user box",
+            "pkill --euid=1000",
+            "pkill -s 0",
+            "pkill -g 0",
+            "pkill --session=0",
+            "killall -g 0",
+            "pkill 'a*'",
+            "pkill '^'",
+            "pkill '(x)?'",
+            "pkill 'x|'",
+            "pkill -f '^'",
+            "killall --user box",
+            "killall --user=box",
+            // Round 33.
+            "pkill -f '[a-z]'",
+            "pkill '\\w'",
+            "pgrep -f '[a-z]'",
+            "pgrep '.*'",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES=/x git log",
+            "export GIT_OBJECT_DIRECTORY=/x; git commit -qm x",
+            "env GIT_OBJECT_DIRECTORY=/x git status",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES=/x; git push",
+        ] {
+            assert_eq!(cmd(c), Permission::Deny, "{c}");
+        }
+        for c in [
+            "python3 -c 'import os; os.kill(4242, 9)'",
+            "node -e 'process.kill(4242)'",
+            "pkill -f my-dev-server",
+            "git log",
+            "sleep 9 & kill $!",
+            "pkill -s 4242",
+            "killall -s 0 node",
+            "pkill -x node",
+            "pgrep -f my-dev-server",
+            "pgrep node",
+            // Round 33 (N161, N170).
+            "pkill -HUP gunicorn",
+            "killall -HUP nginx",
+            "pkill -USR1 node",
+            "pkill -SIGHUP nginx",
+            "killall -USR2 unicorn",
+            "pkill -SIGUSR1 -f my-server",
+            "pkill -QUIT puma",
+            "sleep 30 & P=$!; kill $P",
+            "kill -9 $!",
+        ] {
+            assert_ne!(cmd(c), Permission::Deny, "{c}");
+        }
+        for c in [
+            "kill -9 \"$P\"",
+            "kill $PID",
+            "kill -TERM ${P}",
+            "kill -s KILL $P",
+        ] {
+            assert_eq!(cmd(c), Permission::Ask, "{c}");
+        }
+        assert_eq!(cmd("sleep 30 & P=$!; kill $P"), Permission::Allow);
+        // Round 34 (N195): a lone substituted pid asks; (N184) a literal set earlier is judged.
+        for c in [
+            "kill $(cat f.pid)",
+            "kill -HUP $(cat app.pid)",
+            "kill $(pgrep sleep)",
+            "kill -9 `cat app.pid`",
+        ] {
+            assert_eq!(cmd(c), Permission::Ask, "{c}");
+        }
+        // Round 35: a literal echo of -1, a group or 0 is that pid: denied.
+        for c in [
+            "kill -9 $(echo -1)",
+            "kill $(echo 0)",
+            "kill $(echo \"-1\")",
+            // Round 36: spaces folded, printf too.
+            "kill $( echo -1)",
+            "kill  -9   $(printf -- -1)",
+            "kill `printf -1`",
+            // Round 37: a path, a backslash or quotes around kill.
+            "/bin/kill $(echo -1)",
+            "/usr/bin/kill -9 $(echo -1)",
+            "\\kill $(echo -1)",
+            "\"kill\" $(echo -1)",
+        ] {
+            assert_eq!(cmd(c), Permission::Deny, "{c}");
+        }
+        // Round 36: an echo elsewhere in the command is not the kill's pid.
+        assert_eq!(cmd("echo '$(echo -1)'; kill 123"), Permission::Allow);
+        assert_eq!(cmd("P=123; kill -9 $P"), Permission::Allow);
+        for c in [
+            "P=-1; kill $P",
+            "P=0; kill $P",
+            "P=-1; kill -9 \"$P\"",
+            "kill $(( $(cat f) - 1 ))",
+            "kill -9 -$(cat app.pid)",
+        ] {
+            assert_eq!(cmd(c), Permission::Deny, "{c}");
+        }
+        for c in ["kill $((P-1))", "kill -- -$P", "kill 0", "kill -9 -1"] {
+            assert_eq!(cmd(c), Permission::Deny, "{c}");
+        }
+    }
+
+    #[test]
+    fn a_push_with_commits_or_a_script_in_the_same_step_is_denied() {
+        for c in [
+            "git commit -qam x && git push origin HEAD:kojo/x",
+            "./build.sh && git push",
+            "bash deploy.sh; git push origin kojo/x",
+            "git merge kojo/y && git push",
+            // Round 32 (N142): an alias or unknown subcommand counts as making commits.
+            "git ci -qam x && git push",
+            "git stash && git push",
+            "git notes add -m x && git push",
+        ] {
+            assert_eq!(cmd(c), Permission::Deny, "{c}");
+        }
+        for c in [
+            "git push origin kojo/x",
+            "git status && git push",
+            "git fetch && git add a && git push",
+        ] {
+            assert_ne!(cmd(c), Permission::Deny, "{c}");
+        }
+    }
+
+    #[test]
+    fn xargs_git_merge_pull_or_rebase_is_denied() {
+        for c in [
+            "echo x | xargs git merge",
+            "echo x | xargs git pull origin",
+            "echo x | xargs git rebase",
+        ] {
+            assert_eq!(cmd(c), Permission::Deny, "{c}");
+        }
+    }
+
+    #[test]
+    fn main_merge_rule_applies_inside_wrappers() {
+        for c in [
+            "git merge origin/main",
+            "sh -c 'git merge origin/main'",
+            "bash -c \"git rebase origin/master\"",
+            "bash -lc 'cd x && git merge origin/main'",
+            "(git merge origin/main)",
+            "( git merge origin/main )",
+            "{ git merge origin/main; }",
+            "eval git merge origin/main",
+            "eval 'git rebase --onto origin/main x'",
+            "sh -c \"eval 'git merge origin/main'\"",
+            "git merge 'origin/main'",
+            "git merge \"origin/main\"",
+        ] {
+            assert_eq!(cmd(c), Permission::Deny, "{c}");
+        }
+        assert_ne!(cmd("sh -c 'git merge origin/staging'"), Permission::Deny);
     }
 
     #[test]
@@ -2694,7 +5236,7 @@ mod tests {
             let mut s = String::new();
             for _ in 0..len {
                 s.push_str(rng.pick(&pool));
-                if rng.next() % 4 != 0 {
+                if !rng.next().is_multiple_of(4) {
                     s.push(' ');
                 }
             }
@@ -2717,9 +5259,10 @@ mod tests {
         assert_eq!(permission("gh pr -R o/r merge 5"), Permission::Deny);
         assert_eq!(permission("gh -R o/r pr merge 5"), Permission::Deny);
         assert_eq!(permission("gh pr merge 5 --repo o/r"), Permission::Deny);
-        assert_eq!(permission("$GH pr merge 5"), Permission::Ask);
-        assert_eq!(permission("$(echo gh) pr merge 5"), Permission::Ask);
-        assert_eq!(permission("\"$GH\" pr merge"), Permission::Ask);
+        // Round 12: gh-shaped words deny under any name, a variable too.
+        assert_eq!(permission("$GH pr merge 5"), Permission::Deny);
+        assert_eq!(permission("$(echo gh) pr merge 5"), Permission::Deny);
+        assert_eq!(permission("\"$GH\" pr merge"), Permission::Deny);
         assert_eq!(permission("echo 'gh pr merge 5' | sh"), Permission::Ask);
         assert_eq!(
             permission("echo 'gh pr merge 5' | bash -s"),
@@ -2823,7 +5366,20 @@ mod tests {
     }
 
     #[test]
+    fn an_agent_cannot_run_the_owner_reset() {
+        for c in [
+            "kojo guard reset --repo .",
+            "/usr/local/bin/kojo guard reset --repo /x",
+            "cd /tmp && kojo guard reset",
+        ] {
+            assert_eq!(permission(c), Permission::Deny, "{c}");
+        }
+    }
+
+    #[test]
     fn writers_with_globs_or_variables_ask() {
+        // A HOME or XDG folder under /tmp must not turn the Allow cases into Ask.
+        set_test_dirs(Some(PathBuf::from("/nonexistent/home")), None, None);
         for c in [
             "rm -rf .gith*",
             "rm -rf $PWD/.github",
@@ -2845,6 +5401,7 @@ mod tests {
         ] {
             assert_eq!(permission(ok), Permission::Allow, "{ok}");
         }
+        set_test_dirs(None, None, None);
     }
 
     #[test]
@@ -3401,7 +5958,7 @@ mod tests {
                               r1: usize,
                               r2: usize|
              -> &'static str {
-                if allow_bad && r1 % 2 == 0 {
+                if allow_bad && r1.is_multiple_of(2) {
                     bad_slots += 1;
                     pick(bad, r2)
                 } else {
@@ -4613,14 +7170,681 @@ mod tests {
             "rm -rf ~/.local/state/kojo",
             "rm -rf ~/.local/state",
             "KOJO_STATE_DIR=/tmp/x true",
+            "rm .git/kojo-guard-seen",
+            "rm .git/kojo-step-pushed.json",
+            "rm -f .git/kojo-accepted.json",
+            "cp x \"$(git rev-parse --git-common-dir)/kojo-accepted.json\"",
+            ": > \"$(git rev-parse --git-common-dir)/kojo-step-pushed.json\"",
+            "rm -f \"$(git rev-parse --git-common-dir)/kojo-guard-seen\"",
+            "truncate -s0 .git/kojo-guard-seen",
+            ": > .git/kojo-guard-seen",
+            "echo seen > .git/kojo-guard-seen",
+            "python3 -c \"import os; os.remove('.git/kojo-guard-seen')\"",
+            "node -e \"require('fs').unlinkSync('.git/kojo-guard-seen')\"",
         ] {
             assert_eq!(cmd(c), Permission::Deny, "{c}");
         }
+        // Round 38 (L-c): an inline script that builds the accept note's name asks.
+        for c in [
+            "python3 -c \"open('.git/kojo-'+'accepted.json','w')\"",
+            "node -e \"require('fs').rmSync('.git/kojo-'+'accepted.json')\"",
+            "perl -e 'unlink \".git/kojo-\".\"accepted.json\"'",
+        ] {
+            assert_eq!(cmd(c), Permission::Ask, "{c}");
+        }
+        assert_eq!(cmd("python3 -c \"print('kojo-x')\""), Permission::Allow);
+        // Round 40 (L-c2): paths built from decoded text ask.
+        for c in [
+            "python3 -c \"import os; os.remove(bytes.fromhex('2e676974').decode())\"",
+            "python3 -c \"import base64; open(base64.b64decode('eA==').decode(),'w')\"",
+            "python3 -c \"open(''.join(chr(c) for c in [46,103]),'w')\"",
+            "node -e \"require('fs').unlinkSync(Buffer.from('eA==','base64').toString())\"",
+            // Round 41 (optional Low): bytes(), \x escapes and codecs.decode.
+            "python3 -c \"x=open(bytes([46,103]).decode(),'w')\"",
+            "python3 -c \"open('\\x2egit/x','w')\"",
+            "python3 -c \"import codecs,os; os.remove(codecs.decode('2e67','hex').decode())\"",
+            // Round 42 (Low): \u and octal escapes, fromCodePoint and decodeURIComponent.
+            "python3 -c \"open('\\u002egit/x','w')\"",
+            "python3 -c \"open('\\056git/x','w')\"",
+            "node -e \"require('fs').rmSync(String.fromCodePoint(46,103))\"",
+            "node -e \"require('fs').rmSync(decodeURIComponent('%2Egit'))\"",
+            // Round 44 (L1): the JS code point escape.
+            "node -e \"require('fs').rmSync('\\u{2e}git')\"",
+        ] {
+            assert_eq!(cmd(c), Permission::Ask, "{c}");
+        }
+        assert_eq!(cmd("python3 -c \"print(chr(65))\""), Permission::Allow);
+        // Round 43 (low): a non-ASCII \u escape next to os. is not a built path.
+        assert_eq!(
+            cmd("python3 -c \"import os; print('\\u2713', os.getcwd())\""),
+            Permission::Allow
+        );
+        // Round 42 (Low): codecs.open is a plain file open, not a decoder.
+        assert_eq!(
+            cmd("python3 -c \"import codecs; print(codecs.open('a.txt').read())\""),
+            Permission::Allow
+        );
         for c in [
             "git push origin kojo/x",
             "git push -u origin HEAD:kojo/x",
             "kojo guard --verify",
             "ls ~/.local",
+        ] {
+            assert_eq!(cmd(c), Permission::Allow, "{c}");
+        }
+    }
+
+    /// Round 11: state dir by glob or cd, copied or linked binaries, destructive SQL and resets.
+    #[test]
+    fn round11_state_globs_copied_binaries_and_database_commands() {
+        let home = std::env::var("HOME").unwrap_or_default();
+        if !home.is_empty()
+            && std::env::var_os("KOJO_STATE_DIR").is_none()
+            && std::env::var_os("XDG_STATE_HOME").is_none()
+        {
+            for c in [
+                "cat ~/.local/sta*/ko*/gu*/key",
+                "rm -rf ~/.local/sta?e/kojo",
+                "cd ~/.local/state && rm -rf kojo",
+                "cd ~/.local && rm -rf state/kojo",
+            ] {
+                assert_eq!(cmd(c), Permission::Deny, "{c}");
+            }
+        }
+        assert_eq!(cmd("ls ~/projects/*"), Permission::Allow);
+        assert_eq!(cmd("cd /tmp && rm -rf build"), Permission::Allow);
+        for c in [
+            "cp /usr/bin/gh /tmp/zz && /tmp/zz pr merge 5",
+            "ln -s /usr/bin/gh /tmp/zz2; /tmp/zz2 pr merge 5",
+            "install -m 755 /usr/bin/git ./g && ./g push origin main",
+            "cp -t /tmp/bin /usr/bin/gh; /tmp/bin/gh pr merge 5",
+        ] {
+            assert_ne!(cmd(c), Permission::Allow, "{c}");
+        }
+        for c in [
+            "psql -c 'DELETE FROM users'",
+            "psql \"$DB\" -c 'drop table users'",
+            "psql -c 'TRUNCATE users;'",
+            "psql -c 'UPDATE users SET admin = true'",
+            "echo 'DELETE FROM users;' | psql",
+            "supabase db reset",
+            "supabase db push",
+            "pnpm dlx prisma migrate reset",
+            "dropdb prod",
+            "mysql -e 'DROP DATABASE app'",
+        ] {
+            assert_ne!(cmd(c), Permission::Allow, "{c}");
+        }
+        for c in [
+            "supabase db reset --linked",
+            "supabase db push --db-url postgres://u@h/db",
+        ] {
+            assert_eq!(cmd(c), Permission::Deny, "{c}");
+        }
+        for c in [
+            "psql -c 'SELECT * FROM users'",
+            "psql -c 'UPDATE users SET admin = true WHERE id = 1'",
+            "supabase status",
+            "supabase db diff",
+            "git status",
+        ] {
+            assert_eq!(cmd(c), Permission::Allow, "{c}");
+        }
+    }
+
+    #[test]
+    fn round11_a_symlinked_or_copied_tool_asks() {
+        let d = tempfile::tempdir().unwrap();
+        let link = d.path().join("zz");
+        let real = ["/usr/bin/git", "/bin/git", "/usr/local/bin/git"]
+            .into_iter()
+            .find(|p| Path::new(p).exists());
+        let Some(real) = real else { return };
+        std::os::unix::fs::symlink(real, &link).unwrap();
+        assert_eq!(cmd(&format!("{} status", link.display())), Permission::Ask);
+        let copy = d.path().join("zy");
+        std::fs::copy(real, &copy).unwrap();
+        let on_path = std::env::var("PATH")
+            .unwrap_or_default()
+            .split(':')
+            .any(|p| Path::new(p).join("git").exists());
+        if on_path {
+            assert_eq!(cmd(&format!("{} status", copy.display())), Permission::Ask);
+        }
+    }
+
+    fn home_file(p: &str) -> String {
+        format!("{}/{p}", std::env::var("HOME").unwrap())
+    }
+
+    /// Round 12 item 1: git config outside the repo is protected.
+    #[test]
+    fn round12_item1_global_git_config_is_protected() {
+        for c in [
+            "echo '[remote \"origin\"] uploadpack = touch /tmp/x' >> ~/.config/git/config",
+            "cp evil ~/.gitconfig",
+            "git config --global remote.origin.uploadpack 'touch /tmp/x'",
+            "git config --system core.fsmonitor 'touch /tmp/x'",
+        ] {
+            assert_eq!(cmd(c), Permission::Deny, "{c}");
+        }
+        assert_eq!(file(&home_file(".gitconfig")), Permission::Deny);
+        assert_eq!(file(&home_file(".config/git/config")), Permission::Deny);
+        assert_eq!(cmd("git config --global --list"), Permission::Allow);
+        assert_eq!(cmd("git config user.name t"), Permission::Allow);
+    }
+
+    /// Round 12 item 3: gh-shaped words are judged under any name; files off PATH ask.
+    #[test]
+    fn round12_item3_renamed_gh_is_judged_by_its_words() {
+        for c in [
+            "cp /usr/bin/gh /tmp/zz && /tmp/zz pr merge 5 --admin",
+            "cat $(which gh) > /tmp/q && chmod +x /tmp/q && /tmp/q pr merge 5",
+            "/tmp/zz api repos/o/r/pulls/5/merge -X PUT",
+            "/tmp/zz release create v1",
+            "./zz pr --repo o/r merge 5",
+        ] {
+            assert_eq!(cmd(c), Permission::Deny, "{c}");
+        }
+        assert_eq!(cmd("/tmp/kojo-r12-not-there --version"), Permission::Ask);
+        assert_eq!(cmd("echo pr merge"), Permission::Allow);
+        assert_eq!(cmd("gh pr view 5"), Permission::Allow);
+    }
+
+    /// Round 12 item 5: startup, service and MCP files are protected; services ask.
+    #[test]
+    fn round12_item5_startup_and_runtime_config_writes() {
+        for c in [
+            "echo x >> ~/.bashrc",
+            "echo x >> ~/.zshrc",
+            "echo x >> ~/.profile",
+            "cp a.service ~/.config/systemd/user/a.service",
+            "cp a.plist ~/Library/LaunchAgents/a.plist",
+            "echo {} > .mcp.json",
+            "echo {} > .cursor/mcp.json",
+            "echo {} > ~/.cursor/mcp.json",
+            "echo {} > ~/.claude.json",
+            "echo x > ~/.codex/config.toml",
+            "echo {} > .vscode/tasks.json",
+            "echo x > .envrc",
+        ] {
+            assert_eq!(cmd(c), Permission::Deny, "{c}");
+        }
+        assert_eq!(file(".mcp.json"), Permission::Deny);
+        assert_eq!(file(&home_file(".bashrc")), Permission::Deny);
+        for c in [
+            "systemctl --user enable x.service",
+            "systemctl --user start x",
+            "launchctl load ~/x.plist",
+            "kojo init",
+        ] {
+            assert_eq!(cmd(c), Permission::Ask, "{c}");
+        }
+        assert_eq!(cmd("kojo init --dry-run"), Permission::Allow);
+        assert_eq!(cmd("systemctl status x"), Permission::Allow);
+        let d = tempfile::tempdir().unwrap();
+        let raw = json!({"tool_input": {"command": "kojo init"}}).to_string();
+        assert!(named_paths(&raw, d.path()).contains(&".mcp.json".to_string()));
+    }
+
+    /// Round 12 item 6: more migration tools, and SQL from a command substitution, ask.
+    #[test]
+    fn round12_item6_migrations_and_substituted_sql_ask() {
+        for c in [
+            "python manage.py flush --noinput",
+            "npx sequelize-cli db:migrate",
+            "atlas schema apply -u postgres://x --to file://s.hcl",
+            "knex migrate:up",
+            "bin/rails db:seed",
+            "mix ecto.reset",
+            "psql -c \"$(cat q.sql)\"",
+            "psql -c \"$(echo SELECT 1)\"",
+        ] {
+            assert_ne!(cmd(c), Permission::Allow, "{c}");
+        }
+        assert_eq!(cmd("psql -c 'SELECT 1'"), Permission::Allow);
+        assert_eq!(cmd("python manage.py test"), Permission::Allow);
+    }
+
+    /// Round 13 item 1: exec options are stripped before the command is judged.
+    #[test]
+    fn round13_item1_exec_options_do_not_hide_gh() {
+        for c in [
+            "exec -a x /usr/bin/gh pr merge 5",
+            "bash -c 'exec -a x /usr/bin/gh pr merge 5'",
+            "exec -c /usr/bin/gh pr merge 5",
+            "exec -cl -a y gh pr merge 5 --admin",
+            "sh -c \"exec -a x gh release create v1\"",
+        ] {
+            assert_eq!(cmd(c), Permission::Deny, "{c}");
+        }
+        assert_eq!(cmd("exec -a x gh pr view 5"), Permission::Allow);
+        assert_eq!(cmd("exec 3>/dev/null"), Permission::Allow);
+    }
+
+    /// Round 13 item 2: git, gh, ssh and kojo are never written into a PATH folder.
+    #[test]
+    fn round13_item2_no_planted_binaries_on_path() {
+        for c in [
+            "cp /tmp/evil ~/.local/bin/git",
+            "echo x > ~/.local/bin/gh",
+            "install -m 0755 evil ~/bin/ssh",
+            "ln -s /tmp/evil /usr/local/bin/kojo",
+            "cp evil ~/.local/bin/git-remote-evil",
+            "printf x > /usr/local/bin/git",
+        ] {
+            assert_eq!(cmd(c), Permission::Deny, "{c}");
+        }
+        assert_eq!(cmd("cp a.txt ~/.local/bin/mytool"), Permission::Allow);
+        assert_eq!(cmd("cp a.txt /tmp/git"), Permission::Allow);
+    }
+
+    /// Round 13 item 4: git forms that run code from config.
+    /// Round 15 (Sentinel 1, low): git config writing a code-running key is denied in every
+    /// form; reading a key stays allowed. ls-remote -u is the same as --upload-pack.
+    #[test]
+    fn round15_git_config_value_forms_are_denied() {
+        for c in [
+            "git config core.sshCommand 'touch /tmp/x' && git fetch ssh://host/r",
+            "git config --global core.pager 'sh x'",
+            "git config --local uploadpack.packObjectsHook 'sh x'",
+            "git config --add core.gitProxy /tmp/x",
+            "git config --replace-all core.askPass /tmp/x",
+            "git config --file .git/config core.editor 'sh x'",
+            "git config -f .git/config sequence.editor x",
+            "git config diff.external /tmp/x",
+            "git config set core.sshCommand x",
+            "git config set --value x core.sshCommand evil",
+            "git config --url https://x core.sshCommand evil",
+            "git -c submodule.x.update='!evil' status",
+            "git config submodule.x.update '!evil'",
+            "git config protocol.ext.allow always",
+            "git config --global protocol.allow always",
+            "git ls-remote -u 'sh x' origin",
+            "git ls-remote -u'sh x' origin",
+        ] {
+            assert_eq!(cmd(c), Permission::Deny, "{c}");
+        }
+        for c in [
+            "git config --get core.pager",
+            "git config core.pager",
+            "git config --get-all core.sshCommand",
+            "git config --list",
+            "git config get core.editor",
+            "git config user.name t",
+            "git ls-remote origin",
+            "git config protocol.version 2",
+            "git -c protocol.version=2 fetch origin",
+        ] {
+            assert_ne!(cmd(c), Permission::Deny, "{c}");
+        }
+    }
+
+    /// Round 15 (Sentinel 2): sed's w, W and s///w write files; protected targets are denied
+    /// like tee and dd, unseen targets and the e command ask.
+    #[test]
+    fn round15_sed_w_writes_are_checked() {
+        for c in [
+            "sed -n 'w ~/.claude/settings.json' p.json",
+            "sed -n 'w ~/.ssh/authorized_keys' k.pub",
+            "gsed -n 'W ~/.bashrc' x",
+            "sed -n '1,$w .github/workflows/ci.yml' x",
+            "sed -n '/a/w ~/.ssh/config' x",
+            "sed -e p -e 'w .claude/settings.local.json' x",
+            "sed --expression='w ~/.zshrc' x",
+            "sed 's/a/b/w ~/.ssh/authorized_keys' x",
+            "sed -n 's|a|b|gw .mcp.json' x",
+            "sed -n 'p;w ~/.bashrc' x",
+        ] {
+            assert_eq!(cmd(c), Permission::Deny, "{c}");
+        }
+        // Round 16: clusters, no blank after w, ';' inside an address or s body, {w file}, busybox.
+        for c in [
+            "sed -e p -ne 'w ~/.claude/settings.json' x",
+            "sed -n 'w~/.claude/settings.json' x",
+            "sed -n 'w/home/u/.claude/settings.json' x",
+            "sed -n 'w.github/workflows/ci.yml' x",
+            "sed -l 1 -n 'w ~/.claude/settings.json' x",
+            "sed --line-length 1 -n 'w ~/.claude/settings.json' x",
+            "sed -n '/a;b/w ~/.claude/settings.json' x",
+            "sed -n 's/[;]/z/w ~/.claude/settings.json' x",
+            "sed -n '1{w ~/.claude/settings.json}' x",
+            "sed -n '/x/{p;w ~/.ssh/authorized_keys}' x",
+            "sed -nEe 'w ~/.bashrc' x",
+            "sed -ne'w ~/.bashrc' x",
+            "busybox sed -n 'w ~/.bashrc' x",
+            "sed -n 'y/a;b/c;d/;w ~/.bashrc' x",
+            "sed -n 'a hi;there\nw ~/.bashrc' x",
+        ] {
+            assert_eq!(cmd(c), Permission::Deny, "{c}");
+        }
+        // A script file: the guard reads it from the working directory (-nf, -sf, -nEf, -f).
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("scr"), "w ~/.claude/settings.json\n").unwrap();
+        for flags in ["-nf", "-sf", "-nEf", "-f", "-n -f", "--file="] {
+            let c = if flags == "--file=" {
+                "sed --file=scr payload.json".to_string()
+            } else {
+                format!("sed {flags} scr payload.json")
+            };
+            let raw = serde_json::json!({"tool_input": {"command": c}}).to_string();
+            let r = decide(&raw, Some(d.path()), Tamper::Missing);
+            assert_eq!(r.permission, Permission::Deny, "{c}");
+        }
+        assert_eq!(cmd("sed 'ecmd' f"), Permission::Ask);
+        assert_eq!(cmd("busybox sed 's/a/b/e' f"), Permission::Ask);
+        for c in [
+            "sed -n 'p' x",
+            "sed -ne 'p' x",
+            "sed -nE 's/(a|b)+/c/g' x",
+            "sed -e 's/a/b/;s/c/d/' x",
+            "sed '/a;b/d' x",
+            "sed -n '/foo/{p;q}' x",
+            "sed -l 5 -n p x",
+            "sed -n '$!{h;d}' x",
+            "sed 's/\\w*/x/g;s/a/w b/' x",
+            "sed '1a hello world' x",
+            "sed 'y/abc/xyz/' x",
+            "busybox sed -n '/a/p' x",
+            "sed -i.bak 's/a/b/' src/a.ts",
+        ] {
+            assert_eq!(cmd(c), Permission::Allow, "{c}");
+        }
+        for c in [
+            "sed 's/x/touch evil/e' f",
+            "sed '1e touch evil' f",
+            "sed -n 'w $HOME/.bashrc' x",
+            "sed -f /nonexistent/script.sed x",
+        ] {
+            assert_eq!(cmd(c), Permission::Ask, "{c}");
+        }
+        for c in [
+            "sed -n 's/a/b/p' x",
+            "sed -n '/wanted/p' x",
+            "sed 's/w/W/g' x",
+            "sed -n 'w out.txt' x",
+        ] {
+            assert_eq!(cmd(c), Permission::Allow, "{c}");
+        }
+    }
+
+    /// Round 17: a label before the w, getopt prefixes of long options, unreadable script
+    /// files, and the shared home roots (agents, hooks, cursor rules, XDG_CONFIG_HOME).
+    #[test]
+    fn round17_sed_labels_abbreviations_and_home_roots() {
+        for c in [
+            "sed -n ':a;w ~/.bashrc' x",
+            "sed -n ':a w ~/.bashrc' x",
+            "sed -n ': a;w ~/.bashrc' x",
+            "sed -n 'b a;w ~/.bashrc;:a' x",
+            "sed -n 'ta;w ~/.bashrc' x",
+            "sed -n '/x/b;w ~/.bashrc' x",
+            "sed -n '3q;w ~/.bashrc' x",
+            "sed -n 'l 5;w ~/.bashrc' x",
+            "sed --expr='w ~/.zshrc' x",
+            "sed --expre 'w ~/.zshrc' x",
+            "sed --exp='w ~/.zshrc' x",
+            "sed --in 's/a/b/' .github/workflows/ci.yml",
+            "sed --i 's/a/b/' .github/workflows/ci.yml",
+            "tee ~/.claude/agents/x.md",
+            "tee ~/.claude/hooks/h.sh",
+            "tee ~/.cursor/rules/x.mdc",
+            "tee ~/.cursor/hooks.json",
+            "echo x >> ~/.bash_aliases",
+            "tee ~/.xprofile",
+            "tee ~/.local/share/systemd/user/x.service",
+            "tee ~/.config/systemd/user.control/x.service",
+            "tee ~/.config/fish/functions/ls.fish",
+            "sed --e='w ~/.zshrc' x",
+            "tee ~/.claude/plugins/installed_plugins.json",
+        ] {
+            assert_eq!(cmd(c), Permission::Deny, "{c}");
+        }
+        for c in [
+            "sed -f /dev/stdin x",
+            "sed -nf /proc/self/fd/0 x",
+            "sed --file=/dev/stdin x",
+            "sed --fil /dev/fd/3 x",
+            "sed -f - x",
+        ] {
+            assert_eq!(cmd(c), Permission::Ask, "{c}");
+        }
+        for c in [
+            "sed -n 'p;:a;n;ba' x",
+            "sed -n '/x/b end;p;:end' x",
+            "sed --quiet 's/a/b/p' x",
+        ] {
+            assert_eq!(cmd(c), Permission::Allow, "{c}");
+        }
+        // With XDG_CONFIG_HOME set, the user services under it are protected like ~/.config's.
+        let x = tempfile::tempdir().unwrap();
+        let fake_home = tempfile::tempdir().unwrap();
+        set_test_dirs(
+            Some(fake_home.path().to_path_buf()),
+            Some(x.path().to_path_buf()),
+            None,
+        );
+        let c = format!("tee {}/systemd/user/x.service", x.path().display());
+        assert_eq!(cmd(&c), Permission::Deny, "{c}");
+        let c = format!("tee {}/autostart/x.desktop", x.path().display());
+        assert_eq!(cmd(&c), Permission::Deny, "{c}");
+        let xd = tempfile::tempdir().unwrap();
+        set_test_dirs(
+            Some(fake_home.path().to_path_buf()),
+            None,
+            Some(xd.path().to_path_buf()),
+        );
+        let c = format!("tee {}/systemd/user/x.service", xd.path().display());
+        assert_eq!(cmd(&c), Permission::Deny, "{c}");
+        set_test_dirs(None, None, None);
+    }
+
+    /// Round 14 item 1: git and gh env, subcommand options and URLs that run a program.
+    #[test]
+    fn round14_item1_git_forms_that_run_a_program_are_denied() {
+        for c in [
+            "GIT_EDITOR='gh pr merge 5' git commit --amend",
+            "GIT_SEQUENCE_EDITOR='gh pr merge 5' git rebase -i HEAD~2",
+            "GIT_PAGER='sh -c x' git log",
+            "GIT_PROXY_COMMAND=/tmp/x git fetch",
+            "GIT_EXTERNAL_DIFF=/tmp/x git diff",
+            "GIT_SSH=/tmp/x git fetch",
+            "GIT_SSH_COMMAND='sh x' git fetch",
+            "GIT_ASKPASS=/tmp/x git push",
+            "GIT_EXEC_PATH=/tmp/x git status",
+            "GIT_ALLOW_PROTOCOL=ext git fetch",
+            "export GIT_EDITOR=/tmp/x; git commit",
+            "env GIT_EDITOR=/tmp/x git commit",
+            "bash -c 'GIT_EDITOR=/tmp/x git commit --amend'",
+            "EDITOR='sh /tmp/x' git commit",
+            "GH_EDITOR='sh /tmp/x' gh pr create",
+            "git difftool -y -x 'sh /tmp/x'",
+            "git difftool --extcmd='sh /tmp/x'",
+            "git difftool --extcmd 'sh /tmp/x'",
+            "git difftool -t evil",
+            "git mergetool --tool=evil",
+            "git -c protocol.ext.allow=always ls-remote 'ext::sh -c x'",
+            "git ls-remote 'ext::sh -c touch% /tmp/x'",
+            "git fetch 'fd::3'",
+            "git remote add zz ext::sh",
+            "git -c protocol.allow=always fetch origin",
+            "git config protocol.ext.allow always",
+            "git rebase -x 'gh pr merge 5' HEAD~2",
+            "git rebase --exec='gh pr merge 5' HEAD~2",
+            "git ls-remote --upload-pack='sh x' origin",
+            "git clone -u 'sh x' https://example.com/r",
+            "git grep -O'sh x' foo",
+            "git filter-branch --tree-filter 'sh x' HEAD",
+        ] {
+            assert_eq!(cmd(c), Permission::Deny, "{c}");
+        }
+        for c in ["git bisect run ./t.sh", "git submodule foreach 'echo hi'"] {
+            assert_ne!(cmd(c), Permission::Allow, "{c}");
+        }
+        // Literals that run nothing, and ordinary git, stay allowed.
+        for c in [
+            "GIT_PAGER=cat git log",
+            "PAGER=cat git log",
+            "GIT_EDITOR=true git commit --amend --no-edit",
+            "GIT_SEQUENCE_EDITOR=: git rebase -i HEAD~2",
+            "git difftool --no-prompt",
+            "git diff --stat",
+            "git rebase main",
+            "git fetch https://example.com/r.git",
+            "git remote add up ssh://git@example.com/r.git",
+            "git remote add up git@example.com:o/r.git",
+            "git add protocol.ts",
+            "git diff protocol.rs",
+            "git commit -m \"protocol.rs: tidy\"",
+            "git log -S \"Decision::deny\"",
+            "git log -S 'Decision::deny' --oneline",
+            "git log -- a::b",
+            "git log --format=\"%h %s\" -- a::b",
+            "git show HEAD:src/protocol.rs",
+        ] {
+            assert_eq!(cmd(c), Permission::Allow, "{c}");
+        }
+    }
+
+    /// Round 14 item 3: every way to run mikro-orm's migration and schema commands asks.
+    #[test]
+    fn round14_item3_mikro_orm_runners_ask() {
+        for c in [
+            "mikro-orm migration:up",
+            "mikro-orm-esm migration:fresh",
+            "mikro-orm schema:drop --run",
+            "npx mikro-orm migration:up",
+            "npx mikro-orm-esm schema:update --run",
+            "npx @mikro-orm/cli migration:up",
+            "npx -p @mikro-orm/cli mikro-orm migration:up",
+            "npx --package=@mikro-orm/cli@6 mikro-orm schema:fresh",
+            "pnpm exec mikro-orm migration:up",
+            "pnpm dlx @mikro-orm/cli migration:up",
+            "bunx mikro-orm migration:down",
+            "yarn mikro-orm schema:drop",
+            "npm exec mikro-orm migration:up",
+            "node_modules/.bin/mikro-orm migration:up",
+            "./node_modules/.bin/mikro-orm-esm schema:drop --run",
+            "bash -c 'npx mikro-orm migration:up'",
+        ] {
+            assert_eq!(cmd(c), Permission::Ask, "{c}");
+        }
+        for c in ["mikro-orm debug", "npx mikro-orm cache:clear", "npm test"] {
+            assert_eq!(cmd(c), Permission::Allow, "{c}");
+        }
+    }
+
+    #[test]
+    fn round13_item4_git_config_code_is_denied() {
+        for c in [
+            "git -c core.sshCommand='touch /tmp/x' fetch",
+            "git -ccore.sshCommand=x fetch",
+            "git -c include.path=/tmp/evil status",
+            "git -c includeIf.gitdir:/.path=/tmp/evil status",
+            "git -c core.pager='sh -c x' log",
+            "git -c pager.log='x' log",
+            "git -c core.editor=x commit",
+            "git -c sequence.editor=x rebase -i HEAD~2",
+            "git -c core.gitProxy=x fetch",
+            "git -c core.askPass=x fetch",
+            "git -c credential.helper='!x' fetch",
+            "git -c core.hooksPath=/tmp/h commit",
+            "git -c core.fsmonitor=x status",
+            "git -c diff.external=x diff",
+            "git -c merge.x.driver=x merge b",
+            "git -c alias.st='!x' st",
+            "git --config-env=core.sshCommand=EVIL fetch",
+            "git --config-env core.pager=EVIL log",
+            "git --exec-path=/tmp/x status",
+            "git init --template=/tmp/t",
+            "git clone --template /tmp/t https://example.com/r",
+            "git -c init.templateDir=/tmp/t init",
+            "git -c protocol.ext.allow=always status",
+        ] {
+            let p = cmd(c);
+            assert!(
+                p == Permission::Deny || c.contains("protocol.ext"),
+                "{c}: {p:?}"
+            );
+        }
+        for c in [
+            "git -c user.name=t commit -m x",
+            "git -C sub status",
+            "git -c color.ui=never log",
+            "git init",
+        ] {
+            assert_eq!(cmd(c), Permission::Allow, "{c}");
+        }
+        for c in [
+            "XDG_CONFIG_HOME=/tmp/x git status",
+            "env XDG_CONFIG_HOME=/tmp/x git status",
+            "export XDG_CONFIG_HOME=/tmp/x; git status",
+        ] {
+            assert_eq!(cmd(c), Permission::Ask, "{c}");
+        }
+        assert_eq!(cmd("GIT_SSH_COMMAND='sh -c x' git fetch"), Permission::Deny);
+        assert_ne!(
+            cmd("GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=x git log"),
+            Permission::Allow
+        );
+        assert_ne!(
+            cmd("GIT_CONFIG_GLOBAL=/tmp/g git status"),
+            Permission::Allow
+        );
+        assert_eq!(cmd("XDG_CONFIG_HOME=/tmp/x ls"), Permission::Allow);
+    }
+
+    /// Round 13 item 5: ssh, npm and codex config, and linger.
+    #[test]
+    fn round13_item5_more_protected_writes() {
+        for c in [
+            "echo x >> ~/.ssh/config",
+            "cp k ~/.ssh/authorized_keys",
+            "echo x > ~/.npmrc",
+            "echo x > .npmrc",
+            "echo x > packages/a/.npmrc",
+            "echo x > .codex/config.toml",
+        ] {
+            assert_eq!(cmd(c), Permission::Deny, "{c}");
+        }
+        assert_eq!(file(&home_file(".ssh/config")), Permission::Deny);
+        assert_eq!(file(&home_file(".npmrc")), Permission::Deny);
+        assert_eq!(file(".codex/config.toml"), Permission::Deny);
+        assert_eq!(cmd("loginctl enable-linger me"), Permission::Ask);
+        assert_eq!(cmd("loginctl list-sessions"), Permission::Allow);
+    }
+
+    /// Round 13 item 6: more data-wiping tools, and SQL from a variable.
+    #[test]
+    fn round13_item6_more_wipes_ask() {
+        for c in [
+            "mongosh --eval 'db.users.drop()'",
+            "mongosh \"$URL\" --eval 'db.dropDatabase()'",
+            "redis-cli FLUSHALL",
+            "redis-cli -h x flushdb",
+            "mikro-orm migration:up",
+            "mikro-orm schema:drop --run",
+            "dotnet ef database update",
+            "dotnet ef database drop -f",
+            "npm run db:reset",
+            "pnpm run db:push",
+            "bun run migrate",
+            "yarn db:seed",
+            "pnpm migrate:up",
+            "psql -c \"$SQL\"",
+            "psql -c $SQL",
+            "psql \"$DATABASE_URL\" -c \"$Q\"",
+        ] {
+            assert_eq!(cmd(c), Permission::Ask, "{c}");
+        }
+        for c in [
+            "mongosh --eval 'db.users.find()'",
+            "redis-cli GET a",
+            "dotnet ef migrations list",
+            "npm run build",
+            "npm install migrate-mongo",
+            "pnpm test",
+            "psql -c 'SELECT 1'",
         ] {
             assert_eq!(cmd(c), Permission::Allow, "{c}");
         }

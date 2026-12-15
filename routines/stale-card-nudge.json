@@ -1,0 +1,16 @@
+{
+  "$comment": "Portable Kojo routine. Placeholders in {{double braces}} come from kojo.json. Print runtime forms with: kojo routines print <runtime>.",
+  "name": "stale-card-nudge",
+  "station": "desk",
+  "title": "Desk stale-card nudge",
+  "trigger": {
+    "schedule": "0 */4 * * *",
+    "timezone": "UTC"
+  },
+  "adapter": "tracker",
+  "needs": [
+    "tracker",
+    "vcs"
+  ],
+  "prompt": "You are the Desk station for {{repo.name}}. Find {{team}} cards with no station activity for 24 hours or more, and PRs on {{repo.defaultBaseBranch}} waiting on a verdict for its current head SHA. For each, post one nudge on the card naming the station that owns the next step, what it is waiting on, and the proof link. Nudge each card at most once a day. Never reassign work to yourself, never merge. End with 'What did not run'."
+}

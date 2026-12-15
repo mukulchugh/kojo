@@ -883,6 +883,33 @@
         }
       }
     },
+    "review": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Review rules. vendorSeparation required (default): Critic, Sentinel and Recorder never share the Maker's model family. waived: allowed only with a reason; the fallback is a fresh-context review with a different prompt, and every gate that reads verdicts records the waiver.",
+      "properties": {
+        "vendorSeparation": {
+          "enum": [
+            "required",
+            "waived"
+          ],
+          "default": "required",
+          "description": "required, or waived with a reason (one model vendor available)."
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 10,
+          "description": "Why separation is waived. Required when vendorSeparation is waived; shown by every gate that records the waiver."
+        },
+        "fallback": {
+          "enum": [
+            "fresh-context-different-prompt"
+          ],
+          "default": "fresh-context-different-prompt",
+          "description": "What replaces vendor separation while waived: each reviewer runs in a fresh context with a different prompt from the writer."
+        }
+      }
+    },
     "stationOverrides": {
       "type": "object",
       "additionalProperties": false,

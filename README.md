@@ -47,6 +47,7 @@ Or in Claude Code, from the marketplace: `/plugin marketplace add <owner>/kojo`,
 - **Reset checks first:** a link or folder at `.git/kojo-guard-seen` stops `kojo guard reset` before anything changes and prints `FIX: rm '<path>'`.
 - **Marker binding:** each record holds the hash of the marker's lasting lines (`seen`, `used`). Since round 27 the marker names the record file it was written beside (its inode and change time), not its own. An older record or marker put back (a copy, a rename back, a saved hard link) is refused. Someone who forges both with the readable key is the documented limit.
 - **Whole-state rollback (limit):** a job that saves the state folder, `.git/kojo-guard-seen` and `.git/kojo-step-pushed.json` before a step and puts all three back after it cannot be detected by the guard. So `--accept-staging` marks every protected commit on origin staging past the reviewed base "cannot prove an agent did not push this", and the owner names each one after reviewing it with `--accept-commit <sha>` (repeat it per commit). A rollback-proof store is future work.
+- **Hooks from a host process (limit):** the guard takes the nearest non-shell process above the hook as the agent. When hooks run straight from a long-lived host process (a box exec daemon) instead of an agent CLI, that process counts as the agent, and `kojo guard reset` is refused while it lives. Run hooks through the agent CLI or a short-lived wrapper. The guard does not tell a shared host from an agent that runs reset under itself, so it fails closed.
 - **Folder links:** a file under your own folder link is resolved once, and refused when the link now leads somewhere else.
 - **Doctor:** `kojo doctor` warns `guard not started` in a wired repo with no record (FIX: `kojo guard reset --repo .`).
 
@@ -245,3 +246,8 @@ Desk -> Spec -> Maker -> Critic (+ Sentinel on flags) -> Witness -> Merge packet
 - **Leftover jobs (N223F).** Reset and accept are refused while a process an earlier step left running is alive, or when the reset runs under one.
 - **Unrelated processes (U2).** A watched process refuses a reset only when its folder, an open file or a variable ties it to this repo or its git folder; the next step still asks about the rest.
 - **Lock test (N194).** The parallel test now rewrites the marker and the shared list too, with two readers at once, and fails on any deny.
+
+## Round 39 changes
+
+- **Merges (N238).** A merge's protected paths are read against every parent (`diff-tree -m`), so a merge whose other parent is an old commit that brings back a deleted workflow is listed and must be named.
+- **Tree check (N238).** Accept also compares the reviewed base with origin staging over protected paths. Each differing path must be covered by a named commit, or the owner names origin staging itself (`--accept-commit <staging sha>`) after reviewing its whole tree. Accept never returns an empty list while staging differs.

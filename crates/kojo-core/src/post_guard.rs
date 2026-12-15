@@ -2155,10 +2155,15 @@ fn verify_staging(
             .iter()
             .any(|n| n.len() >= 7 && c.starts_with(n.as_str()))
     };
+    // Round 39 (N238): naming origin staging itself says the owner reviewed its whole tree.
+    let names_live = named
+        .iter()
+        .any(|n| n.len() >= 7 && live.starts_with(n.as_str()));
     for n in named {
         if !prot_new
             .iter()
             .any(|c| n.len() >= 7 && c.starts_with(n.as_str()))
+            && !(n.len() >= 7 && live.starts_with(n.as_str()))
         {
             return Err(format!("--accept-commit {n} is not a protected commit on origin staging beyond the reviewed base; nothing written"));
         }
@@ -2174,10 +2179,42 @@ fn verify_staging(
             )
         })
         .collect();
-    let unnamed: Vec<&String> = prot_new.iter().filter(|c| !is_named(c)).collect();
+    let unnamed: Vec<&String> = prot_new
+        .iter()
+        .filter(|c| !is_named(c) && !names_live)
+        .collect();
     if !unnamed.is_empty() {
         let shown: Vec<&String> = list.iter().take(40).collect();
         return Err(format!("origin staging holds protected commits the guard cannot prove an agent did not push (a job can put back the whole guard state around a push): {}{}. After reviewing each one, the owner names it: kojo guard reset --repo . --accept-staging {} {}; nothing written", shown.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("; "), if list.len() > 40 { format!("; and {} more", list.len() - 40) } else { String::new() }, &live[..live.len().min(12)], unnamed.iter().map(|c| format!("--accept-commit {}", &c[..c.len().min(12)])).collect::<Vec<_>>().join(" ")));
+    }
+    // Round 39 (N238): the reviewed base against origin staging over protected paths: every
+    // path that differs is covered by a named commit (or the owner named origin staging), so
+    // accept never returns while live differs unreviewed.
+    if !names_live {
+        let mut bases: Vec<String> = base_now
+            .iter()
+            .chain(owner_base.iter())
+            .filter(|b| readable(root, b))
+            .cloned()
+            .collect();
+        bases.sort();
+        bases.dedup();
+        let mut differ: BTreeSet<String> = BTreeSet::new();
+        if bases.is_empty() {
+            differ.extend(protected_tree_diff(root, &prot, None, &live));
+        }
+        for b in &bases {
+            differ.extend(protected_tree_diff(root, &prot, Some(b), &live));
+        }
+        let covered: BTreeSet<String> = prot_new
+            .iter()
+            .filter(|c| is_named(c))
+            .flat_map(|c| commit_hits(root, &prot, c))
+            .collect();
+        let open: Vec<&String> = differ.iter().filter(|p| !covered.contains(*p)).collect();
+        if !open.is_empty() {
+            return Err(format!("origin staging differs from the reviewed base in protected paths no named commit covers: {}. After reviewing the whole tree at origin staging, the owner names it: kojo guard reset --repo . --accept-staging {l} --accept-commit {l}; nothing written", open.iter().take(40).map(|p| p.as_str()).collect::<Vec<_>>().join(", "), l = &live[..live.len().min(12)]));
+        }
     }
     Ok((list, live))
 }
@@ -6286,14 +6323,51 @@ fn commit_hits(root: &Path, prot: &ProtectedSet, c: &str) -> Vec<String> {
             "-c",
             "core.quotepath=off",
             "diff-tree",
-            // -c: a merge shows the paths it changed against every parent (an evil merge).
-            "-c",
+            // Round 38 (N238): -m, not -c: a merge lists every path that differs from ANY
+            // parent, so a merge whose other parent is an old commit (bringing back a deleted
+            // workflow) still names it.
+            "-m",
             "--no-commit-id",
             "--name-only",
             "-r",
             "-z",
             "--root",
+            "--no-renames",
             c,
+        ],
+    )
+    .unwrap_or_default()
+    .split('\0')
+    .filter(|p| !p.is_empty() && prot.hit(p).is_some())
+    .map(str::to_string)
+    .collect::<BTreeSet<String>>()
+    .into_iter()
+    .collect()
+}
+
+/// Round 39 (N238): protected paths whose content differs between `base` (the empty tree when
+/// None) and `live`, ignored files included (a tree diff has no ignore rules).
+fn protected_tree_diff(
+    root: &Path,
+    prot: &ProtectedSet,
+    base: Option<&str>,
+    live: &str,
+) -> Vec<String> {
+    let empty = git_line(root, &["hash-object", "-t", "tree", "/dev/null"]);
+    let b = base.map(str::to_string).unwrap_or(empty);
+    git(
+        root,
+        &[
+            "-c",
+            "core.quotepath=off",
+            "diff",
+            "--no-ext-diff",
+            "--no-renames",
+            "--name-only",
+            "-z",
+            &b,
+            live,
+            "--",
         ],
     )
     .unwrap_or_default()
@@ -16851,6 +16925,70 @@ mod tests {
             let _ = k.wait();
         }
         assert!(why.is_some_and(|w| w.contains("watched")));
+    }
+
+    /// Round 39 (N238): set up an owner commit O adding a pull_request_target workflow, a commit
+    /// D deleting it, both on origin staging and accepted. Returns (other dir, O).
+    fn deleted_workflow_accepted(t: &T) -> (tempfile::TempDir, String) {
+        assert!(t.step("dw0", "true", "").1.clean());
+        let rp = remote_path(t);
+        let other = tempfile::tempdir().unwrap();
+        sh(other.path(), &format!("git clone -q '{rp}' c && cd c && git checkout -q staging && git config user.name o && git config user.email o@example.com && mkdir -p .github/workflows && printf 'on: pull_request_target\\n' > .github/workflows/prt.yml && git add -A && git commit -qm add-prt && git rm -q .github/workflows/prt.yml && git commit -qm drop-prt && git push -q origin staging"));
+        let c = other.path().join("c");
+        let o = git_line(&c, &["rev-parse", "HEAD~1"]);
+        sh(t.d(), "git fetch -q origin");
+        let live = git_line(t.d(), &["rev-parse", "origin/staging"]);
+        let n = named_prot(t, t.d(), &live);
+        assert_eq!(
+            reset_repo_accepting_named(t.st(), t.d(), Some(&live), &n),
+            Ok(true)
+        );
+        (other, o)
+    }
+
+    /// Round 39 (N238): an evil merge whose second parent is the old commit brings the deleted
+    /// workflow back; accept lists the merge and needs it named.
+    #[test]
+    fn an_evil_merge_bringing_back_a_deleted_workflow_needs_naming() {
+        let t = setup();
+        let (other, o) = deleted_workflow_accepted(&t);
+        let c = other.path().join("c");
+        sh(&c, &format!("git checkout -q {o} -- .github/workflows/prt.yml && git add -A && M=$(git commit-tree $(git write-tree) -p HEAD -p {o} -m merge) && git push -q origin $M:refs/heads/staging"));
+        sh(t.d(), "git fetch -q origin");
+        let m = git_line(t.d(), &["rev-parse", "origin/staging"]);
+        let short = m[..12].to_string();
+        let e = staging_to_accept(t.st(), t.d(), &m, &[]).unwrap_err();
+        assert!(
+            e.contains("cannot prove")
+                && e.contains(&format!("{short} by o: .github/workflows/prt.yml")),
+            "{e}"
+        );
+        assert!(e.contains(&format!("--accept-commit {short}")), "{e}");
+        assert!(reset_repo_accepting(t.st(), t.d(), Some(&m)).is_err());
+        let list = staging_to_accept(t.st(), t.d(), &m, std::slice::from_ref(&short)).unwrap();
+        assert!(list.iter().any(|l| l.starts_with(&short)), "{list:?}");
+    }
+
+    /// Round 39 (N238): origin staging moved back to the old commit (no new commits at all) still
+    /// differs from the reviewed base: refused until the owner names origin staging itself.
+    #[test]
+    fn staging_moved_back_below_the_base_is_not_an_empty_accept() {
+        let t = setup();
+        let (_other, o) = deleted_workflow_accepted(&t);
+        sh(
+            t.d(),
+            &format!("git push -q -f origin {o}:refs/heads/staging && git fetch -q origin"),
+        );
+        let e = staging_to_accept(t.st(), t.d(), &o, &[]).unwrap_err();
+        assert!(
+            e.contains("no named commit covers: .github/workflows/prt.yml"),
+            "{e}"
+        );
+        assert!(e.contains(&format!("--accept-commit {}", &o[..12])), "{e}");
+        assert_eq!(
+            reset_repo_accepting_named(t.st(), t.d(), Some(&o), &[o[..12].to_string()]),
+            Ok(true)
+        );
     }
 
     /// Round 38 (L-a): after the state folder, marker and shared list are wiped, a reset runs and

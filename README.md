@@ -323,3 +323,9 @@ Or in Claude Code, from the marketplace: `/plugin marketplace add <owner>/kojo`,
 
 - **A command names a flagged commit only after listing it (N248).** Every refusal whose printed command names a commit with control or direction characters first lists each such commit in full (sha, author, protected paths, escaped), never under the 40 cap. Step-deny flags never name one (nor a flagged staging tip, not even as origin staging alone), since the deny does not list it; pasting them prints a refusal that lists it and then a command that clears.
 - **A full command when there is no recorded start.** The `--accept-through` refusal with no guard-start base prints `kojo guard reset --repo . --accept-staging <sha> --accept-commit=<sha>`, which names no flagged commit; accept then lists anything still to name.
+
+### Round 46 changes
+
+- **The boundary never covers a flagged commit (N249).** A protected commit with control, direction or zero-width characters in its author or a protected path is never taken by `--accept-through`: it stays in range, is listed in full (sha, author, protected paths, escaped) and must be named by sha. The printed boundary command names it.
+- **Step denies drop such a boundary.** When a flagged commit sits at or below the suggested boundary, the step-deny flags leave `--accept-through` out (and never carry the flagged sha), so pasting them refuses and lists the commit first.
+- **Lows.** The no-start `--accept-through` refusal and the "differs from the reviewed base" refusal list a flagged staging tip in full before naming it, and the latter puts no flag in the deny for it.

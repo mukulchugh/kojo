@@ -18397,6 +18397,20 @@ mod tests {
         let (_, named, _, _) = printed_reset(or);
         assert!(named.contains(&e12), "{or}");
         assert_eq!(paste_until_clear(&t, &live, or.to_string()), 1);
+        // Everything named but the flagged commit, plus origin staging alone: the command names
+        // it and needs no --accept-wiped-history (nothing else from before the start is open).
+        let e = staging_to_accept(t.st(), t.d(), &live, &[]).unwrap_err();
+        let (_, all, _, _) = printed_reset(&e);
+        let mut named: Vec<String> = all.into_iter().filter(|n| *n != e12).collect();
+        named.push(live[..12].to_string());
+        let e = staging_to_accept_full(t.st(), t.d(), &live, &named, None, false).unwrap_err();
+        assert!(
+            e.contains("terminal control or direction characters"),
+            "{e}"
+        );
+        let (_, again, _, wiped) = printed_reset(&e);
+        assert!(again.contains(&e12) && !wiped, "{e}");
+        assert_eq!(paste_until_clear(&t, &live, e), 1);
         // Tip exception: a flagged tip named by sha is the owner's own review and is listed.
         sh(o, &format!("cd c && echo t > {CI} && git -c user.name=\"$(printf 'tip\\033[2Jx')\" commit -qam t && git push -q origin staging"));
         sh(t.d(), "git fetch -q origin");
@@ -18417,6 +18431,72 @@ mod tests {
         named.sort();
         assert!(staging_to_accept_full(t.st(), t.d(), &tip, &named, None, true).is_ok());
         assert!(reset_repo_accepting_full(t.st(), t.d(), Some(&tip), &named, None, true).is_ok());
+    }
+
+    /// Round 44 (Critic B1): the --accept-through branch keeps named commits in its command,
+    /// the boundary stays in the per-commit command, and over 40 the step-deny flags name the
+    /// flagged commit.
+    #[test]
+    fn the_through_branch_commands_keep_what_was_named_and_clear() {
+        let t = setup();
+        assert!(t.step("tb0", "true", "").1.clean());
+        let rp = remote_path(&t);
+        let other = tempfile::tempdir().unwrap();
+        let o = other.path();
+        sh(o, &format!("git clone -q '{rp}' c && cd c && git checkout -q staging && git config user.name o && git config user.email o@example.com"));
+        let push = |m: &str, n: usize| {
+            sh(o, &format!("cd c && for i in $(seq {n}); do echo {m}$i > {CI} && git commit -qam {m}$i; done && git push -q origin staging"));
+            sh(t.d(), "git fetch -q origin");
+            git_line(t.d(), &["rev-parse", "origin/staging"])
+        };
+        std::fs::remove_dir_all(t.st()).unwrap();
+        std::fs::create_dir_all(t.st()).unwrap();
+        std::fs::remove_file(outside_marker(t.d())).unwrap();
+        let _ = std::fs::remove_file(shared_pushed_file(t.d()));
+        assert_eq!(reset_repo(t.st(), t.d()), Ok(true));
+        let _ = push("a", 2);
+        let _ = t.step("tb1", "true", "");
+        let _ = t.step("tb2", "true", "");
+        let m1 = push("m", 1);
+        let live = push("n", 2);
+        let m12 = m1[..12].to_string();
+        let e = staging_to_accept(t.st(), t.d(), &live, &[]).unwrap_err();
+        let (_, _, through, _) = printed_reset(&e);
+        let w = through.unwrap_or_else(|| panic!("no boundary: {e}"));
+        // Naming one commit: the printed command still names it, and one paste clears.
+        let e = staging_to_accept_full(
+            t.st(),
+            t.d(),
+            &live,
+            std::slice::from_ref(&m12),
+            None,
+            false,
+        )
+        .unwrap_err();
+        let (_, named, _, _) = printed_reset(&e);
+        assert!(named.contains(&m12), "{e}");
+        assert_eq!(paste_until_clear(&t, &live, e), 1);
+        // Giving only the boundary: the per-commit command keeps it, and one paste clears.
+        let e = staging_to_accept_full(t.st(), t.d(), &live, &[], Some(&w), false).unwrap_err();
+        let (_, _, th, _) = printed_reset(&e);
+        assert_eq!(th.as_deref(), Some(w.as_str()), "{e}");
+        assert_eq!(paste_until_clear(&t, &live, e), 1);
+        // Over 40 with a flagged commit: the step-deny flags name it, and pastes clear.
+        sh(o, &format!("cd c && echo eve > {CI} && git -c user.name=\"$(printf 'eve\\033[60Dabc')\" commit -qam eve && git push -q origin staging"));
+        let live = push("p", 45);
+        let eve = git_line(t.d(), &["rev-parse", "origin/staging~45"]);
+        let e12 = eve[..12].to_string();
+        let flags = accept_flags(t.st(), t.d(), &live);
+        assert!(
+            flags.contains(&format!("--accept-commit {e12}")) && flags.contains("--accept-commit="),
+            "{flags}"
+        );
+        let e = staging_to_accept(t.st(), t.d(), &live, &[]).unwrap_err();
+        assert!(
+            e.contains("--accept-through") || e.contains("--accept-commit="),
+            "{e}"
+        );
+        assert!(paste_until_clear(&t, &live, e) <= 2);
     }
 
     /// Round 43 (N247-1): each control and bidi character becomes a visible escape.

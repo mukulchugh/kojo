@@ -1934,15 +1934,7 @@ fn accept_flags(state: &Path, root: &Path, now: &str) -> String {
         // Round 43 (low): the route's flags as verify_staging set them from structured data,
         // never parsed from the refusal text (which holds authors and paths). Never
         // --accept-wiped-history: that is only for the owner who saw the full list.
-        Err(_) => ROUTE_FLAGS.with(|f| {
-            let mut seen = BTreeSet::new();
-            f.borrow()
-                .iter()
-                .filter(|x| seen.insert((*x).clone()))
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(" ")
-        }),
+        Err(_) => ROUTE_FLAGS.with(|f| f.borrow().join(" ")),
     }
 }
 
@@ -2456,7 +2448,6 @@ fn verify_staging(
                 .iter()
                 .map(|c| format!("--accept-commit {}", &c[..c.len().min(12)]))
                 .collect();
-            set_route_flags(flags.clone());
             return Err(format!("{} protected commit{} on origin staging carr{} terminal control or direction characters in the author or a protected path (shown escaped), and such a commit is never taken by naming origin staging alone or by --accept-wiped-history: {}. After reviewing each one, the owner names it: {}; nothing written", ctl.len(), plural(ctl.len()), if ctl.len() == 1 { "ies" } else { "y" }, pre_blind_listing(root, &prot, &ctl), flags.join(" ")));
         }
     }
@@ -2540,14 +2531,6 @@ fn verify_staging(
         "kojo guard reset --repo . --accept-staging {l12} --accept-commit={l12}{wiped_flag}"
     );
     if names_live && !wiped_ok && !pre_open.is_empty() {
-        set_route_flags(if pre_open.len() <= 40 {
-            pre_open
-                .iter()
-                .map(|c| format!("--accept-commit {}", &c[..c.len().min(12)]))
-                .collect()
-        } else {
-            Vec::new()
-        });
         return Err(format!("--accept-commit={l12} names origin staging alone, but protected commits from the wiped or blind start are not named one by one, so they are not taken without --accept-wiped-history.{blind_note} After reviewing them, the owner runs: {whole}; nothing written"));
     }
     if no_base && through_full.is_none() && !unnamed.is_empty() {
@@ -18089,6 +18072,21 @@ mod tests {
         assert!(!flags.contains("0badc0ffee00"), "{flags}");
         assert!(flags.contains(&format!("--accept-commit {e12}")), "{flags}");
         assert!(!flags.contains("--accept-commit="), "{flags}");
+        // The text is safe where it is made, not only where it leaves the module.
+        let raw = verify_staging(t.st(), t.d(), &b, &[], None, false).unwrap_err();
+        assert!(!has_term_ctl(&raw), "{raw}");
+        // A later refusal with no route never repeats the last route's flags.
+        assert!(ROUTE_FLAGS.with(|f| !f.borrow().is_empty()));
+        let bad = verify_staging(
+            t.st(),
+            t.d(),
+            &b,
+            &["0badc0ffee00".to_string()],
+            None,
+            false,
+        );
+        assert!(bad.unwrap_err().contains("is not a protected commit"));
+        assert!(ROUTE_FLAGS.with(|f| f.borrow().is_empty()));
         // Naming origin staging alone, with or without --accept-wiped-history: refused, E shown.
         for wiped in [false, true] {
             let r =
@@ -18123,6 +18121,23 @@ mod tests {
             reset_repo_accepting_full(t.st(), t.d(), Some(&b), &all, None, false),
             Ok(true)
         );
+    }
+
+    /// Round 43 (N247-1): a drift deny (printed by before_in) names a protected path with an
+    /// escape in its name as a visible escape, never as the raw character.
+    #[test]
+    fn a_drift_deny_shows_a_control_character_path_escaped() {
+        let t = setup();
+        assert!(t.step("dd0", "true", "").1.clean());
+        put(t.d(), ".github/workflows/a\u{1b}[2Jb.yml", "x\n");
+        let raw = json!({"tool_use_id": "dd1", "tool_input": {"command": "true"}}).to_string();
+        let (deny, why) = before_in(&raw, t.d(), t.st(), false).expect("denied");
+        assert!(
+            deny && why.contains("protected paths or refs changed"),
+            "{why}"
+        );
+        assert!(!has_term_ctl(&why), "{why:?}");
+        assert!(why.contains("a\\x1b[2Jb.yml"), "{why}");
     }
 
     /// Round 43 (N247-1): each control and bidi character becomes a visible escape.

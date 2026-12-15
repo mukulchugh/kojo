@@ -18001,6 +18001,9 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(last.blind_base, s0);
+        // Round 42 (B1): a commit from before the reset is listed once, in the full note.
+        let e = staging_to_accept(t.st(), t.d(), &live, &[]).unwrap_err();
+        assert_eq!(e.matches(&format!("{} by ", &s0[..12])).count(), 1, "{e}");
         let flags = accept_flags(t.st(), t.d(), &live);
         assert!(
             flags.contains(&format!("--accept-through {}", &t1a[..12])),

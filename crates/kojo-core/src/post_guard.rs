@@ -17484,12 +17484,13 @@ mod tests {
         let (_other, o) = deleted_workflow_accepted(&t);
         let rp = remote_path(&t);
         let other = tempfile::tempdir().unwrap();
-        sh(other.path(), &format!("git clone -q '{rp}' c && cd c && git checkout -q staging && git config user.name o && git config user.email o@example.com && echo one > {CI} && git commit -qam one && mkdir -p .github/workflows && echo two > .github/workflows/two.yml && git add -A && git commit -qm two && git push -q origin staging"));
+        sh(other.path(), &format!("git clone -q '{rp}' c && cd c && git checkout -q staging && git config user.name o && git config user.email o@example.com && echo one > {CI} && git commit -qam one && mkdir -p .github/workflows && echo two > .github/workflows/two.yml && git add -A && git commit -qm two && mkdir -p src && echo s > src/s.rs && git add -A && git commit -qm src && git push -q origin staging"));
         sh(t.d(), "git fetch -q origin");
         let live = git_line(t.d(), &["rev-parse", "origin/staging"]);
-        let older = git_line(t.d(), &["rev-parse", "origin/staging^"]);
+        let two = git_line(t.d(), &["rev-parse", "origin/staging^"]);
+        let one = git_line(t.d(), &["rev-parse", "origin/staging~2"]);
         assert_ne!(o, live);
-        let named = vec![live[..12].to_string(), older[..12].to_string()];
+        let named = vec![two[..12].to_string(), one[..12].to_string()];
         let list = staging_to_accept(t.st(), t.d(), &live, &named).unwrap();
         assert_eq!(list.len(), 2, "{list:?}");
         assert_eq!(

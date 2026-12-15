@@ -55,6 +55,10 @@ enum GuardAction {
             requires = "accept_staging"
         )]
         accept_through: Option<String>,
+        /// After a wiped or blind start, with --accept-commit=<origin staging>: also take the
+        /// protected commits from before that start, which the refusal listed in full. Owner only.
+        #[arg(long = "accept-wiped-history", requires = "accept_staging")]
+        accept_wiped_history: bool,
     },
 }
 
@@ -548,6 +552,7 @@ fn run_guard_reset(
     accept: Option<&str>,
     named: &[String],
     through: Option<&str>,
+    wiped_ok: bool,
 ) -> i32 {
     use std::io::IsTerminal;
     // Round 33 (N160): setsid, nohup and script keep the agent's variables.
@@ -586,7 +591,9 @@ fn run_guard_reset(
         return 1;
     }
     if let Some(sha) = accept {
-        match kojo_core::post_guard::staging_to_accept_through(&state, &root, sha, named, through) {
+        match kojo_core::post_guard::staging_to_accept_full(
+            &state, &root, sha, named, through, wiped_ok,
+        ) {
             Ok(list) if list.is_empty() => {
                 println!("kojo guard reset --accept-staging: origin staging at {sha} holds no protected commits beyond the last recorded base")
             }
@@ -610,8 +617,9 @@ fn run_guard_reset(
             println!("  {p}");
         }
     }
-    match kojo_core::post_guard::reset_repo_accepting_through(&state, &root, accept, named, through)
-    {
+    match kojo_core::post_guard::reset_repo_accepting_full(
+        &state, &root, accept, named, through, wiped_ok,
+    ) {
         Ok(true) => {
             println!("kojo guard reset: cleared (or, in a newly wired repo, started) the guard's record for {}. The next step runs and records the state it finds", root.display());
             0
@@ -1041,6 +1049,7 @@ fn main() {
                     accept_staging,
                     accept_commit,
                     accept_through,
+                    accept_wiped_history,
                 }),
             ..
         } => run_guard_reset(
@@ -1049,6 +1058,7 @@ fn main() {
             accept_staging.as_deref(),
             &accept_commit,
             accept_through.as_deref(),
+            accept_wiped_history,
         ),
         Cmd::Guard {
             verify,

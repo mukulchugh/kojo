@@ -427,7 +427,7 @@ fn decide_inner(raw: &str, repo_root: Option<&Path>, tamper: Tamper) -> Decision
                 (t.contains("kojo-") && t.contains("accepted"))
                     // Round 40 (L-c2): a path built from decoded text (hex, base64, chr codes)
                     // next to a file call.
-                    || (["fromhex", "unhexlify", "b64decode", "base64", "atob(", "chr(", "fromcharcode", "pack(", "bytes(", "\\x", "codecs"]
+                    || (["fromhex", "unhexlify", "b64decode", "base64", "atob(", "chr(", "fromcharcode", "pack(", "bytes(", "\\x", "\\u", "\\0", "codecs.decode", "fromcodepoint", "decodeuri"]
                         .iter()
                         .any(|k| t.contains(k))
                         && ["open(", "remove", "unlink", "rename", "rmsync", "writefile", "rmdir", "truncate", "os.", "fs.", "shutil", "path"]
@@ -7203,10 +7203,20 @@ mod tests {
             "python3 -c \"x=open(bytes([46,103]).decode(),'w')\"",
             "python3 -c \"open('\\x2egit/x','w')\"",
             "python3 -c \"import codecs,os; os.remove(codecs.decode('2e67','hex').decode())\"",
+            // Round 42 (Low): \u and octal escapes, fromCodePoint and decodeURIComponent.
+            "python3 -c \"open('\\u002egit/x','w')\"",
+            "python3 -c \"open('\\056git/x','w')\"",
+            "node -e \"require('fs').rmSync(String.fromCodePoint(46,103))\"",
+            "node -e \"require('fs').rmSync(decodeURIComponent('%2Egit'))\"",
         ] {
             assert_eq!(cmd(c), Permission::Ask, "{c}");
         }
         assert_eq!(cmd("python3 -c \"print(chr(65))\""), Permission::Allow);
+        // Round 42 (Low): codecs.open is a plain file open, not a decoder.
+        assert_eq!(
+            cmd("python3 -c \"import codecs; print(codecs.open('a.txt').read())\""),
+            Permission::Allow
+        );
         for c in [
             "git push origin kojo/x",
             "git push -u origin HEAD:kojo/x",

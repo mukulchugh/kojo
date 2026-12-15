@@ -17687,6 +17687,67 @@ mod tests {
         assert!(staging_to_accept(t.st(), t.d(), &b, std::slice::from_ref(&b12)).is_ok());
     }
 
+    /// Round 41 (N243): after a blind reset the printed accept flags work as printed: commits
+    /// from before the reset each get --accept-commit, the boundary covers only teammate commits
+    /// after it, and the record keeps the staging the reset saw, not the first step's.
+    #[test]
+    fn after_a_blind_reset_the_printed_flags_name_every_commit_from_before_it() {
+        let t = setup();
+        assert!(t.step("bf0", "true", "").1.clean());
+        let rp = remote_path(&t);
+        let other = tempfile::tempdir().unwrap();
+        let o = other.path();
+        let push = |m: &str| {
+            sh(
+                o,
+                &format!(
+                    "cd c && echo {m} > {CI} && git commit -qam {m} && git push -q origin staging"
+                ),
+            );
+            sh(t.d(), "git fetch -q origin");
+            git_line(t.d(), &["rev-parse", "origin/staging"])
+        };
+        sh(o, &format!("git clone -q '{rp}' c && cd c && git checkout -q staging && git config user.name o && git config user.email o@example.com"));
+        let s0 = push("p0");
+        std::fs::remove_dir_all(t.st()).unwrap();
+        std::fs::create_dir_all(t.st()).unwrap();
+        std::fs::remove_file(outside_marker(t.d())).unwrap();
+        let _ = std::fs::remove_file(shared_pushed_file(t.d()));
+        assert_eq!(reset_repo(t.st(), t.d()), Ok(true));
+        let t1a = push("t1a");
+        let _t1b = push("t1b");
+        let _ = t.step("bf1", "true", "");
+        let _ = t.step("bf2", "true", "");
+        let live = push("t2");
+        let last: Snapshot = read_signed(t.st(), &repo_dir(t.st(), t.d()).join("last.json"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(last.blind_base, s0);
+        let flags = accept_flags(t.st(), t.d(), &live);
+        assert!(
+            flags.contains(&format!("--accept-through {}", &t1a[..12])),
+            "{flags}"
+        );
+        assert!(
+            flags.contains(&format!("--accept-commit {}", &s0[..12])),
+            "{flags}"
+        );
+        let w: Vec<&str> = flags.split_whitespace().collect();
+        let mut names = Vec::new();
+        let mut th = String::new();
+        for (i, x) in w.iter().enumerate() {
+            match *x {
+                "--accept-commit" => names.push(w[i + 1].to_string()),
+                "--accept-through" => th = w[i + 1].to_string(),
+                _ => {}
+            }
+        }
+        assert_eq!(
+            reset_repo_accepting_through(t.st(), t.d(), Some(&live), &names, Some(&th)),
+            Ok(true)
+        );
+    }
+
     /// Round 41 (N245): a merge driver planted in the repo's config and attributes never runs when
     /// accept or the after-check reads a clean staging merge (git's own merge runs in a throwaway
     /// git folder).

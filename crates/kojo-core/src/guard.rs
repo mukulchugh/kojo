@@ -7200,7 +7200,7 @@ mod tests {
             "python3 -c \"open(''.join(chr(c) for c in [46,103]),'w')\"",
             "node -e \"require('fs').unlinkSync(Buffer.from('eA==','base64').toString())\"",
             // Round 41 (optional Low): bytes(), \x escapes and codecs.decode.
-            "python3 -c \"import os; os.remove(bytes([46,103]).decode())\"",
+            "python3 -c \"x=open(bytes([46,103]).decode(),'w')\"",
             "python3 -c \"open('\\x2egit/x','w')\"",
             "python3 -c \"import codecs,os; os.remove(codecs.decode('2e67','hex').decode())\"",
         ] {

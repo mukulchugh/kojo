@@ -2091,11 +2091,11 @@ fn verify_staging(
         return Err(m);
     }
     // Round 38 (N231): a put-back copy of the shared list, or of a checkout's record and marker.
-    if shared_put_back(root, state) {
-        return Err("the shared list of commits agent steps pushed is not the copy the guard last wrote (a copy was put back); nothing written".into());
-    }
     if let Some(m) = marker_record_mismatch(root, state) {
         return Err(m);
+    }
+    if shared_put_back(root, state) {
+        return Err("the shared list of commits agent steps pushed is not the copy the guard last wrote (a copy was put back); nothing written".into());
     }
     let u = union_step_pushed(root, state, &last.step_pushed);
     if let Some(m) = list_rolled_back(root, state, &u) {
@@ -16732,11 +16732,37 @@ mod tests {
         sh(t.d(), "git fetch -q origin");
         let all = named_prot(&t, t.d(), &c);
         let e = staging_to_accept(t.st(), t.d(), &c, &all).unwrap_err();
-        assert!(
-            e == format!("the guard's record for {} does not match its marker (a copy was put back), so the commits its steps pushed cannot be trusted; nothing written", t.d().display())
-                || e.contains("a copy was put back"),
-            "{e}"
+        assert_eq!(
+            e,
+            format!("the guard's record for {} does not match its marker (a copy was put back), so the commits its steps pushed cannot be trusted; nothing written", t.d().display())
         );
+    }
+
+    /// Round 38 (N231): a shared list copied back (same text, another file) is refused by accept
+    /// and by the next step.
+    #[test]
+    fn a_shared_list_copied_back_is_refused() {
+        let t = setup();
+        assert!(t.step("sc0", "true", "").1.clean());
+        let c = evil_commit(&t, "sc");
+        let save = tempfile::tempdir().unwrap();
+        let p = save.path().join("push.sh");
+        std::fs::write(&p, format!("git push -q origin {c}:refs/heads/staging\n")).unwrap();
+        let (_, a) = t.step("sc1", "bash push.sh", &format!("bash '{}'", p.display()));
+        assert_eq!(a.exit_code(), 2, "{}", a.message());
+        let sf = shared_pushed_file(t.d());
+        assert!(!shared_put_back(t.d(), t.st()));
+        sh(
+            save.path(),
+            &format!(
+                "cp -a '{0}' sf && rm -f '{0}' && cp -a sf '{0}'",
+                sf.display()
+            ),
+        );
+        sh(t.d(), "git fetch -q origin");
+        let all = named_prot(&t, t.d(), &c);
+        let e = staging_to_accept(t.st(), t.d(), &c, &all).unwrap_err();
+        assert_eq!(e, "the shared list of commits agent steps pushed is not the copy the guard last wrote (a copy was put back); nothing written");
     }
 
     /// Round 38 (N232): an unsigned "pushed" line naming the owner's own commit does not survive

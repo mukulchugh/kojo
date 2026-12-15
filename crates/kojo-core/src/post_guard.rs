@@ -17430,7 +17430,7 @@ mod tests {
         // The agent's own commit as the boundary: refused (never a clean accept).
         let e =
             staging_to_accept_through(t.st(), t.d(), &live, &named, Some(&e0[..12])).unwrap_err();
-        assert!(!e.is_empty());
+        assert_eq!(e, format!("--accept-through {} is past the staging commit the guard saw at its start ({}); nothing written", &e0[..12], &w[..12]));
         assert!(
             reset_repo_accepting_through(t.st(), t.d(), Some(&live), &named, Some(&e0[..12]))
                 .is_err()
@@ -17473,6 +17473,29 @@ mod tests {
             assert!(a.clean(), "{}", a.message());
         }
         assert_eq!(staging_to_accept(t.st(), t.d(), &m, &[]), Ok(vec![]));
+    }
+
+    /// Round 40 (N238): coverage spans every protected commit in range, so two named commits
+    /// that each change their own protected path accept cleanly (kills a mutant that drops one).
+    #[test]
+    fn two_named_commits_each_cover_their_own_protected_path() {
+        let t = setup();
+        assert!(t.step("cv0", "true", "").1.clean());
+        let (_other, o) = deleted_workflow_accepted(&t);
+        let rp = remote_path(&t);
+        let other = tempfile::tempdir().unwrap();
+        sh(other.path(), &format!("git clone -q '{rp}' c && cd c && git checkout -q staging && git config user.name o && git config user.email o@example.com && echo one > {CI} && git commit -qam one && mkdir -p .github/workflows && echo two > .github/workflows/two.yml && git add -A && git commit -qm two && git push -q origin staging"));
+        sh(t.d(), "git fetch -q origin");
+        let live = git_line(t.d(), &["rev-parse", "origin/staging"]);
+        let older = git_line(t.d(), &["rev-parse", "origin/staging^"]);
+        assert_ne!(o, live);
+        let named = vec![live[..12].to_string(), older[..12].to_string()];
+        let list = staging_to_accept(t.st(), t.d(), &live, &named).unwrap();
+        assert_eq!(list.len(), 2, "{list:?}");
+        assert_eq!(
+            reset_repo_accepting_named(t.st(), t.d(), Some(&live), &named),
+            Ok(true)
+        );
     }
 
     /// Critic r29: a reader must wait for a writer that holds the lock between the list and the

@@ -536,7 +536,9 @@ impl V<'_> {
                 if cmd.starts_with("kojo guard") {
                     continue;
                 }
-                let script = cmd.replace(claude_root, "").replace(cursor_root, "");
+                // The script is the first word; the rest are its arguments (--post).
+                let script = cmd.split_whitespace().next().unwrap_or("");
+                let script = script.replace(claude_root, "").replace(cursor_root, "");
                 let sp = root.join(script.trim_start_matches("./"));
                 if !sp.is_file() {
                     self.err(&full, format!("hook script {cmd:?} not found"));

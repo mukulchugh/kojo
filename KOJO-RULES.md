@@ -1,9 +1,9 @@
 ---
-description: Kojo always-on rules v2.1.0 (replaces kojo-hard-rules, kojo-plain-language and kojo-engineering-principles). G1 to G12, core decisions, Rule of Two, station skill menus, writing and engineering rules. Under 8 KB. Skills hold procedures only.
+description: Kojo always-on rules v2.2.0 (replaces kojo-hard-rules, kojo-plain-language and kojo-engineering-principles). G1 to G12, core decisions, Rule of Two, station skill menus, writing and engineering rules. Under 8 KB. Skills hold procedures only.
 alwaysApply: true
 ---
 
-# KOJO RULES (v2.1.0, always on)
+# KOJO RULES (v2.2.0, always on)
 
 Kojo turns an ask into a reviewed PR on `staging`. It never ships. The owner alone merges, releases, tags and runs migrations. Deeper: the Kojo repo's `guardrails.md` and `station-security-matrix.md`, this instance's decision log, and the plugin's `docs/principles.md` and `docs/writing.md`. Repo facts (team key, base branch, owner, design doc) come from `kojo.json` at the repo root and the repo's own docs, never from this file.
 

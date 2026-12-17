@@ -398,6 +398,13 @@ fn checks(root: &Path) -> Vec<Check> {
             "kojo guard reset --repo .   (from your own terminal, after reviewing the listed home files)",
         ));
     }
+    if !cfg!(target_os = "linux") {
+        c.push(warn(
+            "guard-procs",
+            "the guard's process checks are Linux only: here it records no step agent, never sees a step in flight (so a reset from inside an agent step is not refused) and never flags a job a step left running",
+            "run the Maker station on a Linux machine or VM when you need them (SETUP.md: Cloud agent VM); file checks, restores, pins and gates work here",
+        ));
+    }
     let links = kojo_core::post_guard::links_in_watched_home();
     if !links.is_empty() {
         c.push(warn(
@@ -475,7 +482,7 @@ fn checks(root: &Path) -> Vec<Check> {
             None => warn(
                 "skills",
                 "no skills plugin found from this repo and no Kojo skills in ~/.claude/skills",
-                "kojo install --harness claude --source <kojo clone>/plugins/kojo-skills   (or /plugin marketplace add <owner>/kojo, then /plugin install kojo-skills@kojo)",
+                "kojo install --harness claude --source <kojo clone>/plugins/kojo-skills   (or /plugin marketplace add mukulchugh/kojo, then /plugin install kojo-skills@kojo)",
             ),
         }),
     }

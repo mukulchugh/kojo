@@ -200,6 +200,18 @@ class FakeGh(unittest.TestCase):
         os.remove(self.env["FAKE_GH"])
         self.assertEqual(self.ready()[0], 3, "gh failure is unknown, never ready")
 
+    def test_ready_sentinel_parity_with_rust(self):
+        # Shared with crates/kojo-core/tests/ready_sentinel_parity.rs: both gates must agree.
+        cases = json.load(open(os.path.join(os.path.dirname(__file__), "fixtures", "ready-sentinel-parity.json")))
+        for c in cases:
+            self.fixture(pr={"labels": [{"name": n} for n in c["labels"]]})
+            code, outp = self.ready(*(["--flagged"] if c["flagged"] else []))[:2]
+            self.assertEqual("Sentinel clear" in outp, c["sentinel"], c)
+            self.assertEqual(code, 1 if c["sentinel"] else 0, c)
+            self.fixture(pr={"labels": [{"name": n} for n in c["labels"]]})
+            extra = (["--flagged"] if c["flagged"] else []) + ["--sentinel-sha", SHA]
+            self.assertEqual(self.ready(*extra)[0], 0, c)
+
     def test_watch_exit_codes(self):
         w = ["watch", "--pr", "1", "--interval", "0", "--no-checks-after", "0", "--timeout", "0", "--sha", SHA]
         self.fixture()

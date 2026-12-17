@@ -387,9 +387,12 @@ def cmd_ready(a):
     labels = {l.get("name") for l in pr.get("labels") or []}
     if a.stop_label in labels:
         reasons.append("stop flag %s is set" % a.stop_label)
+    # Same rule as the Rust gate (gates.rs ready): any flag:* label on the PR requires
+    # Sentinel. --flagged only adds the requirement, it never removes it.
+    flagged = a.flagged or any((l or "").lower().startswith("flag:") for l in labels)
     for gate, val, required in (("Critic proceed", a.critic_sha, True),
                                 ("Witness PASS", a.witness_sha, True),
-                                ("Sentinel clear", a.sentinel_sha, a.flagged)):
+                                ("Sentinel clear", a.sentinel_sha, flagged)):
         if required and val != a.sha:
             reasons.append("%s is on %s, not the head" % (gate, (val or "none")[:12]))
     if reasons:
@@ -1287,7 +1290,7 @@ def main(argv=None):
         if name == "ready":
             s.add_argument("--base", default="staging"); s.add_argument("--stop-label", default="kojo:stop")
             s.add_argument("--critic-sha"); s.add_argument("--witness-sha"); s.add_argument("--sentinel-sha")
-            s.add_argument("--flagged", action="store_true", help="card has flag:security or flag:migration")
+            s.add_argument("--flagged", action="store_true", help="force a Sentinel gate; a flag:* label on the PR already does")
         else:
             s.add_argument("--interval", type=float, default=10); s.add_argument("--no-checks-after", type=float, default=120)
             s.add_argument("--timeout", type=float, default=3600); s.add_argument("--include-existing-reviews", action="store_true")

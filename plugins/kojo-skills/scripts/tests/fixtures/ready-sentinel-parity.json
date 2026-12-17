@@ -1,0 +1,8 @@
+[
+  {"labels": [], "flagged": false, "sentinel": false},
+  {"labels": ["route:bug", "tier:1"], "flagged": false, "sentinel": false},
+  {"labels": ["flag:security"], "flagged": false, "sentinel": true},
+  {"labels": ["flag:migration"], "flagged": false, "sentinel": true},
+  {"labels": ["Flag:Perf"], "flagged": false, "sentinel": true},
+  {"labels": [], "flagged": true, "sentinel": true}
+]

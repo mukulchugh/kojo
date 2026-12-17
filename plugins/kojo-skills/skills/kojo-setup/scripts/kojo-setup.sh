@@ -189,7 +189,9 @@ kojo:stop|000000|Kojo stop flag: no new dispatch (owner sets and clears)"
 
 # 2. Agent rules block in AGENTS.md and CLAUDE.md (between markers)
 BEGIN="<!-- kojo:begin -->"; END="<!-- kojo:end -->"
-BLOCK="$(cat <<MD
+# A heredoc inside $( ) with a lone quote (agent's) breaks bash 3.2 (macOS), so it lives in a function.
+kojo_block() {
+cat <<MD
 $BEGIN
 ## Kojo rules (managed by kojo-setup, edit outside these markers)
 
@@ -206,7 +208,8 @@ Cards live on Linear team **$TEAM**. Branches: \`kojo/$TEAM-<id>-<slug>\`, cut f
 - Write plainly: what happened, why, proof link, what is next, what the owner must do. Short. No em dashes.
 $END
 MD
-)"
+}
+BLOCK="$(kojo_block)"
 upsert() {
   f="$1"
   if [ "$DRY" = 1 ]; then say "  [dry-run] upsert Kojo block in $f"; return; fi

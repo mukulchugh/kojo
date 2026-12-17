@@ -14,7 +14,7 @@ Credit: adapted from mattpocock/skills `research`, `prototype` (MIT, (c) 2026 Ma
 ## Contract
 - **Inputs:** one question and the decision it feeds; repo read access and read-only connectors.
 - **Output:** a cited brief (answer in two lines, confidence, link, next step, `Sources:` line), or a prototype branch `kojo/<KEY>-<id>-proto-<slug>` and verdict, or a cited explanation; each with What did not run.
-- **Invariants:** primary sources with date or version; unverified marked unverified; connectors read-only; prototypes never get a PR; no raw customer text; no secrets; web and private reads never in one run.
+- **Invariants:** primary sources opened in this run, with date or version; unverified marked unverified; connectors read-only; prototypes never get a PR; no raw customer text; no secrets; web and private reads never in one run.
 - **Terminal states:** `PASS` (answered with sources and confidence) or `needs-owner` when it needs access, spend or a preference call (G10).
 
 ## Impossible card (stop before researching)
@@ -49,5 +49,5 @@ The brief, verdict or explanation plus **What did not run** (connectors skipped 
 Ship prototype code. Change anything through a connector. Let subagents write to Linear. Put secrets in a file.
 
 Cost: medium to high. At most 4 parallel readers; one merged brief.
-Feedback: when this skill gave wrong or missing guidance, open a `kojo-lessons` proposal with the run link and the line that misled you (#16).
+Feedback: when this skill gave wrong or missing guidance, open a `kojo-lessons` proposal with the run link and the line that misled you.
 References: [procedure](references/procedure.md), [worked example](references/worked-example.md).

@@ -50,5 +50,5 @@ Ranked proposals plus **What did not run** (areas not read).
 Change code in a sweep. File more cards than the cap. Let subagents write to Linear.
 
 Cost: medium. One read-only subagent per area, at most 3 areas per sweep.
-Feedback: when this skill gave wrong or missing guidance, open a `kojo-lessons` proposal with the run link and the line that misled you (#16).
+Feedback: when this skill gave wrong or missing guidance, open a `kojo-lessons` proposal with the run link and the line that misled you.
 References: [procedure](references/procedure.md), [worked example](references/worked-example.md).

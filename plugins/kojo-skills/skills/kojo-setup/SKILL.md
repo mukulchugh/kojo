@@ -54,5 +54,5 @@ The short list plus **What did not run** (no `gh`, not signed in, `--protect` no
 ## Never
 Merge, push to main or staging, or run a migration. Overwrite an existing `kojo.json` or refresh the baseline without the owner's yes. Put secrets in any file. Install anything.
 
-Feedback: when this skill gave wrong or missing guidance, open a `kojo-lessons` proposal with the run link and the line that misled you (#16).
+Feedback: when this skill gave wrong or missing guidance, open a `kojo-lessons` proposal with the run link and the line that misled you.
 References: [procedure](references/procedure.md), [worked example](references/worked-example.md), [script](scripts/kojo-setup.sh).

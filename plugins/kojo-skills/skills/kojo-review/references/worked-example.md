@@ -1,10 +1,10 @@
 # Worked example: review the breadcrumbs PR
 
-> **A/B:** loaded on demand, never inline (#35 supersedes #13). Recorder compares runs with and without this file on the skill's eval before keeping it.
+> **A/B:** loaded on demand, never inline. Recorder compares runs with and without this file on the skill's eval before keeping it.
 > **Status:** illustrative. A typical Next.js monorepo (`apps/web`, `packages/ui`) whose folder `AGENTS.md` lists known gaps; names and numbers are examples.
 
 
-Fresh context: Critic gets the card, frozen spec and head SHA only (#31).
+Fresh context: Critic gets the card, frozen spec and head SHA only.
 
 **Spec axis:** C1 to C3 covered. **Standards axis:** one finding.
 

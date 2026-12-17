@@ -51,5 +51,5 @@ The design map (doc, token file, library, theme mechanism), the plan table, and 
 ## Never
 Invent a token without updating the token file and the design doc in the same PR. Copy a library component into the app to restyle it. Import a primitive's underlying vendor library where the repo wraps it.
 
-Feedback: when this skill gave wrong or missing guidance, open a `kojo-lessons` proposal with the run link and the line that misled you (#16).
+Feedback: when this skill gave wrong or missing guidance, open a `kojo-lessons` proposal with the run link and the line that misled you.
 References: [design tokens and primitives](references/design-tokens-and-primitives.md), [worked example](references/worked-example.md).

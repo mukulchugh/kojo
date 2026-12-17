@@ -1,6 +1,6 @@
 # Worked example: audit a page header change
 
-> **A/B:** loaded on demand, never inline (#35 supersedes #13). Recorder compares runs with and without this file on the skill's eval before keeping it.
+> **A/B:** loaded on demand, never inline. Recorder compares runs with and without this file on the skill's eval before keeping it.
 > **Status:** illustrative. A typical web app with light and dark themes; `@axe-core/cli` 4.14.1 from npm.
 
 **Critic (diff):** `kojo-check.py tokens` found one line:

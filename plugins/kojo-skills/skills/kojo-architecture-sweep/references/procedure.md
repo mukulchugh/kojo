@@ -1,6 +1,6 @@
 # Kojo Architecture Sweep: procedure
 
-Loaded on demand from `SKILL.md` (v2.0.0 keeps `SKILL.md` under 80 lines, #23). The contract, checks and stop rules in `SKILL.md` win over this page.
+Loaded on demand from `SKILL.md`. The contract, checks and stop rules in `SKILL.md` win over this page.
 
 ## Vocabulary (use exactly)
 
@@ -13,6 +13,6 @@ Loaded on demand from `SKILL.md` (v2.0.0 keeps `SKILL.md` under 80 lines, #23). 
 
 1. **Scope by churn** (below), honoring any area the owner named.
 2. **Read** the glossary and decisions for that area.
-3. **Send a read-only subagent** to note friction: concepts spread over tiny modules, shallow interfaces, test-only helpers while bugs hide in callers, leaky seams, untested areas, duplicated primitives.
+3. **Send a read-only subagent in a fresh context** to note friction: concepts spread over tiny modules, shallow interfaces, test-only helpers while bugs hide in callers, leaky seams, untested areas, duplicated primitives.
 4. **Apply the deletion test** to each suspect.
 5. **Rank and propose** the best 3 to 5.

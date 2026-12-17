@@ -1,6 +1,6 @@
 # Kojo Witness Proof: procedure
 
-Loaded on demand from `SKILL.md` (v2.0.0 keeps `SKILL.md` under 80 lines, #23). The contract, checks and stop rules in `SKILL.md` win over this page.
+Loaded on demand from `SKILL.md`. The contract, checks and stop rules in `SKILL.md` win over this page.
 
 ## Steps
 
@@ -23,10 +23,10 @@ No scripted way to drive the app: BLOCKED, and ask Foreman for a `verify-<app>` 
 
 ## v2.0.0 additions
 
-### Fresh context in every harness (#31)
+### Fresh context in every harness
 Claude Code: the `kojo-witness` agent. Codex: a new `codex exec` session, never a subagent (they inherit the parent context). Grok: the Witness bot's own chat. The verdict post states "fresh context: yes".
 
-### Verdict row format (#6)
+### Verdict row format
 | Cn | Verdict | Strength | Staging (before) | PR SHA (after) | Variant | Control | Run |
 |---|---|---|---|---|---|---|---|
 | C1 | PASS | strong | `exit=1 expected 401 got 200` | `exit=0 401` | `exit=0` expired token | `exit=0` valid token still 200 | run link |

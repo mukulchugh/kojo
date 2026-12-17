@@ -1,6 +1,6 @@
 # Worked example: which axe CLI version to pin
 
-> **A/B:** loaded on demand, never inline (#35 supersedes #13). Recorder compares runs with and without this file on the skill's eval before keeping it.
+> **A/B:** loaded on demand, never inline. Recorder compares runs with and without this file on the skill's eval before keeping it.
 > **Status:** illustrative. Kojo has not run a live card yet. Real artifacts used: npm registry reads of `@axe-core/cli` on 2026-12-12 (`latest` is 4.14.1; 4.13.0 also exists).
 
 

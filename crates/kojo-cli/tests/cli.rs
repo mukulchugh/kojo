@@ -1906,6 +1906,25 @@ fn check_protected_paths_rejects_a_branch_that_touches_workflows() {
     assert!(r.out.contains("FIX"), "{}", r.out);
 }
 
+/// REVIEW M2: a freshly wired repo refuses every agent step until the owner starts the guard,
+/// so doctor must not print a bare READY there.
+#[test]
+fn doctor_says_guard_not_started_until_the_owner_starts_it() {
+    let d = repo();
+    let r = kojo(d.path(), &["init", "--non-interactive", "--team", "ABC", "--runtime", "claude-code"]);
+    assert_eq!(r.code, 0, "{}", r.out);
+    commit_all(d.path(), "kojo");
+    let r = kojo(d.path(), &["doctor"]);
+    assert!(r.out.contains("READY (guard not started)"), "{}", r.out);
+    assert!(!r.out.contains("READY  0 failed"), "{}", r.out);
+    assert_eq!(kojo(d.path(), &["doctor", "--json"]).json()["guardStarted"], false);
+    start_guard(d.path());
+    let r = kojo(d.path(), &["doctor"]);
+    assert!(!r.out.contains("guard not started"), "{}", r.out);
+    assert!(r.out.contains("READY  0 failed"), "{}", r.out);
+    assert_eq!(kojo(d.path(), &["doctor", "--json"]).json()["guardStarted"], true);
+}
+
 /// Round 9: the shipped plugin hooks wire both steps, init wires a repo, and doctor fails
 /// when either step is missing.
 #[test]

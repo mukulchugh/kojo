@@ -932,7 +932,7 @@ pub fn ready(snapshot: Result<PrSnapshot, String>, a: &ReadyArgs) -> Report {
         Ok(p) => p,
         Err(e) => {
             r.out(format!("UNKNOWN {e}. Unknown counts as not ready."));
-            r.fix("ask the vcs adapter for a fresh PR snapshot (JSON) and pass it with --snapshot");
+            r.fix("rerun with --pr N once gh can read the PR, or pass a fresh PR snapshot (JSON) from the vcs adapter with --snapshot");
             return r.done(3);
         }
     };
@@ -1023,6 +1023,13 @@ pub fn ready(snapshot: Result<PrSnapshot, String>, a: &ReadyArgs) -> Report {
         || labels
             .iter()
             .any(|l| l.to_ascii_lowercase().starts_with("flag:"));
+    // The Maker's own verdict names the session it wrote in. No review or proof may come from it.
+    let maker_session = a
+        .verdicts
+        .iter()
+        .find(|v| v.actor.station.eq_ignore_ascii_case("maker"))
+        .map(|v| v.actor.session.trim().to_string())
+        .filter(|s| !s.is_empty());
     let mut sessions: Vec<(&str, String)> = Vec::new();
     for (gate, station, val, required, fix) in [
         (
@@ -1058,6 +1065,12 @@ pub fn ready(snapshot: Result<PrSnapshot, String>, a: &ReadyArgs) -> Report {
         } else {
             match pass_session(a.verdicts, station, a.sha) {
                 Ok(s) => {
+                    if maker_session.as_deref() == Some(s.trim()) {
+                        why.push((
+                            format!("{gate} ran in the Maker's session; review and proof need a fresh context"),
+                            fix.into(),
+                        ));
+                    }
                     if let Some((other, _)) = sessions.iter().find(|(_, x)| *x == s) {
                         why.push((
                             format!("{gate} and {other} share one session; each gate needs its own fresh context"),
@@ -1072,6 +1085,12 @@ pub fn ready(snapshot: Result<PrSnapshot, String>, a: &ReadyArgs) -> Report {
                 )),
             }
         }
+    }
+    if maker_session.is_none() && !sessions.is_empty() {
+        why.push((
+            "no Maker verdict with a session, so the gate cannot check that reviews ran outside the writer's context".into(),
+            "the Maker records its verdict with actor.station \"maker\", its session and modelFamily".into(),
+        ));
     }
     let (vwhy, waiver) = vendor_check(&a.vendor, a.verdicts, a.sha);
     why.extend(vwhy);

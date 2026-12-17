@@ -13,7 +13,7 @@ Follow these steps in order to stand up a new Kojo instance for your team.
   - Linear workspace and team key (`<LINEAR_TEAM>`). The key lives only in `repo.issueKeyPattern` (`kojo init --team KEY` writes it); see [`examples/team-kjo/`](examples/team-kjo/README.md)
   - Human Owner name and escalation rules
   - Any protected paths or modules
-- [ ] Verify GitHub Actions is enabled so `.github/workflows/check.yml` runs on every push and PR.
+- [ ] Verify GitHub Actions is enabled so `.github/workflows/validate.yml` runs on every push and PR (a copy of `ci-templates/validate.yml`; a fork with its own CI can copy the template instead).
 - [ ] Protect `main` in your config repo: require pull requests and disallow direct pushes.
 - [ ] In every fresh clone of the app repo, run `kojo init` before `kojo try` (hook files are per machine and gitignored), then `kojo doctor`.
 

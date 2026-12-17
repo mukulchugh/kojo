@@ -1,0 +1,55 @@
+name: validate-kojo-marketplace
+on:
+  push:
+  pull_request:
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install shellcheck (kojo lint skills fails without it)
+        run: sudo apt-get update && sudo apt-get install -y shellcheck && shellcheck --version
+      - name: Build the kojo CLI
+        run: cargo build --locked -p kojo-cli && echo "$PWD/target/debug" >> "$GITHUB_PATH"
+      - name: Rust tests (CLI, gates, lint, installer, mcp, routines)
+        run: cargo test --locked
+      - name: Manifests, frontmatter, em dashes, secrets
+        run: kojo validate
+      - name: Skill lint v2 (shape, safety, references, lock, harness, guard pin, agnostic names, shellcheck)
+        run: kojo lint skills
+      - name: Skill lock matches the skills folder
+        run: kojo install --verify --source plugins/kojo-skills
+      - name: Script tests (remaining Python gates and setup; follow-ups to port)
+        run: python3 -m unittest discover -s plugins/kojo-skills/scripts/tests -p 'test_*.py' -v
+      - name: Guard hook table test and pin
+        run: bash plugins/kojo-skills/scripts/tests/test-kojo-guard.sh && bash plugins/kojo-skills/scripts/kojo-guard.sh --verify
+      - name: Eval suites (380 trigger, 54 injection, behavioral recipes)
+        run: python3 plugins/kojo-skills/scripts/test_triggers.py
+  macos:
+    # The owner works on a Mac. Build the CLI and run the tests that do not
+    # depend on the guard's Linux-only process checks. The kojo-core lib tests
+    # stay on Linux: on macOS the procs helpers are stubs (REVIEW.md H3).
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build the kojo CLI
+        run: cargo build --locked -p kojo-cli && echo "$PWD/target/debug" >> "$GITHUB_PATH"
+      - name: CLI tests
+        run: cargo test --locked -p kojo-cli
+      - name: Manifests, frontmatter, em dashes, secrets
+        run: kojo validate
+      - name: Script tests
+        run: python3 -m unittest discover -s plugins/kojo-skills/scripts/tests -p 'test_*.py' -v
+      - name: Guard hook table test and pin
+        run: bash plugins/kojo-skills/scripts/tests/test-kojo-guard.sh && bash plugins/kojo-skills/scripts/kojo-guard.sh --verify

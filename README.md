@@ -32,6 +32,8 @@ Build the [CLI](crates/) with `cargo build --release` from the root of this repo
 
 The [Kojo plugin](plugins/kojo-skills/README.md) bundles the skills, commands and automated checks. The [factory blueprint](SETUP.md) shows how to add shared work cards, specialist roles and handoffs.
 
+The plugin's guard hooks call the `kojo` CLI, so [install the CLI](#install-the-cli-and-guard) too. Without it, the hooks let tool calls through in repos kojo does not manage and refuse them in repos that have a `kojo.json`.
+
 If your client supports the `/plugin marketplace` command, run each line separately.
 
 ```text

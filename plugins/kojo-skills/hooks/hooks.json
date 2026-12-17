@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "kojo guard || exit 2"
+            "command": "${CLAUDE_PLUGIN_ROOT}/hooks/run-guard.sh"
           }
         ]
       }
@@ -17,7 +17,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "kojo guard --post || exit 2"
+            "command": "${CLAUDE_PLUGIN_ROOT}/hooks/run-guard.sh --post"
           }
         ]
       }

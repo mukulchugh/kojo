@@ -95,6 +95,7 @@ kojo-skills/
   commands/*.md                 slash commands
   cursor-hooks/hooks.json       kojo guard before, kojo guard --post after (Cursor format)
   hooks/hooks.json              kojo guard before, kojo guard --post after (Claude Code format)
+  hooks/run-guard.sh            runs kojo guard; without the CLI, passes unmanaged repos, refuses kojo.json repos
   scripts/kojo-guard.sh         the older shell guard (+ kojo-guard.sh.sha256 pin); the hooks now call the kojo binary
   scripts/kojo-check.py         deterministic gates with exit codes
   scripts/kojo_config.py        kojo.json validator behind kojo-check.py config (stdlib only)

@@ -3,19 +3,19 @@
   "hooks": {
     "beforeShellExecution": [
       {
-        "command": "kojo guard || exit 2",
+        "command": "${CURSOR_PLUGIN_ROOT}/hooks/run-guard.sh",
         "timeout": 10
       }
     ],
     "afterShellExecution": [
       {
-        "command": "kojo guard --post || exit 2",
+        "command": "${CURSOR_PLUGIN_ROOT}/hooks/run-guard.sh --post",
         "timeout": 30
       }
     ],
     "afterFileEdit": [
       {
-        "command": "kojo guard --post || exit 2",
+        "command": "${CURSOR_PLUGIN_ROOT}/hooks/run-guard.sh --post",
         "timeout": 30
       }
     ]

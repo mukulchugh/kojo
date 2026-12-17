@@ -1906,6 +1906,42 @@ fn check_protected_paths_rejects_a_branch_that_touches_workflows() {
     assert!(r.out.contains("FIX"), "{}", r.out);
 }
 
+/// The plugin hook without the kojo CLI on PATH: a repo kojo does not manage passes, a repo
+/// with kojo.json (in the tree or only at HEAD) is refused, so a missing binary never turns
+/// the guard off where it matters (REVIEW M1).
+#[test]
+fn plugin_hook_without_the_cli_passes_unmanaged_repos_and_refuses_managed_ones() {
+    let hook = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/kojo-skills/hooks/run-guard.sh");
+    let run = |dir: &Path| {
+        Command::new(&hook)
+            .args(["--post"])
+            .current_dir(dir)
+            .env("PATH", "/usr/bin:/bin")
+            .env_remove("CLAUDE_PROJECT_DIR")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let plain = tempfile::tempdir().unwrap();
+    git(plain.path(), &["init", "-q"]);
+    let o = run(plain.path());
+    assert_eq!(o.status.code(), Some(0), "{}", String::from_utf8_lossy(&o.stderr));
+    let outside = tempfile::tempdir().unwrap();
+    assert_eq!(run(outside.path()).status.code(), Some(0), "not a git repo");
+    let managed = tempfile::tempdir().unwrap();
+    git(managed.path(), &["init", "-q"]);
+    write(managed.path(), "kojo.json", "{}\n");
+    write(managed.path(), "src/a.txt", "a\n");
+    let o = run(&managed.path().join("src"));
+    assert_eq!(o.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("not on PATH"));
+    // kojo.json deleted from the tree but still committed: still managed.
+    git(managed.path(), &["add", "-A"]);
+    git(managed.path(), &["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "x"]);
+    std::fs::remove_file(managed.path().join("kojo.json")).unwrap();
+    assert_eq!(run(managed.path()).status.code(), Some(2));
+}
+
 /// Round 9: the shipped plugin hooks wire both steps, init wires a repo, and doctor fails
 /// when either step is missing.
 #[test]
@@ -1920,19 +1956,17 @@ fn round9_hooks_wire_both_steps_and_doctor_fails_without_them() {
         );
         let c = e["hooks"][0]["command"].as_str().unwrap();
         assert_eq!(c.contains("--post"), ev == "PostToolUse", "{ev}: {c}");
-        assert!(c.starts_with("kojo guard"), "{c}");
+        assert!(c.starts_with("${CLAUDE_PLUGIN_ROOT}/hooks/run-guard.sh"), "{c}");
     }
     let cursor = read_json(&plugin.join("cursor-hooks/hooks.json"));
-    assert!(cursor["hooks"]["beforeShellExecution"][0]["command"]
-        .as_str()
-        .unwrap()
-        .starts_with("kojo guard ||"));
+    assert_eq!(
+        cursor["hooks"]["beforeShellExecution"][0]["command"],
+        "${CURSOR_PLUGIN_ROOT}/hooks/run-guard.sh"
+    );
     for ev in ["afterShellExecution", "afterFileEdit"] {
-        assert!(
-            cursor["hooks"][ev][0]["command"]
-                .as_str()
-                .unwrap()
-                .starts_with("kojo guard --post"),
+        assert_eq!(
+            cursor["hooks"][ev][0]["command"],
+            "${CURSOR_PLUGIN_ROOT}/hooks/run-guard.sh --post",
             "{ev}"
         );
     }

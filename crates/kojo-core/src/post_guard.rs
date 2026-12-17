@@ -4414,6 +4414,7 @@ fn capture(root: &Path, globs: &[String], blobs: &Path) -> Snapshot {
 // ---------- processes (Linux /proc; elsewhere nothing is detected) ----------
 
 mod procs {
+    #[cfg(target_os = "linux")]
     use std::collections::BTreeSet;
     use std::path::Path;
 
@@ -5133,7 +5134,6 @@ mod procs {
     /// The agent session's own variables as the hook sees them (SESSION_KEYS). A process the
     /// step started inherits them, even after setsid, a detached job or cd /. Empty when the
     /// hook has none (then only the repo, session and group ties above apply).
-    #[cfg(target_os = "linux")]
     fn fingerprint() -> Vec<(String, String)> {
         #[cfg(test)]
         return TEST_FP.with(|f| f.borrow().clone());
@@ -17636,6 +17636,7 @@ mod tests {
     /// Round 38 (N223F): a flagged leftover's accept is refused while it lives and goes through
     /// after it ends.
     #[test]
+    #[cfg(target_os = "linux")]
     fn a_flagged_leftover_cannot_accept_while_alive() {
         let t = setup();
         assert!(t.step("fl0", "true", "").1.clean());
@@ -17669,6 +17670,7 @@ mod tests {
     /// Round 38 (U2): a watched process with no tie to the repo does not refuse a reset; one in
     /// the repo does.
     #[test]
+    #[cfg(target_os = "linux")]
     fn only_watched_processes_tied_to_the_repo_refuse_a_reset() {
         let t = setup();
         assert!(t.step("u20", "true", "").1.clean());

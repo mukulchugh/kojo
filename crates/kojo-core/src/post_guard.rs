@@ -5133,7 +5133,6 @@ mod procs {
     /// The agent session's own variables as the hook sees them (SESSION_KEYS). A process the
     /// step started inherits them, even after setsid, a detached job or cd /. Empty when the
     /// hook has none (then only the repo, session and group ties above apply).
-    #[cfg(target_os = "linux")]
     fn fingerprint() -> Vec<(String, String)> {
         #[cfg(test)]
         return TEST_FP.with(|f| f.borrow().clone());

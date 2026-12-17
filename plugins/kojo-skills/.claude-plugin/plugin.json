@@ -1,6 +1,6 @@
 {
   "name": "kojo-skills",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "description": "Kojo turns asks into reviewed PRs on staging: 19 station skills (3 design), always-on KOJO-RULES, 8 agents, 4 commands, a self-pinned guard hook, deterministic gates, harness files and a hash-pinned installer.",
   "author": {
     "name": "Kojo contributors"

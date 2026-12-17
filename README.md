@@ -37,7 +37,7 @@ The plugin's guard hooks call the `kojo` CLI, so [install the CLI](#install-the-
 If your client supports the `/plugin marketplace` command, run each line separately.
 
 ```text
-/plugin marketplace add <owner>/kojo
+/plugin marketplace add mukulchugh/kojo
 /plugin install kojo-skills@kojo
 ```
 
@@ -95,13 +95,15 @@ cargo build --release && sudo install -m 0755 target/release/kojo /usr/local/bin
 
 Root-owned 0755 keeps the guard binary out of the agent's reach (`kojo doctor` warns otherwise).
 
+**The guard's process checks are Linux only.** They read `/proc`. On every other OS, macOS included, each process helper is a stub that finds nothing, so these protections are off there: recording the agent process of each step, seeing a step in flight (so `kojo guard reset` run from inside an agent step is not refused), flagging a background job a step left running (leftover and detached jobs), and tying a process to the repo (every process counts as tied). File snapshots and restores, hook and binary pins, home-file checks and the gates work on every OS. `kojo doctor` warns about this off Linux (`guard-procs`). Run the Maker station on a Linux machine or VM when you need these (SETUP.md step 4 already says "Cloud agent VM"). Bullets below marked *(Linux only)* depend on them.
+
 Skills, from an app repo (`--source` is needed because the plugin lives in this repo):
 
 ```
 kojo install --harness claude --source <kojo clone>/plugins/kojo-skills
 ```
 
-Or in Claude Code, from the marketplace: `/plugin marketplace add <owner>/kojo`, then `/plugin install kojo-skills@kojo`. `kojo doctor` counts skills in `~/.claude/skills` or the marketplace plugin as installed.
+Or in Claude Code, from the marketplace: `/plugin marketplace add mukulchugh/kojo`, then `/plugin install kojo-skills@kojo`. `kojo doctor` counts skills in `~/.claude/skills` or the marketplace plugin as installed.
 
 `tracker none` in kojo.json is the default PR-only mode: no tracker, cards are PRs, and the guard and doctor work the same.
 
@@ -117,7 +119,7 @@ Or in Claude Code, from the marketplace: `/plugin marketplace add <owner>/kojo`,
 - **Uninstall:** remove the hook lines, `kojo.json`, the state folder and `.git/kojo-guard-seen` together, from your terminal.
 - **Signed marker:** the marker in the git folder is signed with the guard key. An unsigned or edited marker refuses every step; markers from before round 25 are unsigned, so run `kojo guard reset --repo .` once after upgrading. Wiping the state folder also wipes the key, so it now refuses too until that reset.
 - **New worktree:** `.claude/settings.local.json` is gitignored, so a new worktree has no hooks: run `kojo init` in it. It starts by itself only when everything watched matches the main worktree, including `.mcp.json`; any difference needs `kojo guard reset --repo .` there.
-- **Leftover jobs:** a process that left the repo is tied to the step only by the agent session's own id (`CLAUDE_CODE_SESSION_ID`, `CLAUDE_CODE_BRIDGE_SESSION_ID`), all of them matching, and only when it left the hook's session or its parent is gone. Constant variables (`CLAUDECODE=1`, `CURSOR_*`) no longer count, so other sessions and build children (rustc, cargo) are not flagged. The guard never suggests killing a process: the next step asks you while it runs.
+- **Leftover jobs:** *(Linux only)* a process that left the repo is tied to the step only by the agent session's own id (`CLAUDE_CODE_SESSION_ID`, `CLAUDE_CODE_BRIDGE_SESSION_ID`), all of them matching, and only when it left the hook's session or its parent is gone. Constant variables (`CLAUDECODE=1`, `CURSOR_*`) no longer count, so other sessions and build children (rustc, cargo) are not flagged. The guard never suggests killing a process: the next step asks you while it runs.
 - **One step that unwires and commits:** the after-check runs whenever the step has its before snapshot, so a step that `git rm`s kojo.json, deletes the hook files, edits CI and commits still exits 2 and gets CI back.
 - **Worktree start:** `kojo guard reset --repo .` now saves the files it sees, so a new worktree can start from the main checkout's owner start. Tracked files are compared with HEAD when HEAD is on `origin/staging` (or the default branch when there is no staging), so a worktree made from the latest staging after your merge starts by itself. Otherwise the message says: run one step in the main checkout, or `kojo guard reset --repo .` here.
 - **Safe writes:** every file the guard writes (records, markers, restores) goes through one temp-file-and-rename writer that never follows a link. A link or folder planted at the state folder's `seen-*` marker is replaced, never written through.
@@ -139,7 +141,7 @@ Or in Claude Code, from the marketplace: `/plugin marketplace add <owner>/kojo`,
 - **Worktree config:** a worktree that sets `core.hooksPath` (or other code-running keys) in its own `config.worktree` does not start by itself.
 - **Session ids:** `CLAUDE_CODE_REMOTE_SESSION_ID` now counts as a per-session id too.
 - **Failed tool calls:** `kojo init` also wires `PostToolUseFailure` to the after-check. Older wirings without it still pass.
-- **Kill re-check:** right before a listed pid is let through, the guard checks the pid still belongs to the step's session (or repo). A pid reused by another process asks.
+- **Kill re-check:** *(Linux only)* right before a listed pid is let through, the guard checks the pid still belongs to the step's session (or repo). A pid reused by another process asks.
 - **Safe writes (Linux):** the writer opens the target folder one part at a time without following links and writes through that open folder, so a link swapped in after the check cannot move the write.
 - **Temp files:** every test cleans up its temp folders, and the gate checks that a run leaves nothing in `TMPDIR`.
 
@@ -158,7 +160,7 @@ Or in Claude Code, from the marketplace: `/plugin marketplace add <owner>/kojo`,
 - **Fake worktree entries:** a hand-written `.git/worktrees/<name>` entry no longer takes folders out of the protected list. Only a real worktree (its `.git` file points back at the entry, it has a HEAD, git sees it as its own top level) under `.claude/worktrees/` or outside every protected root is left out. `.claude`, `.github` and other protected roots never are. A fake entry is a change: written in a step it is removed and reported, and between steps the lock message says it could change the protected list.
 - **Outside repos with a managed project:** a step from an unmanaged git repo outside, while the runtime names a managed project (or the hook has `--root`), is checked as the project's step. Its command text is checked against the repo it runs in (round 29).
 - **git aimed at another guarded repo:** `git -C`, `--git-dir`, `--work-tree`, `GIT_DIR` or `GIT_WORK_TREE` pointing at a repo kojo guards, from a different repo or folder, is refused (best effort). Since round 29 a `cd`, `pushd`, `env -C` or exported `GIT_DIR` earlier in the same command is followed. Read-only git from a worktree into its main checkout runs. Run anything else from inside that repo.
-- **Parallel steps:** a step marker counts as a running step only while the agent process that wrote it is alive, and only until the next finished step. A leftover process check skipped for a parallel step is kept in the signed record and run later, by the next after-check with no step in flight or the next before step, so a job it left still makes the next step ask.
+- **Parallel steps:** a step marker*(Linux only)*  counts as a running step only while the agent process that wrote it is alive, and only until the next finished step. A leftover process check skipped for a parallel step is kept in the signed record and run later, by the next after-check with no step in flight or the next before step, so a job it left still makes the next step ask.
 - **Overlapping steps:** one step's record line in the git-folder marker is not reported as a marker change by an overlapping step. A marker that lost a used line, or is no longer signed, is still put back.
 - **Owner folder links outside the repo:** a committed link (for example `.claude` to a shared folder outside the repo) is read through. An edit through it is put back inside that folder only. Re-pointed, it is a change and nothing is written at the new end.
 - **Worktree refusal text:** when the main checkout itself has changes, the message no longer suggests running a step there.
@@ -183,7 +185,7 @@ Or in Claude Code, from the marketplace: `/plugin marketplace add <owner>/kojo`,
 - **Kill and xargs:** `kill` with a pid of 0 or below (after a signal or `--` too) is denied, and so is xargs feeding `git merge`, `pull` or `rebase`.
 - **Owner links at any depth** inside a protected root are recorded.
 - **Step markers need a signed snapshot:** a step counts as in flight only when its signed before snapshot carries its marker, it did not ask the owner, and it is newer than the last after-check. A declined ask or a hand-written marker never turns the leftover check off.
-- **No reset inside a step:** `kojo guard reset` run under the agent of a step in flight (a script with a pty) is refused with a FIX line naming the step. The owner's own terminal is never under the agent, and the refusal ends after 30 minutes. A reset keeps each in-flight step's snapshot, so its after-check still puts things back.
+- **No reset inside a step:** *(Linux only)* `kojo guard reset` run under the agent of a step in flight (a script with a pty) is refused with a FIX line naming the step. The owner's own terminal is never under the agent, and the refusal ends after 30 minutes. A reset keeps each in-flight step's snapshot, so its after-check still puts things back.
 - **Moved owner links:** the message says how to keep the new link.
 - **git log and git diff with `--output`** count as writes when aimed at another managed repo.
 
@@ -226,7 +228,7 @@ Or in Claude Code, from the marketplace: `/plugin marketplace add <owner>/kojo`,
 ### Round 34 changes
 
 - **Reset take-in check (NEW-3a).** The first step after any `kojo guard reset` compares the new record with the previous signed one and asks the owner, listing every ref move, each protected commit by sha and author, and each changed file. A remote-tracking ref moved to the accepted staging is not listed.
-- **Detached jobs (NEW-3b).** The leftover scan finds same-user processes started during the step window by start time, whatever their folder, session or variables, including orphans taken by a subreaper. A per-step cgroup is used where it is writable; otherwise the start-time scan is the fallback.
+- **Detached jobs (NEW-3b).** *(Linux only)* The leftover scan finds same-user processes started during the step window by start time, whatever their folder, session or variables, including orphans taken by a subreaper. A per-step cgroup is used where it is writable; otherwise the start-time scan is the fallback.
 - **Reset refusals (N180a).** A reset is refused while a signed step start under 30 minutes old has no after-check, while a step's agent is alive (by start time), or while the last checked step's agent is alive.
 - **Staging (N162, N180b/c, N182, N190).** Only `--accept-staging <sha>` moves the reviewed base past protected commits. A plain reset keeps the old base and marks the move pending, and every step is refused with the exact `--accept-staging` command. A staging push made during a step is held, remembered as a step's, and cannot be accepted. `owner_base` is the sha that was verified.
 - **Text check (L1, L2, N163, N184, N195).** Agent CLIs are refused in a worktree whose HEAD is not a checked tip. `GIT_DIR=`, `--git-dir`, `CDPATH=.. cd` and `pushd` into another checkout are unknown folders. `~` with HOME shadowed (read, for, printf -v, mapfile, readarray) is unresolved. `P=-1; kill $P` is denied; `kill -HUP $(cat app.pid)` asks.
@@ -270,8 +272,8 @@ Or in Claude Code, from the marketplace: `/plugin marketplace add <owner>/kojo`,
 - **Inline scripts (L-c).** `python -c`, `node -e` and the like whose text names both `kojo-` and `accepted` ask.
 - **Put-back copies (N231).** The signed main marker also names the shared list's file id (`shared` line, written under the main lock with the list). Accept and every step refuse a list that is not the copy the guard last wrote, and accept refuses when any checkout's signed marker and record do not match each other. A rollback that keeps every file id needs the held signing-key work.
 - **Pushed lines (N232).** `pushed` lines count only from a signed marker. A reset keeps an unsigned line only when a signed list also has it, and prints the dropped ones.
-- **Leftover jobs (N223F).** Reset and accept are refused while a process an earlier step left running is alive, or when the reset runs under one.
-- **Unrelated processes.** A watched process refuses a reset only when its folder, an open file or a variable ties it to this repo or its git folder. The next step is allowed for the rest, not asked (a follow-up card may add an ask).
+- **Leftover jobs (N223F).** *(Linux only)* Reset and accept are refused while a process an earlier step left running is alive, or when the reset runs under one.
+- **Unrelated processes.** *(Linux only)* A watched process refuses a reset only when its folder, an open file or a variable ties it to this repo or its git folder. The next step is allowed for the rest, not asked (a follow-up card may add an ask).
 - **Lock test (N194).** The parallel test now rewrites the marker and the shared list too, with two readers at once, and fails on any deny.
 
 ### Round 39 changes

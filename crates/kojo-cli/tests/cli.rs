@@ -177,6 +177,24 @@ fn kojo_in(dir: &Path, args: &[&str], stdin: Option<&str>) -> Run {
     }
 }
 
+/// REVIEW H3: off Linux the guard's process checks are stubs, and doctor says so.
+#[test]
+fn doctor_warns_off_linux_that_the_process_checks_are_off() {
+    let d = repo_with_config(None);
+    let r = kojo(d.path(), &["doctor", "--json"]);
+    let procs = r.json()["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == "guard-procs")
+        .cloned();
+    if cfg!(target_os = "linux") {
+        assert!(procs.is_none(), "{}", r.out);
+    } else {
+        assert_eq!(procs.unwrap()["status"], "warn", "{}", r.out);
+    }
+}
+
 #[test]
 #[should_panic(expected = "real HOME")]
 fn the_real_home_is_refused_as_a_test_home() {

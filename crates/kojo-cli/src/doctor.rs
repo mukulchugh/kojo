@@ -588,6 +588,8 @@ pub fn run(root: &Path, json_out: bool) -> i32 {
     let failed = cs.iter().filter(|c| c.status == "fail").count();
     let warned = cs.iter().filter(|c| c.status == "warn").count();
     let code = i32::from(failed > 0);
+    // Every agent step is refused until the owner starts the guard, so READY alone would mislead.
+    let guard_started = !cs.iter().any(|c| c.id == "guard-start");
     if json_out {
         let v: Vec<Value> = cs
             .iter()
@@ -595,7 +597,7 @@ pub fn run(root: &Path, json_out: bool) -> i32 {
             .collect();
         println!(
             "{}",
-            serde_json::to_string_pretty(&json!({"ok": failed == 0, "code": code, "root": root.display().to_string(), "failed": failed, "warnings": warned, "checks": v})).unwrap_or_default()
+            serde_json::to_string_pretty(&json!({"ok": failed == 0, "code": code, "root": root.display().to_string(), "failed": failed, "warnings": warned, "guardStarted": guard_started, "checks": v})).unwrap_or_default()
         );
         return code;
     }
@@ -612,7 +614,9 @@ pub fn run(root: &Path, json_out: bool) -> i32 {
     }
     println!(
         "{}",
-        if failed == 0 {
+        if failed == 0 && !guard_started {
+            format!("READY (guard not started)  0 failed, {warned} warning(s); no agent step runs until you run kojo guard reset --repo . from your terminal")
+        } else if failed == 0 {
             format!("READY  0 failed, {warned} warning(s)")
         } else {
             format!("NOT READY  {failed} failed, {warned} warning(s)")

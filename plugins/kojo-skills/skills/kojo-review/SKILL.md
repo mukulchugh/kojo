@@ -3,7 +3,7 @@ name: kojo-review
 description: "Reviews one PR head SHA in a fresh context as Critic: spec and standards axes in separate subagents, file-to-criterion trace with a scope-drift label, reuse and token checks, proof present, blast radius, and the Sentinel security pass on flagged cards. Every serious finding says why existing guards miss it. Use when a card carries station:critic, the owner asks review this PR or is this safe, or flag:security or flag:migration needs Sentinel. Do not use to fix code (use kojo-build), to test the running preview (kojo-witness-proof), for visual and accessibility proof (kojo-design-review), or on any SHA that is not the PR's current head."
 metadata:
   station: Critic, Sentinel
-  version: "2.1.0"
+  version: "2.2.0"
 ---
 
 # Kojo Review

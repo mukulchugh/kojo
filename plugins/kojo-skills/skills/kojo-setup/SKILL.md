@@ -3,7 +3,7 @@ name: kojo-setup
 description: "Makes a repo Kojo-ready in one idempotent run: kojo.json at the repo root (stack detected, never overwritten), the ratchet baseline, a managed rules block in AGENTS.md and CLAUDE.md, a PR template, the staging branch and every Kojo label. Owner-only: it never self-triggers. Use when the owner runs /kojo-init, says set up Kojo in this repo, or asks to refresh labels after a Kojo upgrade. Do not use for Linear workspace settings, for branch protection the owner did not ask for, or for per-card work (use kojo-intake-triage)."
 metadata:
   station: Desk (owner-invoked)
-  version: "2.1.0"
+  version: "2.2.0"
 ---
 
 # Kojo Setup

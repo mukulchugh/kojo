@@ -37,7 +37,7 @@ The plugin's guard hooks call the `kojo` CLI, so [install the CLI](#install-the-
 If your client supports the `/plugin marketplace` command, run each line separately.
 
 ```text
-/plugin marketplace add mukulchugh/kojo
+/plugin marketplace add <owner>/kojo
 /plugin install kojo-skills@kojo
 ```
 
@@ -103,7 +103,7 @@ Skills, from an app repo (`--source` is needed because the plugin lives in this 
 kojo install --harness claude --source <kojo clone>/plugins/kojo-skills
 ```
 
-Or in Claude Code, from the marketplace: `/plugin marketplace add mukulchugh/kojo`, then `/plugin install kojo-skills@kojo`. `kojo doctor` counts skills in `~/.claude/skills` or the marketplace plugin as installed.
+Or in Claude Code, from the marketplace: `/plugin marketplace add <owner>/kojo`, then `/plugin install kojo-skills@kojo`. `kojo doctor` counts skills in `~/.claude/skills` or the marketplace plugin as installed.
 
 `tracker none` in kojo.json is the default PR-only mode: no tracker, cards are PRs, and the guard and doctor work the same.
 

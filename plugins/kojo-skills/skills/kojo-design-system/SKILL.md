@@ -3,7 +3,7 @@ name: kojo-design-system
 description: "Discovers and applies the target repo's own design system to a UI card: reads its design doc, token file (CSS custom properties, Tailwind theme, token JSON), typography, spacing, radius and shadow scales, light and dark surfaces and existing component primitives, then writes a token and primitive plan with zero magic hex values or undocumented arbitrary values. Use when a card touches UI, Spec writes UI criteria, Maker picks components or tokens, or the owner says make it match our design, use our components or keep it on brand. Do not use for interaction states, motion and layout craft (use kojo-ui-craft), for accessibility and screenshot proof (kojo-design-review), or for non-UI cards."
 metadata:
   station: Spec, Maker
-  version: "2.1.0"
+  version: "2.2.0"
 ---
 
 # Kojo Design System

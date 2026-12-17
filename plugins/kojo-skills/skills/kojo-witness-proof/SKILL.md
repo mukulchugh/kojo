@@ -3,7 +3,7 @@ name: kojo-witness-proof
 description: "Proves each spec criterion blind, in a fresh context, on the preview of one head SHA: verifies the contract hash, runs user scenarios, reruns each proving command, and for bugs and security fixes shows fail on staging, pass on the PR, one variant and one control, with evidence strength per criterion. LIVE is never PASS. Use when Critic said proceed (station:witness), the owner asks prove it or does it actually work, or Recorder audits that proof is real. Do not use to read or review the diff (use kojo-review), to debug a failure (kojo-diagnose), for visual and accessibility audits (kojo-design-review), or on production data."
 metadata:
   station: Witness, Recorder
-  version: "2.1.0"
+  version: "2.2.0"
 ---
 
 # Kojo Witness Proof

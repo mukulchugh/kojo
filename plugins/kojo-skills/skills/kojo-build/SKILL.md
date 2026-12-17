@@ -3,7 +3,7 @@ name: kojo-build
 description: "Builds a frozen Kojo spec as Maker: branch lease from the latest origin/staging, primitives first, installed-version and docs check before any library API, test-first at the named seams, a pre-PR scope judge, a PR to staging with pasted proof, and a SHA-bound shepherd with fix caps. Use when a card carries station:maker, the owner says build it, go or ship the fix, or a Maker PR gets review, CI or conflict feedback. Do not use without a frozen spec (use kojo-spec-freeze), when the bug cause is unknown (kojo-diagnose first), for UI token choices alone (kojo-design-system), or to merge anything."
 metadata:
   station: Maker
-  version: "2.1.0"
+  version: "2.2.0"
 ---
 
 # Kojo Build

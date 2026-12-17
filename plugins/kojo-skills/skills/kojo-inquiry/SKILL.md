@@ -3,7 +3,7 @@ name: kojo-inquiry
 description: "Answers a question before or beside a spec in three modes: a cited brief from primary sources, a throwaway prototype on a never-merged branch, or a how/why explanation from code and history. Web and private-connector reads run as separate runs (Rule of Two). Use when a card needs facts, a library, API or vendor comparison, a design experiment, an explanation of existing code, or the owner says research this, dig into it or find out why. Do not use for owner preference questions (use kojo-grill), to ship code (kojo-build), or to judge module shape (kojo-architecture-sweep)."
 metadata:
   station: Inquiry, Spec, Maker
-  version: "2.1.0"
+  version: "2.2.0"
 ---
 
 # Kojo Inquiry

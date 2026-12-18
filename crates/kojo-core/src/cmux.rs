@@ -2,8 +2,8 @@
 //!
 //! The acpmux daemon enforces each station's permission policy (`review` denies every write),
 //! not the prompt. Each session gets its GitHub identity from a cmux harness profile
-//! (`cmux harness add claude-kojo-maker --example claude --env GIT_AUTHOR_NAME=...` plus
-//! `cmux harness secret set claude-kojo-maker GH_TOKEN`): the token lives in the Keychain and the
+//! keyed by station bot (`cmux harness add claude-kojo-maker --example claude --env
+//! GIT_AUTHOR_NAME=...` plus `cmux harness secret set claude-kojo-maker GH_TOKEN`): the token lives in the Keychain and the
 //! profile's env, never in a prompt, in kojo.json or in this process. With no profile the session
 //! runs on the plain harness and the owner's own `gh` sign-in.
 
@@ -21,7 +21,8 @@ pub struct StationRun {
     pub policy: &'static str,
     /// Writes code: gets its own worktree on a kojo/ branch off origin/<base>.
     pub writer: bool,
-    /// Which GitHub identity it uses: "maker" (branch-only bot) or "reviewer" (read + comment app).
+    /// Whose GitHub App (bot) it acts as: one of the six station bots (desk, spec, maker,
+    /// critic, witness, recorder). Subagents act as the station that owns them.
     pub identity: &'static str,
 }
 
@@ -37,11 +38,16 @@ pub fn station_run(station: &str) -> Option<StationRun> {
         })
     };
     match station {
-        "maker" | "scribe" | "foreman" => r("claude", "approve-edits", true, "maker"),
-        "witness" | "spec" => r("claude", "approve-reads", false, "reviewer"),
-        "critic" | "sentinel" | "recorder" | "inquiry" | "watch" => {
-            r("codex", "review", false, "reviewer")
-        }
+        "maker" => r("claude", "approve-edits", true, "maker"),
+        // Scribe and Foreman open PRs too, as the Maker bot (branch-only, from its fork).
+        "scribe" | "foreman" => r("claude", "approve-edits", true, "maker"),
+        "witness" => r("claude", "approve-reads", false, "witness"),
+        "spec" => r("claude", "approve-reads", false, "spec"),
+        "critic" => r("codex", "review", false, "critic"),
+        "sentinel" => r("codex", "review", false, "critic"), // runs under Critic
+        "inquiry" => r("codex", "review", false, "spec"),    // Spec's research subagent
+        "recorder" => r("codex", "review", false, "recorder"),
+        "watch" => r("codex", "review", false, "recorder"), // read-only monitor, files via Desk
         _ => None, // desk is the owner's own chat (Chief), never dispatched
     }
 }
@@ -49,7 +55,7 @@ pub fn station_run(station: &str) -> Option<StationRun> {
 /// Options from `adapters.runtime.options` with env overrides. Names only, never secrets.
 #[derive(Debug, Clone, Default)]
 pub struct Opts {
-    /// station -> harness profile (overrides the `<harness>-kojo-<identity>` convention).
+    /// station -> harness profile (overrides the `<harness>-kojo-<bot>` convention).
     pub profiles: Map<String, Value>,
     /// owner/name of the Maker bot's fork; PRs then come from that fork.
     pub maker_fork: Option<String>,
@@ -134,7 +140,8 @@ fn ok_profile(s: &str) -> bool {
 }
 
 /// The harness profile for a station: env `KOJO_CMUX_PROFILE_<STATION>`, then
-/// `options.profiles.<station>`, then `<harness>-kojo-<identity>` when that profile exists, else
+/// `options.profiles.<station>`, then `<harness>-kojo-<bot>` (claude-kojo-maker,
+/// codex-kojo-critic, ...) when that profile exists, else
 /// the plain harness (the owner's own sign-in).
 pub fn profile(
     station: &str,
@@ -610,6 +617,21 @@ mod tests {
             profile("maker", &maker, &opts, &env, &yes).unwrap(),
             "claude-x"
         );
+        let sentinel = station_run("sentinel").unwrap();
+        let has = |n: &str| n == "codex-kojo-critic";
+        assert_eq!(
+            profile("sentinel", &sentinel, &Opts::default(), &none, &has).unwrap(),
+            "codex-kojo-critic"
+        );
+        for (st, bot) in [
+            ("critic", "critic"),
+            ("witness", "witness"),
+            ("recorder", "recorder"),
+            ("spec", "spec"),
+            ("scribe", "maker"),
+        ] {
+            assert_eq!(station_run(st).unwrap().identity, bot, "{st}");
+        }
         let leak = Opts::from(Some(&json!({"profiles": {"maker": "ghp_abc123"}})), &none);
         assert!(profile("maker", &maker, &leak, &none, &no).is_err());
     }

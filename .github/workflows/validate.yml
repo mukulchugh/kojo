@@ -2,6 +2,8 @@ name: validate-kojo-marketplace
 on:
   push:
   pull_request:
+permissions:
+  contents: read
 jobs:
   validate:
     runs-on: ubuntu-latest
@@ -12,7 +14,8 @@ jobs:
           python-version: "3.x"
       - uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          # packages/kojo-edge needs 22.18 or newer (TypeScript tests run without a build).
+          node-version: "24"
       - uses: dtolnay/rust-toolchain@stable
       - name: Install shellcheck (kojo lint skills fails without it)
         run: sudo apt-get update && sudo apt-get install -y shellcheck && shellcheck --version
@@ -32,6 +35,11 @@ jobs:
         run: bash plugins/kojo-skills/scripts/tests/test-kojo-guard.sh && bash plugins/kojo-skills/scripts/kojo-guard.sh --verify
       - name: Eval suites (380 trigger, 54 injection, behavioral recipes)
         run: python3 plugins/kojo-skills/scripts/test_triggers.py
+      - name: Edge tests (relay, queue worker, tracker sync) against the built binary
+        working-directory: packages/kojo-edge
+        env:
+          KOJO_BIN: ${{ github.workspace }}/target/debug/kojo
+        run: node --test --test-concurrency=4 "tests/**/*.test.ts"
   macos:
     # The owner works on a Mac. Build the CLI and run the tests that do not
     # depend on the guard's Linux-only process checks. The kojo-core lib tests

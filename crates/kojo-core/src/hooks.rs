@@ -357,7 +357,11 @@ fn pin_problem(exe: &str, sha: &str) -> Option<String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let me = current_uid();
+        let Some(me) = current_uid() else {
+            return Some(format!(
+                "cannot read the current user id, so the owner of the hook's kojo binary {exe} cannot be checked"
+            ));
+        };
         if meta.uid() != me && meta.uid() != 0 {
             return Some(format!(
                 "the hook's kojo binary {exe} is owned by another user"
@@ -382,10 +386,19 @@ fn pin_problem(exe: &str, sha: &str) -> Option<String> {
     }
 }
 
-/// The current user's uid, read from /proc or the owner of the home dir (no libc call).
+/// The current user's uid, read once per process: from /proc when it exists (Linux), else from
+/// the owner of a new probe file in the temp dir (no libc call). None when neither works, so the
+/// caller can say so instead of comparing against a guessed uid.
 #[cfg(unix)]
-fn current_uid() -> u32 {
+fn current_uid() -> Option<u32> {
+    static UID: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *UID.get_or_init(read_uid)
+}
+
+#[cfg(unix)]
+fn read_uid() -> Option<u32> {
     use std::os::unix::fs::MetadataExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
     if let Ok(s) = std::fs::read_to_string("/proc/self/status") {
         if let Some(uid) = s
             .lines()
@@ -393,17 +406,31 @@ fn current_uid() -> u32 {
             .and_then(|l| l.split_whitespace().nth(1))
             .and_then(|u| u.parse().ok())
         {
-            return uid;
+            return Some(uid);
         }
     }
-    let probe = std::env::temp_dir().join(format!("kojo-uid-{}", std::process::id()));
-    let uid = std::fs::write(&probe, b"")
-        .ok()
-        .and_then(|_| std::fs::metadata(&probe).ok())
-        .map(|m| m.uid())
-        .unwrap_or(0);
-    let _ = std::fs::remove_file(&probe);
-    uid
+    // create_new never reuses an existing file, so a probe planted by another user (or left by a
+    // crashed run with the same pid) cannot lend us its owner. The counter keeps names unique.
+    static N: AtomicU64 = AtomicU64::new(0);
+    for _ in 0..8 {
+        let probe = std::env::temp_dir().join(format!(
+            "kojo-uid-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let Ok(f) = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe)
+        else {
+            continue;
+        };
+        let uid = f.metadata().ok().map(|m| m.uid());
+        drop(f);
+        let _ = std::fs::remove_file(&probe);
+        return uid;
+    }
+    None
 }
 
 /// Problems with one runtime file: an edited or unpinned guard command, a matcher that misses a
@@ -961,6 +988,23 @@ pub fn binary_warnings(root: &Path) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn current_uid_is_the_owner_of_a_file_we_create_from_any_thread() {
+        use std::os::unix::fs::MetadataExt;
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("mine");
+        std::fs::write(&f, b"").unwrap();
+        let owner = std::fs::metadata(&f).unwrap().uid();
+        let seen: Vec<Option<u32>> = (0..16)
+            .map(|_| std::thread::spawn(current_uid))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .collect();
+        assert!(seen.iter().all(|u| *u == Some(owner)), "{seen:?} vs {owner}");
+    }
 
     fn fake_exe(d: &Path) -> (String, String) {
         let p = d.join("bin/kojo");

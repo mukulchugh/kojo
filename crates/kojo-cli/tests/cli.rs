@@ -1827,6 +1827,33 @@ fn gate_ready_needs_matching_station_and_distinct_sessions() {
     );
     assert_eq!(r.code, 1, "one session for two gates: {}", r.out);
     assert!(r.out.contains("share one session"), "{}", r.out);
+    // The Maker's chat recording a review or proof under its own session is not separation,
+    // even with a different model family claimed.
+    for (name, critic, witness, who) in [
+        ("maker-as-critic.json", "s0", "s2", "Critic proceed"),
+        ("maker-as-witness.json", "s1", "s0", "Witness PASS"),
+    ] {
+        let r = ready(
+            name,
+            vec![
+                verdict("maker", "maker", "s0"),
+                verdict("critic", "critic", critic),
+                verdict("witness", "witness", witness),
+            ],
+        );
+        assert_eq!(r.code, 1, "{name}: {}", r.out);
+        assert!(r.out.contains(&format!("{who} ran in the Maker's session")), "{name}: {}", r.out);
+    }
+    // No Maker verdict: nothing to compare against, so not ready.
+    let r = ready(
+        "no-maker.json",
+        vec![
+            verdict("critic", "critic", "s1"),
+            verdict("witness", "witness", "s2"),
+        ],
+    );
+    assert_eq!(r.code, 1, "{}", r.out);
+    assert!(r.out.contains("no Maker verdict with a session"), "{}", r.out);
 }
 
 #[test]

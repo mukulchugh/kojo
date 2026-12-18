@@ -1,6 +1,6 @@
 # Kojo Diagnose: procedure
 
-Loaded on demand from `SKILL.md` (v2.0.0 keeps `SKILL.md` under 80 lines, #23). The contract, checks and stop rules in `SKILL.md` win over this page.
+Loaded on demand from `SKILL.md`. The contract, checks and stop rules in `SKILL.md` win over this page.
 
 ## Phases
 
@@ -22,7 +22,7 @@ Loaded on demand from `SKILL.md` (v2.0.0 keeps `SKILL.md` under 80 lines, #23). 
 
 ## v2.0.0 additions
 
-### Flaky-test fail rate before and after (#15)
+### Flaky-test fail rate before and after
 1. Before touching code: `$KC flaky --runs 20 -- <test command>`. It runs the command N times and prints `fail rate k/N` and the failing run numbers. Raise N (50, 100) until at least 2 failures show, or report "not reproduced in N runs" as an inconclusive result.
 2. After the fix: the same command and N. Report both rates in the PR (`before 6/20, after 0/20`). A rate of 0/N with N under 3 times the before-denominator-per-failure is "improved, not proven".
 3. Never mark a test flaky-skipped to get green; `kojo-check.py ratchet` blocks new skips.

@@ -1,6 +1,6 @@
 # Worked example: read 50 skill repos in parallel
 
-> **A/B:** loaded on demand, never inline (#35 supersedes #13). Recorder compares runs with and without this file on the skill's eval before keeping it.
+> **A/B:** loaded on demand, never inline. Recorder compares runs with and without this file on the skill's eval before keeping it.
 > **Status:** illustrative. Kojo has not run a live card yet. Real artifacts used: a public skills corpus study (9,136 unique SKILL.md files from 50 GitHub repos).
 
 

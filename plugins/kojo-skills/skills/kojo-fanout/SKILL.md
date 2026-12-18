@@ -48,5 +48,5 @@ The combined post plus **What did not run** (slices dropped, workers that timed 
 Let a worker write to Linear or post anywhere. Exceed the owner's spend budget.
 
 Cost: scales with N. Cap 4 workers, one respawn; say "N minus 1" out loud on a dropout.
-Feedback: when this skill gave wrong or missing guidance, open a `kojo-lessons` proposal with the run link and the line that misled you (#16).
+Feedback: when this skill gave wrong or missing guidance, open a `kojo-lessons` proposal with the run link and the line that misled you.
 References: [procedure](references/procedure.md), [worked example](references/worked-example.md).

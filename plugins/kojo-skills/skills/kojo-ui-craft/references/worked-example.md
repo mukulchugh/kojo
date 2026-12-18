@@ -1,6 +1,6 @@
 # Worked example: states for a list screen
 
-> **A/B:** loaded on demand, never inline (#35 supersedes #13). Recorder compares runs with and without this file on the skill's eval before keeping it.
+> **A/B:** loaded on demand, never inline. Recorder compares runs with and without this file on the skill's eval before keeping it.
 > **Status:** illustrative. A typical React app with a component library and a `DESIGN.md` that names its motion library and active pattern.
 
 **Card:** rebuild the projects list with search, a create button and row actions.

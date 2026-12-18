@@ -1,6 +1,6 @@
 # Kojo Docs PR: procedure
 
-Loaded on demand from `SKILL.md` (v2.0.0 keeps `SKILL.md` under 80 lines, #23). The contract, checks and stop rules in `SKILL.md` win over this page.
+Loaded on demand from `SKILL.md`. The contract, checks and stop rules in `SKILL.md` win over this page.
 
 ## Steps
 

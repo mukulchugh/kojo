@@ -62,5 +62,5 @@ The four-mode table plus **What did not run** (screen reader not run, states unr
 Edit app code. Put customer data or tokens in screenshots. Pass a check you did not run.
 
 Cost: medium. Four modes per changed screen; cap at the screens the criteria name.
-Feedback: when this skill gave wrong or missing guidance, open a `kojo-lessons` proposal with the run link and the line that misled you (#16).
+Feedback: when this skill gave wrong or missing guidance, open a `kojo-lessons` proposal with the run link and the line that misled you.
 References: [a11y and visual checklist](references/a11y-and-visual-checklist.md), [worked example](references/worked-example.md).

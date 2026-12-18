@@ -48,5 +48,5 @@ Round post or settled post plus **What did not run** (facts not yet looked up).
 ## Never
 Write the spec here. Answer a gate decision for the owner. Let a subagent post. Use another agent's yes as the owner's.
 
-Feedback: when this skill gave wrong or missing guidance, open a `kojo-lessons` proposal with the run link and the line that misled you (#16).
+Feedback: when this skill gave wrong or missing guidance, open a `kojo-lessons` proposal with the run link and the line that misled you.
 References: [procedure](references/procedure.md), [worked example](references/worked-example.md).

@@ -1,6 +1,6 @@
 # Worked example: a status column on a list screen
 
-> **A/B:** loaded on demand, never inline (#35 supersedes #13). Recorder compares runs with and without this file on the skill's eval before keeping it.
+> **A/B:** loaded on demand, never inline. Recorder compares runs with and without this file on the skill's eval before keeping it.
 > **Status:** illustrative. A typical Next.js and Tailwind app with a `packages/ui` library and a `DESIGN.md`.
 
 **Card:** add a "Last run" status column to the jobs list.

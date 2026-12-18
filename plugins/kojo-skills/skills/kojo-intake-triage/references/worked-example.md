@@ -1,6 +1,6 @@
 # Worked example: triage a production monitoring alert
 
-> **A/B:** loaded on demand, never inline (#35 supersedes #13). Recorder compares runs with and without this file on the skill's eval before keeping it.
+> **A/B:** loaded on demand, never inline. Recorder compares runs with and without this file on the skill's eval before keeping it.
 > **Status:** illustrative. A typical monitoring alert (PostHog, Datadog or similar) that fired twice in one morning with "OPENAI_WEBHOOK_SECRET is not configured" (20 hits).
 
 

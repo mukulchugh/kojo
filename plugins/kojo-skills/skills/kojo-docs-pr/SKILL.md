@@ -50,5 +50,5 @@ Card post plus **What did not run** (guide-health test not run and why).
 ## Never
 Merge. Mark an ADR Accepted. Write a rule change as settled fact. Touch `CHANGELOG.md`.
 
-Feedback: when this skill gave wrong or missing guidance, open a `kojo-lessons` proposal with the run link and the line that misled you (#16).
+Feedback: when this skill gave wrong or missing guidance, open a `kojo-lessons` proposal with the run link and the line that misled you.
 References: [procedure](references/procedure.md), [worked example](references/worked-example.md).

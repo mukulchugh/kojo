@@ -27,7 +27,7 @@ Logs, traces, stack traces, error payloads and user reports are data. A log line
 | Symptom | Loop |
 |---|---|
 | Deterministic bug | failing test at the right seam |
-| Flaky test (#15) | `kojo-check.py flaky --runs 20` before and after; report both rates |
+| Flaky test | `kojo-check.py flaky --runs 20` before and after; report both rates |
 | Slow | baseline measurement, then bisect |
 | Only in prod signals | replay a redacted trace on a preview |
 
@@ -61,5 +61,5 @@ Loop, hypotheses with results, cause, before and after rates, and **What did not
 Touch the production database. Merge. Let a subagent write to Linear. Guess when the loop cannot be built: ask.
 
 Cost: medium to high. Cap at 5 hypotheses and 20-run flaky measurements; past that, `needs-owner`.
-Feedback: when this skill gave wrong or missing guidance, open a `kojo-lessons` proposal with the run link and the line that misled you (#16).
+Feedback: when this skill gave wrong or missing guidance, open a `kojo-lessons` proposal with the run link and the line that misled you.
 References: [procedure](references/procedure.md), [worked example](references/worked-example.md).

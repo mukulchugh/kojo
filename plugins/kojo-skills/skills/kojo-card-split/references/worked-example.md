@@ -1,6 +1,6 @@
 # Worked example: split the filter stack merge
 
-> **A/B:** loaded on demand, never inline (#35 supersedes #13). Recorder compares runs with and without this file on the skill's eval before keeping it.
+> **A/B:** loaded on demand, never inline. Recorder compares runs with and without this file on the skill's eval before keeping it.
 > **Status:** illustrative. A typical Next.js monorepo (`apps/web`, `packages/ui`) whose folder `AGENTS.md` lists known gaps; names and numbers are examples.
 
 

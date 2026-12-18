@@ -1,6 +1,6 @@
 # Kojo Inquiry: procedure
 
-Loaded on demand from `SKILL.md` (v2.0.0 keeps `SKILL.md` under 80 lines, #23). The contract, checks and stop rules in `SKILL.md` win over this page.
+Loaded on demand from `SKILL.md`. The contract, checks and stop rules in `SKILL.md` win over this page.
 
 ## Pick the mode
 
@@ -23,6 +23,6 @@ Loaded on demand from `SKILL.md` (v2.0.0 keeps `SKILL.md` under 80 lines, #23). 
 
 ## Explain mode
 
-- **How:** a read-only subagent explores and writes what a senior engineer new to the area needs to start.
+- **How:** a read-only subagent in a fresh context explores and writes what a senior engineer new to the area needs to start.
 - **Why:** from the record, not the code: the commits and PR threads that introduced and changed it. Mark inferences as inferences; say what the record does not answer.
 - No PR. A needed change goes back to Desk as a card.

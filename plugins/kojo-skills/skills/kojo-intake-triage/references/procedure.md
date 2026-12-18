@@ -1,6 +1,6 @@
 # Kojo Intake and Triage: procedure
 
-Loaded on demand from `SKILL.md` (v2.0.0 keeps `SKILL.md` under 80 lines, #23). The contract, checks and stop rules in `SKILL.md` win over this page.
+Loaded on demand from `SKILL.md`. The contract, checks and stop rules in `SKILL.md` win over this page.
 
 ## Steps
 
@@ -19,13 +19,13 @@ Write the brief to last: behavior and contracts, not file paths or line numbers,
 
 ## v2.0.0 additions
 
-### Orchestrator pre-picking (#21)
+### Orchestrator pre-picking
 Every card gets one line: `Skills: kojo-spec-freeze, kojo-design-system`. Rules: 1 to 3 skills, all on the next station's menu (`station-security-matrix.md`), most specific first. Research basis: routing accuracy fell from 73.6% to 27.4% with large skill menus, while orchestrator pre-picking held about 74% (arXiv 2610.18522). The station loads exactly these; if it needs another, it says so on the card instead of browsing.
 
-### Daily proactive cap (#14)
+### Daily proactive cap
 Before filing an `origin:proactive` card from Watch or Foreman: `$KC cap --station <watch|foreman> --cap 3 --state <file>`. Exit 16 means the station already filed 3 today (Asia/Calcutta date): append the signal to the station's digest instead. After filing, rerun with `--record`.
 
-### Dry-run gate (#38)
+### Dry-run gate
 After each manual test card finishes: `$KC dryrun --state <file> --record --card <KEY>-<id> --result PASS|FAIL --human-fixes <n>`. `$KC dryrun --state <file>` exits 0 only when the last 5 records are PASS with 0 human code fixes. Until then Desk keeps the relay, queue schedules and auto-triggers off and says so in the daily digest.
 
 ### Rule of Two split

@@ -48,5 +48,5 @@ The breakdown plus **What did not run** (estimates not measured, dependencies as
 ## Never
 Create more cards than the owner approved. Skip a blocking edge. Describe slices in code instead of plain words.
 
-Feedback: when this skill gave wrong or missing guidance, open a `kojo-lessons` proposal with the run link and the line that misled you (#16).
+Feedback: when this skill gave wrong or missing guidance, open a `kojo-lessons` proposal with the run link and the line that misled you.
 References: [procedure](references/procedure.md), [worked example](references/worked-example.md).

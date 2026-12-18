@@ -2,6 +2,7 @@
 //! Simple outside (`kojo init`, `kojo doctor`, one `kojo.json`), deterministic inside.
 
 mod doctor;
+mod gh;
 mod init;
 mod mcp;
 
@@ -345,9 +346,12 @@ enum Gate {
     },
     /// Ready for the owner, from a normalized PR snapshot (vcs adapter JSON). 0 ready, 1 not, 3 unknown.
     Ready {
-        /// PrSnapshot JSON file, or - for stdin.
+        /// PrSnapshot JSON file, or - for stdin (what the edge passes).
+        #[arg(long, required_unless_present = "pr", conflicts_with = "pr")]
+        snapshot: Option<PathBuf>,
+        /// GitHub PR number: build the snapshot with the gh CLI (manual mode, no edge).
         #[arg(long)]
-        snapshot: PathBuf,
+        pr: Option<u64>,
         #[arg(long)]
         sha: String,
         #[arg(long)]
@@ -508,6 +512,7 @@ fn run_check(a: CheckArgs) -> i32 {
         } => gates::pr_body(&file, docs, max_lines),
         Gate::Ready {
             snapshot,
+            pr,
             sha,
             base,
             stop_label,
@@ -527,8 +532,13 @@ fn run_check(a: CheckArgs) -> i32 {
                     return emit(&r.done(3), a.json);
                 }
             };
+            let snap = match (pr, snapshot) {
+                (Some(n), _) => gh::pr_snapshot(&ctx.root, n, &base, &sha),
+                (None, Some(p)) => read_snapshot(&p),
+                (None, None) => Err("pass --pr N or --snapshot FILE".into()),
+            };
             gates::ready(
-                read_snapshot(&snapshot),
+                snap,
                 &gates::ReadyArgs {
                     sha: &sha,
                     base: &base,

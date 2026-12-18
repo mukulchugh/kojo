@@ -18,7 +18,7 @@ Kojo turns an ask into a reviewed PR on `staging`. It never ships. The owner alo
 - Gates are scripts: `kojo-check.py` in this plugin (`$KOJO_PLUGIN_ROOT`, or `${CLAUDE_PLUGIN_ROOT}` in Claude Code). Repo settings and the ratchet baseline live in one file, `kojo.json` at the repo root (`schemas/kojo.schema.json`, checked by `kojo-check.py config`). Read it first; if it is missing or invalid, stop at `needs-owner` with its `FIX:` lines (the owner runs `/kojo-init`). Only the owner changes it.
 
 ## Guardrails
-- G1 Ready = `kojo-check.py ready` exit 0 on the PR head SHA. Pending or unknown is not ready. A new push voids verdicts.
+- G1 Ready = `kojo check ready --pr N --sha S --verdicts F` exit 0 on the PR head SHA. F holds the Maker's verdict (its session and model family) and a PASS from Critic, Witness and (when flagged) Sentinel, each from its own fresh session, never the Maker's. Pending or unknown is not ready. A new push voids verdicts.
 - G2 Maker shepherds with `kojo-check.py watch` exit codes. No merge step.
 - G3 Send each failure once (`failsig`). Caps: 3 review rounds, 3 `[ci-fix]` commits.
 - G4 Queue: backoff 10 s to 5 min, stall kill 5 min, respawn cap 3, stop flag owner-only.

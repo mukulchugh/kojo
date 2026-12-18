@@ -53,5 +53,5 @@ State matrix plus **What did not run** (states not reachable on the preview, vie
 ## Never
 Invent copy or claims. Add a modal when nothing needs interrupting. Polish past round two.
 
-Feedback: when this skill gave wrong or missing guidance, open a `kojo-lessons` proposal with the run link and the line that misled you (#16).
+Feedback: when this skill gave wrong or missing guidance, open a `kojo-lessons` proposal with the run link and the line that misled you.
 References: [UI states and craft](references/ui-states-and-craft.md), [worked example](references/worked-example.md).

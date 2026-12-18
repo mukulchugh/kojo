@@ -1,6 +1,6 @@
 # Kojo Lessons: procedure
 
-Loaded on demand from `SKILL.md` (v2.0.0 keeps `SKILL.md` under 80 lines, #23). The contract, checks and stop rules in `SKILL.md` win over this page.
+Loaded on demand from `SKILL.md`. The contract, checks and stop rules in `SKILL.md` win over this page.
 
 ## Steps
 
@@ -14,14 +14,14 @@ Loaded on demand from `SKILL.md` (v2.0.0 keeps `SKILL.md` under 80 lines, #23). 
 
 ## v2.0.0 additions
 
-### Feedback hook (#16)
+### Feedback hook
 Every Kojo skill ends with a Feedback line. A station that hit wrong or missing guidance posts on the card: skill name, the line, what happened, run link. Recorder collects these weekly; two hits on one line make a lessons class.
 
-### Gate for model-written skills (#28)
-SkillsBench measured model-written skills at 8.1 to 11.5 points worse than no skill. So: run `evals/behavioral/` recipes with and without the change on held-out scenarios, k=5 runs each, and report pass^k (all k pass) for both. Ship only if pass^k improves and no held-out case regresses. The owner reviews the diff on the Kojo PR.
+### Gate for model-written skills
+Model-written skills can do worse than no skill. Run `evals/behavioral/` recipes with and without the change on held-out scenarios, k=5 runs each, and report pass^k (all k pass) for both. Ship only if pass^k improves and no held-out case regresses. The owner reviews the diff on the Kojo PR.
 
-### Unused-skill retirement (#33)
+### Unused-skill retirement
 Weekly: `kojo-check.py unused --log <usage.jsonl> --days 30` lists Kojo skills with no load in 30 days (exit 18). Each becomes a retirement proposal (fold into a sibling or `KOJO-RULES.md`), never an automatic delete.
 
-### Model releases (#33)
+### Model releases
 When a station's model changes, rerun the trigger suite and the behavioral recipes (pass^k) before the switch; a drop is a `needs-owner` note with both numbers.

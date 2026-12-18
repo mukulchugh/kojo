@@ -1,6 +1,6 @@
 # Worked example: dry run in a fresh repo
 
-> **A/B:** loaded on demand, never inline (#35 supersedes #13). Recorder compares runs with and without this file on the skill's eval before keeping it.
+> **A/B:** loaded on demand, never inline. Recorder compares runs with and without this file on the skill's eval before keeping it.
 > **Status:** illustrative. Kojo has not run a live card yet. Real artifacts used: the `kojo-setup.sh` script in this plugin and its rerun test (`scripts/tests/test_kojo_setup.py`).
 
 

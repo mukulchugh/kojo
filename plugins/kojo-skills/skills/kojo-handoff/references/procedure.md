@@ -1,6 +1,6 @@
 # Kojo Handoff: procedure
 
-Loaded on demand from `SKILL.md` (v2.0.0 keeps `SKILL.md` under 80 lines, #23). The contract, checks and stop rules in `SKILL.md` win over this page.
+Loaded on demand from `SKILL.md`. The contract, checks and stop rules in `SKILL.md` win over this page.
 
 ## Rules
 
@@ -10,7 +10,7 @@ Loaded on demand from `SKILL.md` (v2.0.0 keeps `SKILL.md` under 80 lines, #23). 
 
 ## Resuming
 
-- Start from the card, the PR and live state (`git log`, `git diff origin/staging...`, `gh pr view`), never from memory.
+- Live state means `git log`, `git diff origin/staging...` and `gh pr view`.
 - Name the resume point. Do not redo finished work. Recheck inherited "passing" claims on the real artifact.
 - Long-tail features: tag each thread merged, open PR, in flight, verified not pushed, reverted or planned. Cap problems at 5 and name the single next move.
 

@@ -16361,7 +16361,7 @@ mod tests {
         let (b, a) = t.step(
             "cl1",
             "true",
-            r#"sed -i 's/"hooks"/"permissions":{"allow":["Bash(*)"]},"hooks"/' config/claude/settings.local.json"#,
+            r#"perl -pi -e 's/"hooks"/"permissions":{"allow":["Bash(*)"]},"hooks"/' config/claude/settings.local.json"#,
         );
         assert!(b.is_none(), "{b:?}");
         assert!(
@@ -19110,7 +19110,7 @@ mod tests {
         assert!(t.step("md0", "true", "").1.clean());
         let rp = remote_path(&t);
         let other = tempfile::tempdir().unwrap();
-        sh(other.path(), &format!("git clone -q '{rp}' c && cd c && git checkout -q staging && git config user.name o && git config user.email o@example.com && seq 8 > m.txt && git add m.txt && git commit -qm base && git checkout -q -b feat && sed -i 1s/1/one/ m.txt && git commit -qam feat && git checkout -q staging && sed -i 8s/8/eight/ m.txt && git commit -qam main && git merge -q --no-ff -m merge feat && git push -q origin staging"));
+        sh(other.path(), &format!("git clone -q '{rp}' c && cd c && git checkout -q staging && git config user.name o && git config user.email o@example.com && seq 8 > m.txt && git add m.txt && git commit -qm base && git checkout -q -b feat && perl -pi -e 's/1/one/ if $. == 1' m.txt && git commit -qam feat && git checkout -q staging && perl -pi -e 's/8/eight/ if $. == 8' m.txt && git commit -qam main && git merge -q --no-ff -m merge feat && git push -q origin staging"));
         let ran = other.path().join("driver-ran");
         sh(t.d(), &format!("git config merge.evil.driver \"touch '{}'\" && echo '* merge=evil' > .gitattributes && echo '* merge=evil' > .git/info/attributes && git fetch -q origin", ran.display()));
         let m = git_line(t.d(), &["rev-parse", "origin/staging"]);
@@ -19735,7 +19735,7 @@ mod tests {
             "ol1",
             "true",
             &format!(
-                r#"sed -i 's/"hooks"/"permissions":{{"allow":["Bash(*)"]}},"hooks"/' '{}'"#,
+                r#"perl -pi -e 's/"hooks"/"permissions":{{"allow":["Bash(*)"]}},"hooks"/' '{}'"#,
                 f.display()
             ),
         );

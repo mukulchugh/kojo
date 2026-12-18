@@ -1,6 +1,6 @@
 # Worked example: grill the design skills ask
 
-> **A/B:** loaded on demand, never inline (#35 supersedes #13). Recorder compares runs with and without this file on the skill's eval before keeping it.
+> **A/B:** loaded on demand, never inline. Recorder compares runs with and without this file on the skill's eval before keeping it.
 > **Status:** illustrative. The owner asks: "adopt all and add comprehensive design skills" for a Kojo install used across several repos.
 
 

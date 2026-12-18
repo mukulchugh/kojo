@@ -81,7 +81,7 @@ Six data contracts. Every station and adapter speaks only these (`kojo_core::pro
   - **New remote or URL.** `git remote add` or `set-url` made by the agent is restored and blocked (it changes where a push can go); the owner adds remotes.
 - **The guard is a guardrail, not the lock.** It splits commands shell-style (nested `sh -c`, `eval`, `$(...)`, wrappers, argv[0] basename), parses git argv and canonicalizes paths, but a determined process can still route around a hook. Branch protection on the VCS host (no direct push to the base, required reviews, no auto-merge) is the real lock; set it up on every repo.
 - **Gates trust only the base.** Gate rules come from `kojo.json` committed at the merge-base with the base branch (`git show <merge-base>:kojo.json`), never from the working tree. `kojo.json` itself is always protected in `scope` and always blocked in `tier0`. Diffs run with `--no-renames -z`, so a rename is checked at both paths.
-- **Ready needs verdicts, not SHAs.** `kojo check ready --verdicts <file>` needs a structured PASS verdict on the head SHA from Critic and Witness, and from Sentinel when `--flagged` or any `flag:*` label is set.
+- **Ready needs verdicts, not SHAs.** `kojo check ready --verdicts <file>` needs a structured PASS verdict on the head SHA from Critic and Witness, and from Sentinel when `--flagged` or any `flag:*` label is set. Each comes from its own session, and none from the Maker's: the Maker's own verdict names its session, and without one ready fails.
 - **Hard caps.** `maxWipPrs <= 5`, `maxSliceLines <= 1000`. Configs can tighten, never loosen.
 - **Owner-only config.** `kojo.json` must sit in `protectedPaths` and `tier0BlockedPaths`. Edits need the owner's yes.
 
@@ -167,7 +167,7 @@ kojo init  ->  kojo init --baseline  ->  kojo doctor  ->  kojo try  ->  kojo ins
 | `kojo check ratchet` | 0 | 21 worse |
 | `kojo check protected-paths` | 0 | 22 protected path touched |
 | `kojo check hash spec\|contract` | 0 | 1 |
-| `kojo check ready --snapshot FILE` | 0 | 1 not ready, 3 unknown |
+| `kojo check ready --snapshot FILE\|--pr N` | 0 | 1 not ready, 3 unknown |
 | `kojo guard` | 0 allow or ask | 2 deny |
 | `kojo guard --post` | 0 no protected change | 2 restored and blocked |
 | `kojo try [--json] [--keep] [--dry-run]` | 0 (warnings allowed) | 1 gate failed, 2 preflight stop (kojo.json or doctor), 3 unknown |
@@ -179,7 +179,7 @@ kojo init  ->  kojo init --baseline  ->  kojo doctor  ->  kojo try  ->  kojo ins
 | `kojo routines list\|print\|prompt\|install` | 0 | 1 or 2 unknown runtime or routine |
 | `kojo mcp` | stdio JSON-RPC server (read-only tools) | |
 
-- `kojo check ready` reads a normalized `PrSnapshot` from the vcs adapter. Gates never call a vendor API.
+- `kojo check ready` reads a normalized `PrSnapshot` from the vcs adapter: the edge passes `--snapshot`, and `--pr N` builds one with the gh CLI (manual mode, no edge). A read that fails is unknown. Gates never call a vendor API.
 
 ---
 

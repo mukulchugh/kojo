@@ -71,6 +71,8 @@ export class EndpointRuntime implements RuntimeClient {
 export function createRuntime(ref: AdapterSlot, queue: QueueClient, opts: CallOptions = {}): RuntimeClient {
   if (hasEndpoint(ref)) return new EndpointRuntime(ref, opts);
   if (ref.kind === "manual") return new ManualRuntime(queue);
+  // cmux: one acpmux session per station run, through the kojo binary's own adapter.
+  if (ref.kind === "cmux") return new EndpointRuntime({ ...ref, command: "kojo cmux-runtime" }, opts);
   throw new Error("runtime kind " + ref.kind + " has no built-in edge client; set adapters.runtime.command or adapters.runtime.webhook");
 }
 

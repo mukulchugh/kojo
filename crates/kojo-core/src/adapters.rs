@@ -128,6 +128,7 @@ pub const CATALOG: &[AdapterSpec] = &[
     spec!(Runtime, "grok", "Grok", detect_bins: &["grok"], detect_paths: &[".grok"], skills_target: Some("~/.agents/skills")),
     spec!(Runtime, "pi", "Pi", detect_bins: &["pi"], detect_paths: &[".pi"], skills_target: Some("~/.pi/agent/skills")),
     spec!(Runtime, "opencode", "OpenCode", detect_bins: &["opencode"], detect_paths: &[".opencode", "opencode.json"], skills_target: Some("~/.config/opencode/skills")),
+    spec!(Runtime, "cmux", "cmux (one acpmux session per station run: kojo cmux-runtime)", detect_bins: &["cmux"]),
     spec!(Runtime, "manual", "Manual (a human runs each station)"),
     spec!(Runtime, "custom", "Custom runner (command or webhook)", needs_endpoint: true),
     // vcs

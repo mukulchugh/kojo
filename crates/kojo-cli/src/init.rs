@@ -785,7 +785,7 @@ fn wire_mcp(root: &Path, out: &mut Out) {
 /// Installer harness name for a runtime adapter kind.
 fn harness_for(kind: &str) -> &str {
     match kind {
-        "claude-code" => "claude",
+        "claude-code" | "cmux" => "claude",
         "manual" => "custom --target <dir>",
         "custom" => "custom --target <dir>",
         k => k,

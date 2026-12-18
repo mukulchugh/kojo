@@ -65,6 +65,17 @@ Expect a [lockfile](plugins/kojo-skills/skills.lock.json) match and an `OK` resu
 2. **Assign the stations.** Each station is an agent role. Follow the [setup checklist](SETUP.md) to configure branch protections, connect your tracker and pair the [shared prompt](shared-template.md) with each [station card](stations/). Keep the writer and its reviewers on different model vendors.
 3. **Start with manual handoffs.** Desk records the request and assigns the first station. Every station reads the same card and updates its label at handoff. Plan on 20 manual cards. Before enabling [automated routing](upstash-plan.md), check that [five in a row passed without human code fixes](KOJO-RULES.md).
 
+### Run stations on cmux
+
+Set `"runtime": {"kind": "cmux"}` in `kojo.json` (the edge worker then calls `kojo cmux-runtime`), or pipe one request to it yourself: `echo '{"slot":"runtime","op":"dispatch","payload":{"station":"critic","workItemId":"KEY-12","sha":"<sha>","freshContext":true}}' | kojo cmux-runtime`. Add `--dry-run` to print the plan and start nothing.
+
+- Each run is a fresh acpmux session named `<card>-<station>-<sha7>` (`-2`, `-3` on a rerun). The name is the run id.
+- Maker, Scribe and Foreman run on Claude Code with `approve-edits`, in their own worktree on `kojo/<KEY>-<id>-<slug>` from `origin/<base>`. Kojo wires the guard there first, and refuses when the base has no `kojo.json`. Critic, Sentinel, Recorder, Inquiry and Watch run on Codex with `--policy review`. Witness and Spec run on Claude Code with `approve-reads`.
+- The prompt holds the station's instructions, the card and frozen spec from `.kojo/cards/<ID>.md` (`adapters.runtime.options.cardsDir` or `KOJO_CMUX_CARDS_DIR`), and the head SHA.
+- `options.workspace` (or `KOJO_CMUX_WORKSPACE`) opens each chat as a tab in that cmux workspace.
+- **Identity.** Each session takes its GitHub identity from a cmux harness profile, never from the prompt or `kojo.json`. Kojo uses `KOJO_CMUX_PROFILE_<STATION>`, then `options.profiles.<station>`, then `claude-kojo-maker`, `codex-kojo-reviewer` or `claude-kojo-reviewer` when that profile exists, and otherwise the plain harness with your own `gh` sign-in. To set up a profile, run `cmux harness add claude-kojo-maker --example claude --env GIT_AUTHOR_NAME=... --env GIT_AUTHOR_EMAIL=... --env GIT_COMMITTER_NAME=... --env GIT_COMMITTER_EMAIL=...`, then `cmux harness secret set claude-kojo-maker GH_TOKEN`, which stores the token in the Keychain. With `options.makerFork` (`owner/name`), Maker pushes to a `kojo-fork` remote and opens the PR from the fork.
+- `KOJO_CMUX_REHEARSAL=1` tells writers to commit locally and never push. `KOJO_CMUX_START_REF` starts the worktree from another ref.
+
 ## When is a change ready?
 
 **Every verdict belongs to one commit.** Critic and Witness can work in parallel on the latest commit, identified by its head SHA. The CLI requires a Sentinel verdict for any `flag:*` label on the PR, including `flag:security` and `flag:migration`. A fix or rebase changes the SHA and starts the checks again.

@@ -147,6 +147,15 @@ enum Cmd {
         #[command(subcommand)]
         what: LintWhat,
     },
+    /// Runtime adapter for cmux: reads one {"slot":"runtime","op":"dispatch","payload":StationJob}
+    /// on stdin, starts a fresh acpmux session for it, answers {"ok":true,"result":"<session>"}.
+    CmuxRuntime {
+        #[arg(long)]
+        repo_root: Option<PathBuf>,
+        /// Print the plan (session, profile, policy, worktree, command, prompt); start nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Install hash-pinned skills for a runtime.
     Install {
         #[arg(long, required_unless_present_any = ["verify", "write_lock"])]
@@ -893,6 +902,68 @@ fn cfg_value(root: &Path) -> Option<serde_json::Value> {
     config::load(root).ok().map(|c| c.raw)
 }
 
+fn run_cmux_runtime(repo_root: Option<&Path>, dry_run: bool) -> i32 {
+    use kojo_core::cmux;
+    let reply = |r: Result<serde_json::Value, String>| match r {
+        Ok(v) => {
+            println!("{}", serde_json::json!({"ok": true, "result": v}));
+            0
+        }
+        Err(e) => {
+            println!("{}", serde_json::json!({"ok": false, "error": e}));
+            eprintln!("ERROR {e}");
+            1
+        }
+    };
+    let root = resolve_root(repo_root);
+    let go = || -> Result<serde_json::Value, String> {
+        let mut input = String::new();
+        std::io::stdin()
+            .read_to_string(&mut input)
+            .map_err(|e| e.to_string())?;
+        let req: serde_json::Value =
+            serde_json::from_str(&input).map_err(|e| format!("request is not JSON: {e}"))?;
+        if req.get("op").and_then(|v| v.as_str()) != Some("dispatch") {
+            return Err("the cmux runtime only answers op dispatch".into());
+        }
+        let job: kojo_core::adapters::StationJob =
+            serde_json::from_value(req.get("payload").cloned().unwrap_or_default())
+                .map_err(|e| format!("payload is not a StationJob: {e}"))?;
+        let cfg = cfg_value(&root).ok_or("no kojo.json here: run kojo init first")?;
+        let s = |p: &str, d: &str| {
+            cfg.pointer(p)
+                .and_then(|v| v.as_str())
+                .unwrap_or(d)
+                .to_string()
+        };
+        let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+        let ctx = cmux::Ctx {
+            repo_root: root.clone(),
+            app_repo: s("/repo/name", ""),
+            base: s("/repo/defaultBaseBranch", "staging"),
+            prefix: s("/repo/branchPrefix", "kojo/"),
+            home: std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .ok_or("HOME is not set")?,
+            opts: cmux::Opts::from(cfg.pointer("/adapters/runtime/options"), &env),
+        };
+        let run = cmux::station_run(&job.station)
+            .ok_or_else(|| format!("station {} is not dispatched on cmux", job.station))?;
+        let known = cmux::known_profiles();
+        let profile = cmux::profile(&job.station, &run, &ctx.opts, &env, &|p| {
+            known.iter().any(|k| k == p)
+        })?;
+        let instructions = kojo_core::stations::print(&job.station, Some(&cfg)).unwrap_or_default();
+        let card = std::fs::read_to_string(cmux::card_path(&ctx, &job.work_item_id)).ok();
+        let plan = cmux::plan(&job, &ctx, &instructions, card.as_deref(), profile)?;
+        if dry_run {
+            return Ok(cmux::plan_json(&plan, &job));
+        }
+        cmux::execute(&plan, &job, &ctx).map(serde_json::Value::from)
+    };
+    reply(go())
+}
+
 fn run_station(what: StationWhat) -> i32 {
     match what {
         StationWhat::List => {
@@ -1083,6 +1154,7 @@ fn main() {
             keep,
             dry_run,
         } => run_try(&resolve_root(repo_root.as_deref()), json, keep, dry_run),
+        Cmd::CmuxRuntime { repo_root, dry_run } => run_cmux_runtime(repo_root.as_deref(), dry_run),
         Cmd::Install {
             harness,
             target,

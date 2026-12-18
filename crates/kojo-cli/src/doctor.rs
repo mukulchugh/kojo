@@ -482,7 +482,7 @@ fn checks(root: &Path) -> Vec<Check> {
             None => warn(
                 "skills",
                 "no skills plugin found from this repo and no Kojo skills in ~/.claude/skills",
-                "kojo install --harness claude --source <kojo clone>/plugins/kojo-skills   (or /plugin marketplace add mukulchugh/kojo, then /plugin install kojo-skills@kojo)",
+                "kojo install --harness claude --source <kojo clone>/plugins/kojo-skills   (or /plugin marketplace add <owner>/kojo, then /plugin install kojo-skills@kojo)",
             ),
         }),
     }

@@ -3,7 +3,7 @@ name: kojo-docs-pr
 description: "Writes the Scribe docs PR after a Kojo PR merges to staging and logs every decision that change made in the repo's own homes (Proposed ADR plus index row, folder AGENTS.md or guides, platform-limits file, DESIGN.md for design decisions), with Decisions logged and Guide changes sections in the PR body. Use when a PR merged to staging, a merged change added or changed a reusable primitive or token, or the owner says log this decision or update the docs. Do not use for unmerged work, to edit an accepted ADR, CHANGELOG or release notes, or for card posts (KOJO-RULES writing rules cover those)."
 metadata:
   station: Scribe
-  version: "2.1.0"
+  version: "2.2.0"
 ---
 
 # Kojo Docs PR

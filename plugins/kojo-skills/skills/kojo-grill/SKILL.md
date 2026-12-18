@@ -3,7 +3,7 @@ name: kojo-grill
 description: "Interviews the owner in numbered rounds, each question with a recommended answer, until every branch of the design tree is settled; sharpens the glossary and flags hard decisions for the log. Use when, before any spec, an ask is vague, large, risky or has fuzzy or clashing terms, or the owner says grill me, stress-test this or poke holes. Do not use for facts you can look up (use kojo-inquiry), for cards whose answers are settled (kojo-spec-freeze), or for logging decisions after merge (kojo-docs-pr)."
 metadata:
   station: Desk, Spec, Scribe
-  version: "2.1.0"
+  version: "2.2.0"
 ---
 
 # Kojo Grill

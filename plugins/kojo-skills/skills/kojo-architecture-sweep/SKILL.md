@@ -3,7 +3,7 @@ name: kojo-architecture-sweep
 description: "Finds where a codebase is hard for agents to change or test, using a fixed vocabulary (module, interface, depth, seam, adapter, deletion test) and churn data, and returns at most 5 ranked origin:proactive proposal cards, never code. Use for Foreman's scheduled sweep, a hot-spot audit, when Critic or Spec must judge module shape or a test seam, or when the owner says this code is a mess or why is this so hard to change. Do not use to change code (use kojo-build), to explain how code works (kojo-inquiry), or to fix repeated agent mistakes (kojo-lessons)."
 metadata:
   station: Foreman, Critic
-  version: "2.1.0"
+  version: "2.2.0"
 ---
 
 # Kojo Architecture Sweep

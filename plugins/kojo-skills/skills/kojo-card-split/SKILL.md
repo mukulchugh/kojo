@@ -3,7 +3,7 @@ name: kojo-card-split
 description: "Splits a frozen spec or large card into vertical sub-cards, each under about 1,000 changed lines and one fresh context window, with blocking edges, an expand-migrate-contract path for wide refactors, and a plan gate. Use when a slice would exceed the G9 cap, route:large work needs a plan, shared files force ordering, or the owner says break this down or this is too big. Do not use for a card that already fits one slice (use kojo-spec-freeze), and do not create cards for tier:2, route:large or route:product before the owner's yes."
 metadata:
   station: Spec, Desk
-  version: "2.1.0"
+  version: "2.2.0"
 ---
 
 # Kojo Card Split

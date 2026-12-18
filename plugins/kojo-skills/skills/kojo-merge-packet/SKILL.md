@@ -3,7 +3,7 @@ name: kojo-merge-packet
 description: "Builds the one-screen merge packet for the owner only when readyForOwner is true on the PR's current head SHA: proof links, criteria, tier and three risk axes, must-look files, ordered migrations with rollback, What did not run, and the steps only the owner takes. Also writes the daily decisions digest. Use when Witness reports every criterion PASS, or the owner asks is this ready, ship it or what do I need to merge. Do not use while any gate, check, thread or conflict is pending (send the card back), to merge, or for docs and decision logging (kojo-docs-pr)."
 metadata:
   station: Desk, Recorder
-  version: "2.1.0"
+  version: "2.2.0"
 ---
 
 # Kojo Merge Packet

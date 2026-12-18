@@ -3,7 +3,7 @@ name: kojo-diagnose
 description: "Finds and fixes the root cause of broken, flaky or slow behavior by building a red/green loop first, measuring flaky fail rate before and after, testing ranked falsifiable hypotheses, and landing a regression test. Use when a route:bug card, a failing check or a Watch signal has a cause that is not obvious, or the owner says why is this broken, this is flaky or prod is throwing. Do not use when the cause is known and specified (use kojo-build), for proof on a finished PR (kojo-witness-proof), for prod config fixes only the owner can apply (needs-owner), or against production data."
 metadata:
   station: Maker, Watch, Witness
-  version: "2.1.0"
+  version: "2.2.0"
 ---
 
 # Kojo Diagnose

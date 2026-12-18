@@ -3,7 +3,7 @@ name: kojo-intake-triage
 description: "Classifies a new ask, bug report, scanner alert or Watch signal into a Kojo card: verbatim ask, dedup, route, computed tier, add-only flags, triage table, next station, and the 1 to 3 Kojo skills the next station should load. Enforces the daily proactive-card cap and the 5-manual-card dry-run gate. Use when anything new lands on the Kojo Linear team or Triage inbox, or the owner says add this, file this or make a card. Do not use to interview the owner about a vague ask (use kojo-grill), to write a spec (kojo-spec-freeze), to debug (kojo-diagnose), or to write the owner's merge packet (kojo-merge-packet)."
 metadata:
   station: Desk, Watch
-  version: "2.1.0"
+  version: "2.2.0"
 ---
 
 # Kojo Intake and Triage

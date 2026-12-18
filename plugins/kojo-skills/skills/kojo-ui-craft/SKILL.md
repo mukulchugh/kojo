@@ -3,7 +3,7 @@ name: kojo-ui-craft
 description: "Shapes how a UI change looks and behaves in any web app: visual hierarchy and scannability (urgent first, short bold titles, one action per item, detail collapsed), every interactive state (default, hover, focus-visible, active, selected, disabled, loading or skeleton, empty, error, optimistic), purposeful motion that honors prefers-reduced-motion, responsive layout, form ergonomics and render-pure components. Use when Maker builds or reshapes a screen, Spec lists UI states, or the owner says make it clean, it feels off, polish this or it is hard to scan. Do not use for token and component picks (use kojo-design-system), for accessibility audits and screenshot proof (kojo-design-review), or for non-UI cards."
 metadata:
   station: Maker, Spec
-  version: "2.1.0"
+  version: "2.2.0"
 ---
 
 # Kojo UI Craft

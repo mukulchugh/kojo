@@ -4692,7 +4692,30 @@ mod procs {
                     x == "/usr/bin/shasum" || x == "/bin/shasum"
                 });
         }
-        sys(comm)
+        // A multicall coreutils (uutils, busybox; Ubuntu 26.04 ships uutils) runs the tool its
+        // argv[0] names, so `exec -a rm /usr/bin/cut` has comm cut and the system exe yet runs
+        // rm. The exe proves the tool only when argv[0] names it too.
+        let argv = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+        let arg0 = argv.split(|b| *b == 0).next().unwrap_or_default();
+        let arg0 = String::from_utf8_lossy(arg0);
+        sys(comm) && arg0.rsplit('/').next() == Some(comm)
+    }
+
+    /// Tests: a stand-in for a named binary (kojo, cut) that sleeps for its first argument
+    /// whatever it is called. A link to /bin/sleep no longer works: multicall coreutils
+    /// dispatch on the name and exit. Returns the exe the stand-in runs as (for TRUST_EXE).
+    #[cfg(all(test, target_os = "linux"))]
+    pub fn stand_in(dir: &Path, name: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let py = std::fs::canonicalize("/usr/bin/python3").expect("python3 for the stand-in");
+        let f = dir.join(name);
+        std::fs::write(
+            &f,
+            format!("#!{}\nimport sys, time\ntime.sleep(float(sys.argv[1]))\n", py.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        py
     }
 
     #[cfg(target_os = "linux")]
@@ -4812,13 +4835,11 @@ mod procs {
     fn concurrent_hook_wrappers_are_not_leftovers() {
         let bin = tempfile::tempdir().unwrap();
         let root = tempfile::tempdir().unwrap();
-        for n in ["kojo", "sha256sum"] {
-            std::os::unix::fs::symlink("/bin/sleep", bin.path().join(n)).unwrap();
-        }
+        let exe = stand_in(bin.path(), "kojo");
         let b = bin.path().display();
         // Round 34 (N181): the wrapper must run the trusted binary (here sleep stands in for it)
         // and carry the pinned hook text; two look-alike shells without it are leftovers.
-        TRUST_EXE.with(|t| *t.borrow_mut() = std::fs::canonicalize("/bin/sleep").ok());
+        TRUST_EXE.with(|t| *t.borrow_mut() = Some(exe));
         let head = crate::hooks::CHECK_HEAD;
         let kids: Vec<std::process::Child> = (0..4)
             .map(|i| {
@@ -16816,15 +16837,20 @@ mod tests {
     fn a_forged_wrapper_flags_its_other_children() {
         let bin = tempfile::tempdir().unwrap();
         let root = tempfile::tempdir().unwrap();
-        std::os::unix::fs::symlink("/bin/sleep", bin.path().join("kojo")).unwrap();
-        std::os::unix::fs::symlink("/bin/sleep", bin.path().join("cut")).unwrap();
+        let exe = procs::stand_in(bin.path(), "kojo");
+        procs::stand_in(bin.path(), "cut");
         let b = bin.path().display();
-        procs::TRUST_EXE.with(|t| *t.borrow_mut() = std::fs::canonicalize("/bin/sleep").ok());
+        procs::TRUST_EXE.with(|t| *t.borrow_mut() = Some(exe));
         let head = crate::hooks::CHECK_HEAD;
+        // On a multicall coreutils, the system cut binary run under another argv[0] (here it
+        // runs sleep) must not pass as the system's cut.
+        let canon = |p: &str| std::fs::canonicalize(p).ok();
+        let multicall = canon("/usr/bin/cut").is_some() && canon("/usr/bin/cut") == canon("/usr/bin/sleep");
+        let renamed = if multicall { "bash -c 'exec -a sleep /usr/bin/cut 4.0195' & " } else { "" };
         let mut k = Command::new("sh")
             .arg("-c")
             .arg(format!(
-                "{b}/kojo 4.0191 & sleep 4.0192 & {b}/cut 4.0194 & wait; true # {head}"
+                "{b}/kojo 4.0191 & sleep 4.0192 & {b}/cut 4.0194 & {renamed}wait; true # {head}"
             ))
             .current_dir(root.path())
             .spawn()
@@ -16853,6 +16879,9 @@ mod tests {
         assert!(flag, "the sleep child is flagged");
         // Round 37 (N222): a copy named cut is not the system's cut.
         assert!(find("4.0194").0, "a copy named cut is flagged");
+        if multicall {
+            assert!(find("4.0195").0, "the multicall cut run as sleep is flagged");
+        }
         assert!(
             trusted && !find("4.0191").0,
             "the agent's wrapper kojo is trusted"
@@ -17258,7 +17287,7 @@ mod tests {
         // Round 35 (N200): a detached job renamed to kojo is not exempt, and nor is its subtree.
         procs::WINDOW_CHECK.with(|c| c.set(true));
         let bin = tempfile::tempdir().unwrap();
-        std::os::unix::fs::symlink("/bin/sleep", bin.path().join("kojo")).unwrap();
+        procs::stand_in(bin.path(), "kojo");
         let t = setup();
         assert!(t.step("wk0", "true", "").1.clean());
         let job = format!("env -i PATH=/usr/bin:/bin setsid -f sh -c 'cd / && {}/kojo 30.0174 & cd / && wait' >/dev/null 2>&1 </dev/null", bin.path().display());
@@ -17267,7 +17296,8 @@ mod tests {
             bin.path().display()
         );
         let (_, a) = t.step("wk1", "true", &job);
-        let pat = format!("^{}/kojo 30.0174", bin.path().display());
+        // The stand-in's command line is the interpreter, then the script path.
+        let pat = format!("{}/kojo 30.0174", bin.path().display());
         let o = Command::new("pgrep").args(["-f", &pat]).output().unwrap();
         let ours: Vec<String> = String::from_utf8_lossy(&o.stdout)
             .split_whitespace()

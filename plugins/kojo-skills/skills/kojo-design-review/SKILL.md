@@ -3,7 +3,7 @@ name: kojo-design-review
 description: "Audits a UI PR head SHA for visual quality and accessibility: measured WCAG AA contrast (4.5:1 text, 3:1 UI parts and focus rings), keyboard tab order and focus visibility, landmarks, labels and screen-reader names, a design-token diff audit against the repo's design doc, and before/after screenshots at desktop and mobile in light and dark, for Critic and Witness. Use when a card with UI changes reaches station:critic or station:witness, or the owner asks does it look right, is it accessible or show me screenshots. Do not use to pick tokens or components (use kojo-design-system), to build states or motion (kojo-ui-craft), or for non-visual criteria (kojo-witness-proof)."
 metadata:
   station: Critic, Witness
-  version: "2.1.0"
+  version: "2.2.0"
 ---
 
 # Kojo Design Review

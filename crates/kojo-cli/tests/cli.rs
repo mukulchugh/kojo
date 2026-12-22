@@ -1842,7 +1842,11 @@ fn gate_ready_needs_matching_station_and_distinct_sessions() {
             ],
         );
         assert_eq!(r.code, 1, "{name}: {}", r.out);
-        assert!(r.out.contains(&format!("{who} ran in the Maker's session")), "{name}: {}", r.out);
+        assert!(
+            r.out.contains(&format!("{who} ran in the Maker's session")),
+            "{name}: {}",
+            r.out
+        );
     }
     // No Maker verdict: nothing to compare against, so not ready.
     let r = ready(
@@ -1853,7 +1857,11 @@ fn gate_ready_needs_matching_station_and_distinct_sessions() {
         ],
     );
     assert_eq!(r.code, 1, "{}", r.out);
-    assert!(r.out.contains("no Maker verdict with a session"), "{}", r.out);
+    assert!(
+        r.out.contains("no Maker verdict with a session"),
+        "{}",
+        r.out
+    );
 }
 
 #[test]
@@ -1956,7 +1964,8 @@ fn check_protected_paths_rejects_a_branch_that_touches_workflows() {
 /// the guard off where it matters (REVIEW M1).
 #[test]
 fn plugin_hook_without_the_cli_passes_unmanaged_repos_and_refuses_managed_ones() {
-    let hook = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/kojo-skills/hooks/run-guard.sh");
+    let hook =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/kojo-skills/hooks/run-guard.sh");
     let run = |dir: &Path| {
         Command::new(&hook)
             .args(["--post"])
@@ -1970,7 +1979,12 @@ fn plugin_hook_without_the_cli_passes_unmanaged_repos_and_refuses_managed_ones()
     let plain = tempfile::tempdir().unwrap();
     git(plain.path(), &["init", "-q"]);
     let o = run(plain.path());
-    assert_eq!(o.status.code(), Some(0), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
     let outside = tempfile::tempdir().unwrap();
     assert_eq!(run(outside.path()).status.code(), Some(0), "not a git repo");
     let managed = tempfile::tempdir().unwrap();
@@ -1982,7 +1996,19 @@ fn plugin_hook_without_the_cli_passes_unmanaged_repos_and_refuses_managed_ones()
     assert!(String::from_utf8_lossy(&o.stderr).contains("not on PATH"));
     // kojo.json deleted from the tree but still committed: still managed.
     git(managed.path(), &["add", "-A"]);
-    git(managed.path(), &["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "x"]);
+    git(
+        managed.path(),
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "commit",
+            "-q",
+            "-m",
+            "x",
+        ],
+    );
     std::fs::remove_file(managed.path().join("kojo.json")).unwrap();
     assert_eq!(run(managed.path()).status.code(), Some(2));
 }
@@ -2001,7 +2027,10 @@ fn round9_hooks_wire_both_steps_and_doctor_fails_without_them() {
         );
         let c = e["hooks"][0]["command"].as_str().unwrap();
         assert_eq!(c.contains("--post"), ev == "PostToolUse", "{ev}: {c}");
-        assert!(c.starts_with("${CLAUDE_PLUGIN_ROOT}/hooks/run-guard.sh"), "{c}");
+        assert!(
+            c.starts_with("${CLAUDE_PLUGIN_ROOT}/hooks/run-guard.sh"),
+            "{c}"
+        );
     }
     let cursor = read_json(&plugin.join("cursor-hooks/hooks.json"));
     assert_eq!(
@@ -2010,8 +2039,7 @@ fn round9_hooks_wire_both_steps_and_doctor_fails_without_them() {
     );
     for ev in ["afterShellExecution", "afterFileEdit"] {
         assert_eq!(
-            cursor["hooks"][ev][0]["command"],
-            "${CURSOR_PLUGIN_ROOT}/hooks/run-guard.sh --post",
+            cursor["hooks"][ev][0]["command"], "${CURSOR_PLUGIN_ROOT}/hooks/run-guard.sh --post",
             "{ev}"
         );
     }
@@ -3708,16 +3736,32 @@ fn setup_script_rejects_a_newline_in_team_base_and_owner() {
 #[test]
 fn doctor_says_guard_not_started_until_the_owner_starts_it() {
     let d = repo();
-    let r = kojo(d.path(), &["init", "--non-interactive", "--team", "ABC", "--runtime", "claude-code"]);
+    let r = kojo(
+        d.path(),
+        &[
+            "init",
+            "--non-interactive",
+            "--team",
+            "ABC",
+            "--runtime",
+            "claude-code",
+        ],
+    );
     assert_eq!(r.code, 0, "{}", r.out);
     commit_all(d.path(), "kojo");
     let r = kojo(d.path(), &["doctor"]);
     assert!(r.out.contains("READY (guard not started)"), "{}", r.out);
     assert!(!r.out.contains("READY  0 failed"), "{}", r.out);
-    assert_eq!(kojo(d.path(), &["doctor", "--json"]).json()["guardStarted"], false);
+    assert_eq!(
+        kojo(d.path(), &["doctor", "--json"]).json()["guardStarted"],
+        false
+    );
     start_guard(d.path());
     let r = kojo(d.path(), &["doctor"]);
     assert!(!r.out.contains("guard not started"), "{}", r.out);
     assert!(r.out.contains("READY  0 failed"), "{}", r.out);
-    assert_eq!(kojo(d.path(), &["doctor", "--json"]).json()["guardStarted"], true);
+    assert_eq!(
+        kojo(d.path(), &["doctor", "--json"]).json()["guardStarted"],
+        true
+    );
 }

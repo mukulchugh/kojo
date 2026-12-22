@@ -84,7 +84,7 @@ Connect only the minimum permissions each station needs:
 Run the first 20 cards by hand. Each station swaps its own `station:*` label.
 
 - [ ] Run [`kojo-edge`](packages/kojo-edge/README.md) with the `local` queue when you want webhooks to start station runs.
-- [ ] Connect a hosted queue or tracker through your own `command` or HTTPS `webhook`. Kojo has no built-in client for one.
+- [ ] Use `kojo-edge`'s built-in QStash (`upstash`) and Linear clients, or plug in other hosted tools via `command` or HTTPS `webhook`.
 - [ ] Turn on scheduled [routines](routines/README.md) only after the Owner approves them.
 
-The [Upstash and Conveyor design](upstash-plan.md) is a plan. No code for it exists in this repo.
+`kojo-edge` ships built-in QStash and Linear clients on Vercel; station routing in the [Upstash and Conveyor design](upstash-plan.md) remains planned.

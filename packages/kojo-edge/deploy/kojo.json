@@ -1,0 +1,163 @@
+{
+  "schemaVersion": "2.0.0",
+  "notes": [
+    "Template config bundled into the Vercel function (packages/kojo-edge/deploy). Replace it with your repo's own kojo.json before you deploy.",
+    "queue.kind upstash is served by the built-in QStash client; tracker.kind linear by the built-in Linear client. Secrets live only in Vercel env vars, never here.",
+    "ratchet.baseline is a placeholder: the edge runs gates that read kojo.json only (branch-name by default)."
+  ],
+  "repo": {
+    "name": "your-org/your-repo",
+    "defaultBaseBranch": "main",
+    "branchPrefix": "kojo/",
+    "issueKeyPattern": "^ABC-[0-9]+$",
+    "ownerHandle": "owner",
+    "maxWipPrs": 5,
+    "maxSliceLines": 1000,
+    "requireRebaseOnBase": true,
+    "allowAutoMerge": false
+  },
+  "adapters": {
+    "runtime": {
+      "kind": "manual"
+    },
+    "vcs": {
+      "kind": "git"
+    },
+    "tracker": {
+      "kind": "linear",
+      "envVars": [
+        "LINEAR_API_KEY"
+      ],
+      "options": {
+        "defaultKind": "feature"
+      }
+    },
+    "preview": {
+      "kind": "none"
+    },
+    "queue": {
+      "kind": "upstash",
+      "envVars": [
+        "QSTASH_TOKEN",
+        "QSTASH_CURRENT_SIGNING_KEY",
+        "QSTASH_NEXT_SIGNING_KEY",
+        "UPSTASH_REDIS_REST_URL",
+        "UPSTASH_REDIS_REST_TOKEN"
+      ],
+      "options": {
+        "keyPrefix": "kojo",
+        "retries": 3
+      }
+    },
+    "signals": {
+      "kind": "none"
+    }
+  },
+  "docs": {
+    "agentsGuide": "AGENTS.md",
+    "designGuide": null,
+    "decisionsDir": "docs/decisions",
+    "decisionsIndex": "docs/decisions/README.md",
+    "platformLimits": null,
+    "qualityFile": null,
+    "proceduresDir": null,
+    "prTemplate": null,
+    "guideBudgetCommand": null
+  },
+  "commands": {
+    "install": null,
+    "typecheck": null,
+    "lint": null,
+    "unitTest": null,
+    "integrationTest": null,
+    "e2eTest": null,
+    "a11yTest": null,
+    "build": null,
+    "designTokenCheck": null,
+    "deadCodeCheck": null
+  },
+  "boundaries": {
+    "protectedPaths": [
+      "kojo.json"
+    ],
+    "riskPaths": {
+      "blast": [],
+      "complexity": [],
+      "damage": []
+    },
+    "tier0EligiblePaths": [
+      "**/*.md"
+    ],
+    "tier0BlockedPaths": [
+      "kojo.json",
+      "**/migrations/**",
+      "**/auth/**",
+      "**/infra/**",
+      "**/*.proto",
+      "**/billing/**",
+      "**/audit/**"
+    ],
+    "primitiveDirs": [],
+    "forbiddenPatterns": []
+  },
+  "design": {
+    "tokenSourcePaths": [],
+    "componentLibraryPaths": [],
+    "wcagLevel": "AA",
+    "viewports": [
+      {
+        "name": "mobile",
+        "width": 390,
+        "height": 844
+      },
+      {
+        "name": "desktop",
+        "width": 1440,
+        "height": 900
+      }
+    ],
+    "themes": [
+      "light"
+    ],
+    "allowArbitraryColors": false,
+    "motionReducedCheck": true,
+    "allowedArbitraryValues": [],
+    "allowedColors": [],
+    "warnPatterns": []
+  },
+  "preview": {
+    "provider": "none",
+    "urlPattern": null,
+    "bypassHeaderEnvVar": null,
+    "smokePaths": [],
+    "healthEndpoint": null
+  },
+  "ratchet": {
+    "blockNewSkips": true,
+    "blockNewSuppressions": true,
+    "blockDeletedTests": true,
+    "trackedMetrics": [
+      "skippedTests",
+      "typeSuppressions",
+      "lintSuppressions",
+      "a11yViolations",
+      "guideBudgetViolations"
+    ],
+    "baseline": {
+      "capturedAt": "2026-12-23T00:00:00Z",
+      "commitSha": "339967924b852c9de4b355a0c376c168c8a2ff51",
+      "counts": {
+        "skippedTests": 0,
+        "typeSuppressions": 0,
+        "lintSuppressions": 0,
+        "a11yViolations": 0,
+        "guideBudgetViolations": 0
+      },
+      "metrics": {}
+    }
+  },
+  "signals": {
+    "proactiveDailyCardCap": 3,
+    "readOnlySources": []
+  }
+}

@@ -9,6 +9,7 @@ import { hostname } from "node:os";
 import { callAdapter, hasEndpoint, type CallOptions } from "./adapter.ts";
 import { guardVerifyReport, toVerdict, type KojoLike } from "./kojo-bin.ts";
 import type { QueueClient } from "./queue.ts";
+import { TOPICS } from "./topics.ts";
 import { parseStationJob, type Actor, type AdapterSlot, type BranchLease, type GateVerdict, type StationJob } from "./types.ts";
 
 /** A job message on the queue (bare, or as the payload of a relay Envelope). */
@@ -43,7 +44,7 @@ export class ManualRuntime implements RuntimeClient {
 
   async dispatch(job: StationJob): Promise<string> {
     const runId = "manual-" + job.workItemId + "-" + String(Date.now());
-    await this.queue.publish("kojo.manual", { runId, job });
+    await this.queue.publish(TOPICS.manual, { runId, job });
     return runId;
   }
 }
@@ -138,8 +139,8 @@ async function isStopped(q: QueueClient): Promise<string | undefined> {
 
 export async function runOnce(cfg: WorkerConfig): Promise<RunOnceResult> {
   const q = cfg.queue;
-  const topic = cfg.topic ?? "kojo.jobs";
-  const dead = cfg.deadTopic ?? "kojo.dead";
+  const topic = cfg.topic ?? TOPICS.jobs;
+  const dead = cfg.deadTopic ?? TOPICS.dead;
   const stop = await isStopped(q);
   if (stop) return { kind: "stopped", reason: stop };
 
@@ -201,7 +202,7 @@ export async function runOnce(cfg: WorkerConfig): Promise<RunOnceResult> {
     for (const g of specs) {
       verdicts.push(toVerdict(g.gate, sha, await cfg.kojo.check(g.gate, g.args, cfg.repoRoot), actor));
     }
-    for (const v of verdicts) await q.publish(cfg.verdictTopic ?? "kojo.verdicts", v);
+    for (const v of verdicts) await q.publish(cfg.verdictTopic ?? TOPICS.verdicts, v);
     if (verdicts.some((v) => v.status !== "pass")) return { kind: "gates-failed", verdicts };
     const late = await isStopped(q);
     if (late) return { kind: "stopped", reason: late };
@@ -214,7 +215,7 @@ export async function runOnce(cfg: WorkerConfig): Promise<RunOnceResult> {
       return { kind: "error", error, verdicts };
     }
     const runId = await cfg.runtime.dispatch(wj.job);
-    await q.publish(cfg.dispatchTopic ?? "kojo.dispatched", { runId, job: wj.job, branch: wj.branch, sha, runtime: cfg.runtime.kind });
+    await q.publish(cfg.dispatchTopic ?? TOPICS.dispatched, { runId, job: wj.job, branch: wj.branch, sha, runtime: cfg.runtime.kind });
     return { kind: "dispatched", runId, verdicts };
   } catch (e) {
     const error = (e as Error).message;

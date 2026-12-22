@@ -1004,7 +1004,10 @@ mod tests {
             .into_iter()
             .map(|h| h.join().unwrap())
             .collect();
-        assert!(seen.iter().all(|u| *u == Some(owner)), "{seen:?} vs {owner}");
+        assert!(
+            seen.iter().all(|u| *u == Some(owner)),
+            "{seen:?} vs {owner}"
+        );
     }
 
     fn fake_exe(d: &Path) -> (String, String) {

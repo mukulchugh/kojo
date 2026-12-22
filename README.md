@@ -197,11 +197,11 @@ node packages/kojo-edge/src/index.ts worker --once --repo-root <app-repo>
 
 | Slot | Built in | Anything else |
 | --- | --- | --- |
-| Queue | `local` files | Your `command` or HTTPS `webhook` |
+| Queue | `local` files, `upstash` (QStash) | Your `command` or HTTPS `webhook` |
 | Runtime | `manual`, `cmux` | Your `command` or HTTPS `webhook` |
-| Tracker | `none`, `local` | Your `command` or HTTPS `webhook` |
+| Tracker | `none`, `local`, `linear` | Your `command` or HTTPS `webhook` |
 
-**No hosted service is built in.** `kojo.json` accepts names such as `linear`, `upstash` and `vercel`, but `kojo-edge` has no client for them. Connect one through your own `command` or `webhook`.
+**Two hosted clients are built in.** `kojo-edge` ships a QStash queue client (`upstash`) and a Linear tracker client (`linear`) and deploys to Vercel ([deploy notes](packages/kojo-edge/README.md#deploy-to-vercel)). Kojo Core stays vendor-free. Other names such as `vercel` or `jira` still need your own `command` or `webhook`.
 
 ### Run stations on cmux
 

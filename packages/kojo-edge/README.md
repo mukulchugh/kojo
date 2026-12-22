@@ -2,7 +2,7 @@
 
 The TypeScript edge control plane for Kojo. It moves events and jobs; the `kojo` binary makes every decision.
 
-**Needs:** Node 22.18+ (runs `.ts` directly) and the `kojo` binary (`KOJO_BIN` or PATH).
+**Needs:** the `kojo` binary (`KOJO_BIN` or PATH) and Node. Vercel runs Node 26.x (`engines` in `package.json`, the current LTS). Locally and in CI any Node 22.18 or newer works, since it runs `.ts` directly (CI uses Node 24).
 
 ## Run
 
@@ -16,10 +16,10 @@ node src/index.ts check-ready --snapshot pr.json --sha <sha> --verdicts verdicts
 
 ## How it plugs in
 
-- **Queue:** `local` (files under `.kojo/queue`, same layout as kojo-core) or any queue via `adapters.queue.command` / `webhook`.
+- **Queue:** `local` (files under `.kojo/queue`, same layout as kojo-core), `upstash` / `qstash` (built-in QStash client, push delivery, see Deploy to Vercel) or any queue via `adapters.queue.command` / `webhook`.
 - **Runtime:** `manual` (jobs parked on `kojo.manual`), `cmux` (calls `kojo cmux-runtime`) or any runner via `command` / `webhook`.
-- **Tracker:** `none`, `local`, or `command` / `webhook` (ops `get`, `post`, `set_state`).
-- **No vendor clients:** names such as `linear`, `upstash` and `vercel` need your own `command` or `webhook`.
+- **Tracker:** `none`, `local`, `linear` (built-in GraphQL client, `LINEAR_API_KEY`), or `command` / `webhook` (ops `get`, `post`, `set_state`).
+- **Built-in clients (owner decision, Dec 23):** the edge ships QStash (queue `upstash` or `qstash`) and Linear (tracker `linear`) clients so it runs on Vercel with no wrapper. Kojo Core (`crates/`) stays vendor-free. Any other vendor name (for example `jira` or `sqs`) still needs your own `command` or `webhook`. A `command` or `webhook` always wins over a built-in client.
 - **Contract:** `{"slot","op","payload"}` in, `{"ok":true,"result":...}` out. Webhooks must be HTTPS.
 
 ## Safety
@@ -29,6 +29,63 @@ node src/index.ts check-ready --snapshot pr.json --sha <sha> --verdicts verdicts
 - `check-ready` needs `--verdicts` (a JSON array of gate verdicts, or `{"verdicts": [...]}`). Bare SHAs never make a PR ready. Snapshots must carry `unresolvedThreads` and `labels`, or the answer is UNKNOWN.
 - Adapters and the `kojo` binary run with PATH, HOME and LANG only. Name extra variables in `adapters.<slot>.options.envPassthrough`; names that carry a relay or signing secret are refused.
 - No merge path. Never moves a work item to `merged`. `allowAutoMerge` is the constant `false`.
+
+## Deploy to Vercel
+
+The edge runs as its own Vercel project. Every secret lives only in Vercel env vars. Nothing is stored in this repo or on a build machine.
+
+**Steps**
+1. New Vercel project, Root Directory `packages/kojo-edge`, "Include files outside the root directory" on (the build compiles the Rust workspace).
+2. Replace `deploy/kojo.json` with your repo's own config (queue `upstash`, tracker `linear`). `kojo config` must pass on it.
+3. Set the env vars below, then deploy.
+4. In QStash, make one URL group per topic in [upstash-plan.md](../../upstash-plan.md). Point `kojo.jobs` at `https://<edge>/api/queue?topic=kojo.jobs`. Other topics go to their consumer, or to `/api/queue?topic=<topic>`, which checks the signature and acks.
+5. Point the Linear webhook at `/api/linear` and other signed webhooks at `/api/webhook/<slot>`.
+
+**Routes:** `GET /api/health`, `GET /api/status`, `POST /api/queue?topic=...` (QStash delivery), `POST /api/linear`, `POST /api/webhook/:slot`.
+
+**Why `iad1`:** `vercel.json` pins `"regions": ["iad1"]` (US East, Washington DC) so the functions sit next to Upstash QStash and Redis in `us-east-1`. Every job does several QStash and Redis round trips, so the same region keeps each one short.
+
+### The kojo binary on Vercel Functions
+
+| Constraint | Limit | What the edge does |
+|---|---|---|
+| Bundle size | 250 MB uncompressed per function | `kojo` is about 5 MB; the build refuses anything over 50 MB |
+| CPU and OS | x86_64 Linux, Amazon Linux 2023 image | Built for `x86_64-unknown-linux-musl` |
+| glibc | The image glibc is older than most dev machines | Static musl binary, no glibc needed; the build refuses a binary that asks for a dynamic loader |
+| Disk | Read-only, except a 500 MB temp dir | Binary is copied to the temp dir and made executable if the bundle dropped the exec bit; `HOME` for kojo is the temp dir |
+| Duration | 300 s default on every plan | `maxDuration` 300; one job per delivery |
+| State | Nothing is shared between instances | Leases, the STOP flag and dedup live in Upstash Redis; no local queue |
+| Exec | Bundled files may be run as child processes | `kojo` runs with PATH, HOME and LANG only |
+
+**Build:** `npm run vercel-build` (`scripts/vercel-build.ts`) installs a minimal Rust toolchain with rustup when none exists, runs `cargo build --release --locked -p kojo-cli --target x86_64-unknown-linux-musl`, copies the result to `bin/kojo`, checks it is a static x86_64 ELF under budget, and writes `public/`. A second run is a no-op. `vercel.json` `includeFiles` bundles `bin/kojo` and `deploy/**` into every function.
+
+**Finding the bundled files:** `bin/kojo` is built during the deploy and is gitignored, so it is never committed. `includeFiles` and static `new URL("../bin/kojo", import.meta.url)` references in `src/vercel.ts` both put it in the bundle. At run time the function looks next to its own module first, then under the working folder, then under `packages/kojo-edge/`, because a project with a Root Directory can run with the working folder at the repo root. Error replies never show filesystem paths.
+
+**Webhook safety on Vercel:** `/api/webhook/:slot` and `/api/linear` answer 503 until Upstash Redis is set, because per-instance memory cannot stop a replay. `/api/linear` reads the event id, type, topic and dedup key from the signed body only, never from the unsigned `Linear-Delivery` or `Linear-Event` headers. A secret that is empty or only spaces counts as unset (503).
+
+**Push, not poll:** QStash pushes each job to `/api/queue`. A STOP flag answers 503 so QStash keeps the job and retries. `kojo-edge worker` refuses a QStash queue.
+
+**Pinned guard:** `kojo guard --verify` checks agent hooks on a dev machine, which a function does not have, so it is off on Vercel. Set `KOJO_EDGE_REQUIRE_PINNED_GUARD=1` to turn it on.
+
+### Vercel env vars
+
+| Name | Required | Purpose |
+|---|---|---|
+| `QSTASH_TOKEN` | Yes | Publish to QStash |
+| `QSTASH_CURRENT_SIGNING_KEY` | Yes | Verify QStash deliveries |
+| `QSTASH_NEXT_SIGNING_KEY` | Yes | Verify deliveries during key rotation |
+| `QSTASH_URL` | Recommended | Your QStash region URL from the Upstash console (default `https://qstash.upstash.io`) |
+| `UPSTASH_REDIS_REST_URL` | Yes | Leases, STOP flag, dedup |
+| `UPSTASH_REDIS_REST_TOKEN` | Yes | Leases, STOP flag, dedup |
+| `LINEAR_API_KEY` | Yes, for tracker `linear` | Linear GraphQL API |
+| `LINEAR_WEBHOOK_SECRET` | Yes, for `/api/linear` | Verify Linear webhooks |
+| `KOJO_RELAY_SECRET` | Yes, for `/api/webhook/:slot` | Verify relayed webhooks |
+| `KOJO_EDGE_PUBLIC_URL` | Optional | Public base URL QStash signs for (default `https://` plus `VERCEL_PROJECT_PRODUCTION_URL`) |
+| `KOJO_EDGE_REQUIRE_PINNED_GUARD` | Optional | `1` runs `kojo guard --verify` before each job |
+| `KOJO_EDGE_REPO_ROOT` | Optional | Config folder (default `deploy`) |
+| `KOJO_BIN` | Optional | Binary path (default `bin/kojo`) |
+
+QStash, Redis and Linear secrets are protected: no `envPassthrough` may name them, so they never reach `kojo` or an adapter command.
 
 ## Test
 

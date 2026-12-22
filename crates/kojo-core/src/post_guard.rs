@@ -4711,7 +4711,10 @@ mod procs {
         let f = dir.join(name);
         std::fs::write(
             &f,
-            format!("#!{}\nimport sys, time\ntime.sleep(float(sys.argv[1]))\n", py.display()),
+            format!(
+                "#!{}\nimport sys, time\ntime.sleep(float(sys.argv[1]))\n",
+                py.display()
+            ),
         )
         .unwrap();
         std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -16845,8 +16848,13 @@ mod tests {
         // On a multicall coreutils, the system cut binary run under another argv[0] (here it
         // runs sleep) must not pass as the system's cut.
         let canon = |p: &str| std::fs::canonicalize(p).ok();
-        let multicall = canon("/usr/bin/cut").is_some() && canon("/usr/bin/cut") == canon("/usr/bin/sleep");
-        let renamed = if multicall { "bash -c 'exec -a sleep /usr/bin/cut 4.0195' & " } else { "" };
+        let multicall =
+            canon("/usr/bin/cut").is_some() && canon("/usr/bin/cut") == canon("/usr/bin/sleep");
+        let renamed = if multicall {
+            "bash -c 'exec -a sleep /usr/bin/cut 4.0195' & "
+        } else {
+            ""
+        };
         let mut k = Command::new("sh")
             .arg("-c")
             .arg(format!(
@@ -16880,7 +16888,10 @@ mod tests {
         // Round 37 (N222): a copy named cut is not the system's cut.
         assert!(find("4.0194").0, "a copy named cut is flagged");
         if multicall {
-            assert!(find("4.0195").0, "the multicall cut run as sleep is flagged");
+            assert!(
+                find("4.0195").0,
+                "the multicall cut run as sleep is flagged"
+            );
         }
         assert!(
             trusted && !find("4.0191").0,

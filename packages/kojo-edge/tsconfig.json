@@ -23,6 +23,8 @@
   },
   "include": [
     "src/**/*.ts",
-    "tests/**/*.ts"
+    "tests/**/*.ts",
+    "api/**/*.ts",
+    "scripts/**/*.ts"
   ]
 }

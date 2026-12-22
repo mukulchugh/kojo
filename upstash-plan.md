@@ -16,18 +16,18 @@ No tokens, keys, or URLs are stored in this repository.
 
 ## 2. Topics (QStash URL groups)
 
+Each topic is a QStash URL group with the same name. The edge (`packages/kojo-edge`) publishes and consumes exactly these names; a test keeps this table and the code in step.
+
 | Topic | Published by | Delivers to | Payload (no secrets) |
 |---|---|---|---|
-| `factory.card.intake` | Linear webhook relay (card in Triage) | Desk | `card_id` |
-| `factory.station.spec` | Conveyor on `station:spec` | Spec | `card_id` |
-| `factory.station.maker` | Conveyor on `station:maker` | Maker (cloud agent launch) | `card_id`, `base_sha` |
-| `factory.station.critic` | Conveyor on `station:critic` | Critic | `card_id`, `tip_sha` |
-| `factory.station.sentinel` | Conveyor on `station:critic` + `flag:security` or `flag:migration` | Sentinel | `card_id`, `tip_sha` |
-| `factory.station.witness` | Conveyor on `station:witness` | Witness | `card_id`, `tip_sha`, `preview_url` |
-| `factory.packet.ready` | Conveyor when `readyForOwner(card, sha)` is true ([G1](guardrails.md)) | Desk (merge packet to Owner) | `card_id`, `sha` |
-| `factory.station.recorder` | Conveyor on `Done`, `Canceled`, or stall | Recorder (fresh run) | `card_id` only |
-| `factory.staging.moved` | GitHub push to `staging` | Conveyor (refresh open branches, rerun gates) | `new_staging_sha` |
-| `factory.dlq` | QStash dead letters | Desk needs-you digest | `message_id`, `topic` |
+| `kojo.tracker.<event>` | Linear webhook relay (`POST /api/linear`), for example `kojo.tracker.issue` | Desk and Conveyor | the signed Linear event |
+| `kojo.vcs.<event>` | GitHub webhook relay (`POST /api/webhook/vcs`): pull request, check suite, push to the base branch | Conveyor (refresh open branches, rerun gates) | the signed event |
+| `kojo.runtime.<event>` | Cloud agent status webhook (`POST /api/webhook/runtime`) | Conveyor | run id and status |
+| `kojo.jobs` | Conveyor, one StationJob per station run (spec, maker, critic, sentinel, witness, recorder) | Edge worker (`POST /api/queue?topic=kojo.jobs`) | `job` (station, workItemId, sha), `branch`, `baseSha` |
+| `kojo.verdicts` | Edge worker, one per gate it ran | Desk (merge packet only when `kojo check ready` passes, [G1](guardrails.md)) | GateVerdict bound to one SHA |
+| `kojo.dispatched` | Edge worker after the runtime accepted a job | Desk and Recorder | `runId`, `job`, `branch`, `sha` |
+| `kojo.manual` | Edge worker when the runtime is `manual` | Owner | `runId`, `job` |
+| `kojo.dead` | Edge worker (bad message, lost lease, retries used up) and the QStash failure callback | Desk needs-you digest | `reason`, `message` |
 
 ---
 
@@ -47,9 +47,9 @@ No tokens, keys, or URLs are stored in this repository.
 
 - **Dedup key:** `<card_id>+<station>+<sha>`. A retry never starts a second run. CI and review nudges add the failure signature (check, commit, status, log tail) and fire only when it changes ([G3](guardrails.md)).
 - **Signature verification:** Verify every QStash call with both current and next signing keys.
-- **Retries:** 3 retries, exponential backoff from 10s, doubling, capped at 5 min, then route to `factory.dlq` ([G4](guardrails.md)).
+- **Retries:** 3 retries, exponential backoff from 10s, doubling, capped at 5 min, then route to `kojo.dead` ([G4](guardrails.md)).
 - **Flow control:** One in-flight message per card per station; Maker capped at 5 parallel lanes per card.
-- **Back-pressure:** Pause new `factory.station.maker` publishes while 3 `tier:1` or `tier:2` merge packets are waiting on the Owner.
+- **Back-pressure:** Pause new `kojo.jobs` publishes for the maker station while 3 `tier:1` or `tier:2` merge packets are waiting on the Owner.
 - **Queue guards ([G4](guardrails.md)):**
   - **Stall kill:** a run with no agent activity for 5 min (suggested) is stopped and retried.
   - **Re-read before dispatch:** Conveyor re-reads the Linear card state right before each dispatch and skips moved, canceled or held cards.

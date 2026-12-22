@@ -1,6 +1,9 @@
 # Build output
 target/
 packages/kojo-edge/dist/
+packages/kojo-edge/bin/
+packages/kojo-edge/public/
+packages/kojo-edge/.vercel/
 node_modules/
 
 # Python caches (remaining gates are follow-ups to port)

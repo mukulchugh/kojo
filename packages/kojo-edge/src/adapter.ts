@@ -32,13 +32,26 @@ export function minimalEnv(source: NodeJS.ProcessEnv = process.env, passthrough:
 const SECRET_NAME = /(RELAY|SIGNING|HMAC|WEBHOOK_(SECRET|KEY|TOKEN))/i;
 
 /**
+ * Env names the built-in queue and tracker clients read themselves. They are always protected:
+ * no envPassthrough may name them, so they never reach the kojo binary or any command adapter.
+ */
+export const BUILTIN_SECRET_ENV = [
+  "QSTASH_TOKEN",
+  "QSTASH_CURRENT_SIGNING_KEY",
+  "QSTASH_NEXT_SIGNING_KEY",
+  "UPSTASH_REDIS_REST_TOKEN",
+  "LINEAR_API_KEY",
+  "LINEAR_WEBHOOK_SECRET",
+] as const;
+
+/**
  * Refuse relay or signing secret names in a passthrough list: the relay secret (by its usual
  * name, or by name in `protectedEnv`) and any signingSecretEnv. A command adapter or the kojo
  * binary is not a place for them; the edge reads them itself.
  */
 export function assertPassthrough(names: readonly string[], protectedEnv: readonly string[] = []): void {
   for (const n of names) {
-    if (SECRET_NAME.test(n) || protectedEnv.includes(n)) {
+    if (SECRET_NAME.test(n) || protectedEnv.includes(n) || (BUILTIN_SECRET_ENV as readonly string[]).includes(n)) {
       throw new AdapterError("envPassthrough may not name a relay or signing secret (" + n + ")");
     }
   }
@@ -54,11 +67,12 @@ export function passthroughOf(ref: AdapterSlot | undefined, protectedEnv: readon
 }
 
 /**
- * Every env name that must never reach a child: the relay secret's name and every slot's
- * signingSecretEnv. One slot's signing secret is refused in all slots, not only its own.
+ * Every env name that must never reach a child: the relay secret's name, every slot's
+ * signingSecretEnv and the built-in client secrets (BUILTIN_SECRET_ENV). One slot's signing
+ * secret is refused in all slots, not only its own.
  */
 export function protectedEnvOf(adapters: Readonly<Record<string, AdapterSlot | undefined>>, secretEnv: string): string[] {
-  const out = new Set<string>([secretEnv]);
+  const out = new Set<string>([secretEnv, ...BUILTIN_SECRET_ENV]);
   for (const ref of Object.values(adapters)) {
     const s = ref?.options?.["signingSecretEnv"];
     if (typeof s === "string" && s.length > 0) out.add(s);
@@ -87,6 +101,8 @@ export interface CallOptions {
   protectedEnv?: readonly string[];
   /** Tests only: allow plain http to 127.0.0.1 or localhost. Default false. */
   allowHttpLoopback?: boolean;
+  /** Tests only: a fetch stand-in for the built-in QStash, Redis and Linear clients. */
+  fetch?: (input: string, init: RequestInit) => Promise<Response>;
 }
 
 export interface AdapterRequest {

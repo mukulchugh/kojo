@@ -1,12 +1,13 @@
 /**
  * Tracker sync and PrSnapshot normalization. Canonical WorkItem transitions and 5-part
- * handoff posts go out through the tracker adapter (none, local, or command/webhook).
+ * handoff posts go out through the tracker adapter (none, local, linear, or command/webhook).
  * Readiness is decided by `kojo check ready --snapshot`, never here.
  */
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { callAdapter, hasEndpoint, type CallOptions } from "./adapter.ts";
 import type { GateReport, KojoBin, ReadyArgs } from "./kojo-bin.ts";
+import { LinearTracker } from "./linear.ts";
 import { isWorkState, WORK_KINDS, type AdapterSlot, type CheckRun, type PrSnapshot, type WorkItem, type WorkState } from "./types.ts";
 
 /** Legal moves. merged is absent as a target on purpose: only the owner merges. */
@@ -138,6 +139,7 @@ export class EndpointTracker implements TrackerClient {
 export function createTracker(ref: AdapterSlot, repoRoot: string, opts: CallOptions = {}): TrackerClient {
   if (hasEndpoint(ref)) return new EndpointTracker(ref, opts);
   if (ref.kind === "none") return new NoneTracker();
+  if (ref.kind === "linear") return new LinearTracker(ref, opts);
   if (ref.kind === "local") {
     const d = ref.options?.["dir"];
     return new LocalTracker(typeof d === "string" && d ? resolve(repoRoot, d) : join(repoRoot, ".kojo", "tracker"));

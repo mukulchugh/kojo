@@ -9,6 +9,7 @@ import { loadEdgeConfig } from "./config.ts";
 import { KojoBin, kojoBinFor } from "./kojo-bin.ts";
 import { assertSlotsSafe, protectedEnvOf } from "./adapter.ts";
 import { createQueue, localQueueDir } from "./queue.ts";
+import { isQStashKind } from "./qstash.ts";
 import { FileDedup, MemoryDedup, parseReplayWindow } from "./relay.ts";
 import { createEdgeServer } from "./server.ts";
 import { checkReady } from "./sync.ts";
@@ -23,6 +24,11 @@ export * from "./worker.ts";
 export * from "./sync.ts";
 export * from "./server.ts";
 export * from "./config.ts";
+export * from "./adapter.ts";
+export * from "./qstash.ts";
+export * from "./linear.ts";
+export * from "./topics.ts";
+export * from "./vercel.ts";
 
 const USAGE = [
   "kojo-edge serve       [--repo-root DIR] [--port 8787] [--host 127.0.0.1] [--secret-env KOJO_RELAY_SECRET] [--signature-header x-kojo-signature] [--replay-window 300]",
@@ -138,6 +144,10 @@ export async function main(argv: string[]): Promise<number> {
     return await new Promise<number>(() => undefined);
   }
 
+  if (isQStashKind(queue.kind)) {
+    console.error("FIX: queue kind " + queue.kind + " delivers by push; deploy packages/kojo-edge to Vercel and point the kojo.jobs URL group at /api/queue?topic=kojo.jobs");
+    return 2;
+  }
   const wcfg = {
     queue,
     kojo,

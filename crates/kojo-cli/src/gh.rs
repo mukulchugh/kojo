@@ -27,7 +27,9 @@ fn gh(root: &Path, args: &[&str]) -> Result<Value, String> {
 /// pass, fail or pending for one check run or status context.
 fn check_state(c: &Value) -> &'static str {
     let up = |k: &str| c[k].as_str().unwrap_or("").to_ascii_uppercase();
-    if c["__typename"] == "StatusContext" || (c.get("state").is_some() && c.get("conclusion").is_none()) {
+    if c["__typename"] == "StatusContext"
+        || (c.get("state").is_some() && c.get("conclusion").is_none())
+    {
         return match up("state").as_str() {
             "SUCCESS" => "pass",
             "FAILURE" | "ERROR" => "fail",
@@ -47,7 +49,11 @@ fn check_state(c: &Value) -> &'static str {
 fn checks(rollup: &Value) -> Vec<CheckRun> {
     let mut latest: BTreeMap<String, (String, &Value)> = BTreeMap::new();
     for c in rollup.as_array().into_iter().flatten() {
-        let name = c["name"].as_str().or(c["context"].as_str()).unwrap_or("?").to_string();
+        let name = c["name"]
+            .as_str()
+            .or(c["context"].as_str())
+            .unwrap_or("?")
+            .to_string();
         let stamp = ["completedAt", "startedAt", "createdAt"]
             .iter()
             .find_map(|k| c[*k].as_str())
@@ -59,7 +65,10 @@ fn checks(rollup: &Value) -> Vec<CheckRun> {
     }
     latest
         .into_iter()
-        .map(|(name, (_, c))| CheckRun { name, state: check_state(c).into() })
+        .map(|(name, (_, c))| CheckRun {
+            name,
+            state: check_state(c).into(),
+        })
         .collect()
 }
 
@@ -74,21 +83,34 @@ pub fn pr_snapshot(root: &Path, pr: u64, base: &str, sha: &str) -> Result<PrSnap
     let t = gh(
         root,
         &[
-            "api", "graphql", "-f", &format!("query={THREADS}"), "-F", &format!("o={owner}"),
-            "-F", &format!("n={name}"), "-F", &format!("p={n}"),
+            "api",
+            "graphql",
+            "-f",
+            &format!("query={THREADS}"),
+            "-F",
+            &format!("o={owner}"),
+            "-F",
+            &format!("n={name}"),
+            "-F",
+            &format!("p={n}"),
         ],
     )?;
     let threads = &t["data"]["repository"]["pullRequest"]["reviewThreads"];
-    let nodes = threads["nodes"].as_array().ok_or("gh gave no review threads")?;
+    let nodes = threads["nodes"]
+        .as_array()
+        .ok_or("gh gave no review threads")?;
     // More than 100 threads would hide some; unknown is never ready.
     let unresolved = (threads["totalCount"].as_u64() == Some(nodes.len() as u64))
         .then(|| nodes.iter().filter(|x| x["isResolved"] != true).count() as u32);
     // A base the repo lacks (the default "staging" with no kojo.json) makes compare 404. Leave
     // behind_by unknown, which is never ready, so the gate also says "base is X, not Y".
-    let behind_by = gh(root, &["api", &format!("repos/{repo}/compare/{base}...{sha}")])
-        .ok()
-        .and_then(|c| c["behind_by"].as_u64())
-        .map(|b| b as u32);
+    let behind_by = gh(
+        root,
+        &["api", &format!("repos/{repo}/compare/{base}...{sha}")],
+    )
+    .ok()
+    .and_then(|c| c["behind_by"].as_u64())
+    .map(|b| b as u32);
     let str_of = |k: &str| v[k].as_str().unwrap_or("").to_string();
     Ok(PrSnapshot {
         state: str_of("state").to_ascii_lowercase(),
@@ -104,7 +126,9 @@ pub fn pr_snapshot(root: &Path, pr: u64, base: &str, sha: &str) -> Result<PrSnap
         checks: checks(&v["statusCheckRollup"]),
         unresolved_threads: unresolved,
         labels: v["labels"].as_array().map(|ls| {
-            ls.iter().filter_map(|l| l["name"].as_str().map(String::from)).collect()
+            ls.iter()
+                .filter_map(|l| l["name"].as_str().map(String::from))
+                .collect()
         }),
     })
 }
@@ -123,9 +147,16 @@ mod tests {
             {"__typename": "StatusContext", "context": "deploy", "state": "ERROR"},
             {"name": "docs", "status": "COMPLETED", "conclusion": "SKIPPED"}
         ]);
-        let got: Vec<(String, String)> =
-            checks(&rollup).into_iter().map(|c| (c.name, c.state)).collect();
-        let want = [("ci", "pass"), ("deploy", "fail"), ("docs", "pass"), ("lint", "pending")];
+        let got: Vec<(String, String)> = checks(&rollup)
+            .into_iter()
+            .map(|c| (c.name, c.state))
+            .collect();
+        let want = [
+            ("ci", "pass"),
+            ("deploy", "fail"),
+            ("docs", "pass"),
+            ("lint", "pending"),
+        ];
         assert_eq!(got, want.map(|(a, b)| (a.to_string(), b.to_string())));
     }
 }

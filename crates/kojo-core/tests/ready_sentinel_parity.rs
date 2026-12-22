@@ -9,8 +9,10 @@ use serde_json::{json, Value};
 const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 fn verdict(station: &str, family: &str) -> GateVerdict {
-    serde_json::from_value(json!({"gate": station, "sha": SHA, "status": "pass", "exitCode": 0,
-        "actor": {"station": station, "session": format!("s-{station}"), "modelFamily": family}}))
+    serde_json::from_value(
+        json!({"gate": station, "sha": SHA, "status": "pass", "exitCode": 0,
+        "actor": {"station": station, "session": format!("s-{station}"), "modelFamily": family}}),
+    )
     .unwrap()
 }
 
@@ -28,7 +30,11 @@ fn sentinel_requirement_matches_the_python_gate() {
             "checks": [{"name": "ci", "state": "pass"}], "unresolvedThreads": 0,
             "labels": c["labels"]}))
         .unwrap();
-        let mut verdicts = vec![verdict("maker", "claude"), verdict("critic", "codex"), verdict("witness", "claude")];
+        let mut verdicts = vec![
+            verdict("maker", "claude"),
+            verdict("critic", "codex"),
+            verdict("witness", "claude"),
+        ];
         for with_sentinel in [false, true] {
             if with_sentinel {
                 verdicts.push(verdict("sentinel", "codex"));
@@ -47,7 +53,11 @@ fn sentinel_requirement_matches_the_python_gate() {
             let r = ready(Ok(snap.clone()), &a);
             let blocked = r.lines.iter().any(|l| l.contains("Sentinel clear"));
             let want = c["sentinel"].as_bool().unwrap() && !with_sentinel;
-            assert_eq!(blocked, want, "{c} sentinel verdict={with_sentinel}: {:?}", r.lines);
+            assert_eq!(
+                blocked, want,
+                "{c} sentinel verdict={with_sentinel}: {:?}",
+                r.lines
+            );
             assert_eq!(r.code, if want { 1 } else { 0 }, "{c}: {:?}", r.lines);
         }
     }

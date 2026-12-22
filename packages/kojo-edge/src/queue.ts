@@ -5,13 +5,15 @@
  *   <dir>/leases/<branch>.json.lock  a per-branch lock (same path kojo-core uses), created O_EXCL
  *   <dir>/STOP                   kill switch: when present, nothing is consumed or dispatched
  * The edge adds <dir>/cursors/<topic>.<consumer> (byte offset) and <dir>/locks/ for consuming;
- * kojo-core ignores both. Any other kind goes through its command or webhook (no vendor code).
+ * kojo-core ignores both. qstash is built in (qstash.ts, plain fetch); any other kind goes
+ * through its command or webhook.
  */
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { appendFile, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { AdapterError, callAdapter, hasEndpoint, type CallOptions } from "./adapter.ts";
+import { isQStashKind, QStashQueue } from "./qstash.ts";
 import { leaseExpired, parseBranchLease, type AdapterSlot, type BranchLease } from "./types.ts";
 
 export interface QueueClient {
@@ -406,8 +408,12 @@ export function localQueueDir(ref: AdapterSlot, repoRoot: string): string {
   return typeof d === "string" && d.length > 0 ? resolve(repoRoot, d) : join(repoRoot, ".kojo", "queue");
 }
 
-/** local uses files; every other kind needs its command or webhook (fail closed otherwise). */
+/**
+ * local uses files; qstash (or its catalog name upstash) uses the built-in QStash client; every
+ * other kind needs its command or webhook (fail closed otherwise). A command or webhook always wins.
+ */
 export function createQueue(ref: AdapterSlot, repoRoot: string, opts: CallOptions = {}): QueueClient {
   if (ref.kind === "local" && !hasEndpoint(ref)) return new LocalQueue(localQueueDir(ref, repoRoot));
+  if (isQStashKind(ref.kind) && !hasEndpoint(ref)) return new QStashQueue(ref, opts);
   return new EndpointQueue(ref, opts);
 }

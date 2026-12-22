@@ -9,13 +9,14 @@
     "kojo-edge": "./dist/index.js"
   },
   "engines": {
-    "node": ">=22.18"
+    "node": "24.x"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
     "build": "tsc -p tsconfig.build.json",
     "test": "node --test --test-concurrency=4 \"tests/**/*.test.ts\"",
-    "start": "node src/index.ts serve"
+    "start": "node src/index.ts serve",
+    "vercel-build": "node scripts/vercel-build.ts"
   },
   "devDependencies": {
     "@types/node": "^24.10.0",

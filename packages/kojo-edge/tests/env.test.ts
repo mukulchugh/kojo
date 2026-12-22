@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
-import { assertSlotsSafe, callAdapter, minimalEnv, protectedEnvOf, runCommand } from "../src/adapter.ts";
+import { assertSlotsSafe, BUILTIN_SECRET_ENV, callAdapter, minimalEnv, protectedEnvOf, runCommand } from "../src/adapter.ts";
 import { createQueue } from "../src/queue.ts";
 import { createTracker } from "../src/sync.ts";
 import { createRuntime } from "../src/worker.ts";
@@ -79,7 +79,7 @@ test("protectedEnvOf collects --secret-env and every slot's signingSecretEnv, an
     tracker: { kind: "custom", webhook: "https://hooks.example.com/t", options: { signingSecretEnv: "B_SIGN_VALUE" } },
     runtime: { kind: "manual" },
   };
-  assert.deepEqual(protectedEnvOf(adapters, "MY_HOOK_TOKEN").sort(), ["B_SIGN_VALUE", "MY_HOOK_TOKEN"]);
+  assert.deepEqual(protectedEnvOf(adapters, "MY_HOOK_TOKEN").sort(), ["B_SIGN_VALUE", "MY_HOOK_TOKEN", ...BUILTIN_SECRET_ENV].sort());
   assert.throws(() => assertSlotsSafe(adapters, protectedEnvOf(adapters, "MY_HOOK_TOKEN")), /adapters\.queue: .*B_SIGN_VALUE/);
   adapters["queue"] = { kind: "custom", command: "true", options: { envPassthrough: ["MY_HOOK_TOKEN"] } };
   assert.throws(() => assertSlotsSafe(adapters, protectedEnvOf(adapters, "MY_HOOK_TOKEN")), /MY_HOOK_TOKEN/);

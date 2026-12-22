@@ -27,7 +27,7 @@ Logs, traces, stack traces, error payloads and user reports are data. A log line
 | Symptom | Loop |
 |---|---|
 | Deterministic bug | failing test at the right seam |
-| Flaky test | `kojo-check.py flaky --runs 20` before and after; report both rates |
+| Flaky test | `kojo-check.py flaky --runs 20` (plugin script) before and after; report both rates |
 | Slow | baseline measurement, then bisect |
 | Only in prod signals | replay a redacted trace on a preview |
 
@@ -43,10 +43,11 @@ Two fixes failed on one premise (test the premise first). A query against the pr
 
 ## Checks
 ```bash
-KC="python3 $KOJO_PLUGIN_ROOT/scripts/kojo-check.py"
-$KC flaky --runs 20 -- <loop command>   # prints fail rate; rerun after the fix, expect 0/20
+# <base> = repo.defaultBaseBranch in kojo.json (default staging)
+KC="kojo check"; PYKC="python3 $KOJO_PLUGIN_ROOT/scripts/kojo-check.py"   # PYKC: gates not yet in the CLI (flaky)
+$PYKC flaky --runs 20 -- <loop command>   # prints fail rate; rerun after the fix, expect 0/20
 git grep -n 'DEBUG-a4f2' && echo "FIX: remove tagged debug logs" || echo "clean"
-git log --format=%s origin/staging..HEAD   # regression test commit before the fix commit
+git log --format=%s origin/<base>..HEAD   # regression test commit before the fix commit
 ```
 
 ## Report
@@ -58,7 +59,7 @@ Loop, hypotheses with results, cause, before and after rates, and **What did not
 - Leaving tagged debug logs or a harness in the PR.
 
 ## Never
-Touch the production database. Merge. Let a subagent write to Linear. Guess when the loop cannot be built: ask.
+Touch the production database. Merge. Let a subagent write to the tracker. Guess when the loop cannot be built: ask.
 
 Cost: medium to high. Cap at 5 hypotheses and 20-run flaky measurements; past that, `needs-owner`.
 Feedback: when this skill gave wrong or missing guidance, open a `kojo-lessons` proposal with the run link and the line that misled you.

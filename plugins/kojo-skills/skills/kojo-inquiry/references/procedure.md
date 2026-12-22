@@ -11,7 +11,7 @@ Loaded on demand from `SKILL.md`. The contract, checks and stop rules in `SKILL.
 ## Brief mode
 
 1. State the question and the decision it feeds.
-2. Follow each claim to the source that owns it: official docs, source code, specs, first-party APIs, the repo. Use every relevant read-only connector (analytics, deploys, tracing, Linear, GitHub, meeting notes).
+2. Follow each claim to the source that owns it: official docs, source code, specs, first-party APIs, the repo. Use every relevant read-only connector (analytics, deploys, tracing, the tracker, the repo host, meeting notes).
 3. Write the file, every claim cited. Recommendation between options: a trade-offs table and an honest pick. Push back on a wrong premise.
 
 ## Prototype mode
@@ -19,7 +19,7 @@ Loaded on demand from `SKILL.md`. The contract, checks and stop rules in `SKILL.
 1. Name the one question at the top of the prototype.
 2. Logic: one self-contained HTML file with buttons that push state through the hard cases and print it. UI: several radically different variants on one route, switched by a URL param.
 3. Throwaway: in memory, no polish, no tests, scratch database only.
-4. Push the branch cut from the latest `origin/staging`, link it from the card, fold the validated decision into the real work via Spec.
+4. Push the branch cut from the latest `origin/<base>`, link it from the card, fold the validated decision into the real work via Spec.
 
 ## Explain mode
 

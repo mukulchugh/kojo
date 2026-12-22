@@ -3,7 +3,7 @@
 > **A/B:** loaded on demand, never inline. Recorder compares runs with and without this file on the skill's eval before keeping it.
 > **Status:** illustrative. A typical web app with light and dark themes; `@axe-core/cli` 4.14.1 from npm.
 
-**Critic (diff):** `kojo-check.py tokens` found one line:
+**Critic (diff):** `kojo check tokens` found one line:
 `components/projects/header.tsx:44  arbitrary-value text-[13px]  FIX: use the scale class from the design doc`. Bounce with that finding; round 2 is clean.
 
 **Witness (preview of the head SHA, blind):**

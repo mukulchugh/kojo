@@ -39,7 +39,7 @@ Every docs PR also records the decisions the merged change made. Map of where th
   2. Feature or folder behavior and tradeoffs: current truth, no dates or status, in that folder's `AGENTS.md` or the matching `.claude/docs/<topic>.md` or `apps/sample-app/docs/<feature>.md`, linking the ADR when there is one. One home per fact: link, never copy.
   3. A platform limit: one appended line in `docs/decisions/platform-limits.md`.
   4. A new doc gets a "read when" line in `docs/README.md`.
-  5. Never `CHANGELOG.md` (frozen at 1.40.x; release notes are the GitHub Release).
+  5. Never `CHANGELOG.md` (release notes are the GitHub Release).
 - **PR body, in this order:** the five plain-language lines, then the repo template sections: **Decisions logged** (table: Decision, Choice, Why, Alternatives rejected, Where logged, Source PR or card), **Guide changes** (every `AGENTS.md`, `docs/decisions/` and `.claude/docs` edit; mark any new or changed rule or new or superseding ADR "needs the Owner's confirmation"; if none: "None: checked <paths>"), **Tested** (`bun test apps/sample-app/gate-baseline/agent-guides.test.ts` run or not run, and why). Label `agent-authored` and the "Written by Kojo (Scribe)" footer.
 - **Card note:** the docs PR link, the list of decisions logged, and any ADR waiting on the Owner's confirmation.
 - **Kojo's own decisions** (DEC numbers) never go in `sample-app`; they stay in the Kojo decision log.

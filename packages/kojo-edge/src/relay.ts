@@ -292,7 +292,7 @@ export function dedupKey(slot: string, type: string, eventId: string, rawBody: s
 /** Handle one inbound webhook for a slot. */
 export async function handleWebhook(cfg: RelayConfig, slot: string, headers: Headers, rawBody: string): Promise<RelayResult> {
   if (!isSlot(slot)) return { status: 404, body: { ok: false, error: "unknown slot " + slot } };
-  if (!cfg.secret) {
+  if (!cfg.secret || cfg.secret.trim().length === 0) {
     return { status: 503, body: { ok: false, error: "relay secret not configured; refusing all events (fail closed)" } };
   }
   const sigHeader = cfg.signatureHeader ?? "x-kojo-signature";

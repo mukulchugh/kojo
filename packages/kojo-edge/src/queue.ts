@@ -14,6 +14,7 @@ import { appendFile, mkdir, readFile, rename, rm, stat, writeFile } from "node:f
 import { join, resolve } from "node:path";
 import { AdapterError, callAdapter, hasEndpoint, type CallOptions } from "./adapter.ts";
 import { isQStashKind, QStashQueue } from "./qstash.ts";
+import { TOPICS } from "./topics.ts";
 import { leaseExpired, parseBranchLease, type AdapterSlot, type BranchLease } from "./types.ts";
 
 export interface QueueClient {
@@ -345,7 +346,7 @@ export class LocalQueue implements QueueClient {
         try {
           return JSON.parse(line) as unknown;
         } catch {
-          await this.publish("kojo.dead", { topic, reason: "unparseable line", line: line.slice(0, 500) });
+          await this.publish(TOPICS.dead, { topic, reason: "unparseable line", line: line.slice(0, 500) });
         }
       }
       return undefined;

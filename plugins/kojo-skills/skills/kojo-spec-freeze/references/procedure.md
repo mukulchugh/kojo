@@ -10,7 +10,7 @@ Loaded on demand from `SKILL.md`. The contract, checks and stop rules in `SKILL.
 4. **Fill the decision table** (Decision, Choice, Rationale). Unknown reasons say "reason not recorded".
 5. **Set allowed paths and flags.** Paths are the only place file paths belong. Say why for each flag.
 6. **Size it.** Over one slice: stop and run `kojo-card-split`.
-7. **Freeze with code,** then post both hashes and the time (Asia/Calcutta unless the repo says otherwise).
+7. **Freeze with code,** then post both hashes and the time with its UTC offset (the owner's zone unless the repo says otherwise).
 8. **Gate.** `tier:2`, `route:large` and `route:product` wait for the owner's plan approval before `station:maker`.
 
 Crossing a function boundary or `route:large`: sketch two shapes (types, signatures, module boundaries) and keep the one where each piece of state has one owner. Contested one-way door: bakeoff with `kojo-fanout` (2 to 3 runners, rubric first, judge from another vendor).

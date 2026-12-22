@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { existsSync } from "node:fs";
-import { chmod, readFile, writeFile as write } from "node:fs/promises";
+import { chmod, copyFile, cp, mkdir, readFile, writeFile as write } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { inspectElf } from "../src/elf.ts";
-import { signEvent } from "../src/relay.ts";
+import { handleWebhook, MemoryDedup, signEvent } from "../src/relay.ts";
 import { DEFAULT_KINDS, type AdaptersConfig } from "../src/types.ts";
-import { createVercelApp, deliveryStatus, deliveryUrl, ensureExecutable, publicBaseUrl, vercelApp } from "../src/vercel.ts";
+import { BUNDLED_FILES, bundledCandidates, createVercelApp, deliveryStatus, deliveryUrl, ensureExecutable, firstExisting, PKG_DIR, publicBaseUrl, scrubPaths, secretSet, vercelApp } from "../src/vercel.ts";
 import { qstashJwt, QSTASH_URL, REDIS_URL, upstash } from "./fakes.ts";
 import { realKojo, StubKojo, testSecret, tmp } from "./helpers.ts";
 
@@ -46,7 +46,7 @@ function delivery(env: NodeJS.ProcessEnv, topic: string, body: string, key = env
   return new Request(url, { method: "POST", body, headers: { "upstash-signature": qstashJwt(key, body, url), "content-type": "application/json" } });
 }
 
-test("vercel.json: iad1 next to QStash us-east-1, Node 24, bundled kojo binary and config", async () => {
+test("vercel.json: iad1 next to QStash us-east-1, Node 26, bundled kojo binary and config", async () => {
   const v = JSON.parse(await readFile(join(pkgDir, "vercel.json"), "utf8")) as Record<string, unknown>;
   assert.deepEqual(v["regions"], ["iad1"]);
   assert.equal(v["framework"], null);
@@ -56,7 +56,7 @@ test("vercel.json: iad1 next to QStash us-east-1, Node 24, bundled kojo binary a
   assert.ok(fn.includeFiles.includes("bin/kojo") && fn.includeFiles.includes("deploy/**"), "bin/kojo and deploy/ are bundled");
   assert.ok(fn.maxDuration > 0 && fn.maxDuration <= 300, "within the 300 s default on every plan");
   const pkg = JSON.parse(await readFile(join(pkgDir, "package.json"), "utf8")) as { engines: { node: string }; scripts: Record<string, string> };
-  assert.equal(pkg.engines.node, "24.x", "pins Node 24 on Vercel");
+  assert.equal(pkg.engines.node, "26.x", "pins Node 26 LTS on Vercel");
   assert.equal(pkg.scripts["vercel-build"], "node scripts/vercel-build.ts");
   assert.ok(existsSync(join(pkgDir, "deploy", "kojo.json")));
 });
@@ -241,4 +241,100 @@ test("end to end: the real kojo binary validates deploy/kojo.json and the app re
   assert.equal(s["queue"], "upstash");
   assert.equal((s["adapters"] as Record<string, string>)["tracker"], "linear");
   assert.equal(s["ok"], true);
+});
+
+test("S1: /api/linear takes id, type, topic and dedup key from the signed body only", async () => {
+  const { app, env, u } = setup();
+  const body = JSON.stringify({ action: "create", type: "Issue", data: { id: "x" }, webhookId: "wh-1", webhookTimestamp: Date.now() });
+  const sig = createHmac("sha256", env["LINEAR_WEBHOOK_SECRET"]!).update(body).digest("hex");
+  const first = await app.fetch(new Request(BASE + "/api/linear", { method: "POST", body, headers: { "linear-signature": sig, "linear-event": "Comment", "linear-delivery": "d-1" } }));
+  assert.equal(first.status, 202);
+  assert.equal(((await first.json()) as { topic: string }).topic, "kojo.tracker.issue", "topic from the signed body type, not the Linear-Event header");
+  const replay = await app.fetch(new Request(BASE + "/api/linear", { method: "POST", body, headers: { "linear-signature": sig, "linear-event": "Project", "linear-delivery": "d-2-changed" } }));
+  assert.equal(replay.status, 200);
+  const rb = (await replay.json()) as { duplicate: boolean; topic: string };
+  assert.equal(rb.duplicate, true, "changed unsigned headers do not make a replay new");
+  assert.equal(rb.topic, "kojo.tracker.issue");
+  assert.deepEqual(u.published.map((p) => p.topic), ["kojo.tracker.issue"], "published once");
+});
+
+test("S2: without Upstash Redis, /api/webhook/:slot and /api/linear fail closed with 503", async () => {
+  const { app, env, u } = setup({ UPSTASH_REDIS_REST_URL: "", UPSTASH_REDIS_REST_TOKEN: "" });
+  const body = JSON.stringify({ action: "create", type: "Issue", webhookTimestamp: Date.now() });
+  const sig = createHmac("sha256", env["LINEAR_WEBHOOK_SECRET"]!).update(body).digest("hex");
+  const r1 = await app.fetch(new Request(BASE + "/api/linear", { method: "POST", body, headers: { "linear-signature": sig } }));
+  assert.equal(r1.status, 503);
+  assert.match(((await r1.json()) as { error: string }).error, /UPSTASH_REDIS_REST_URL/);
+  const ts = String(Math.floor(Date.now() / 1000));
+  const hb = JSON.stringify({ a: 1 });
+  const headers = { "x-kojo-timestamp": ts, "x-kojo-event-id": "e", "x-kojo-event": "push", "x-kojo-signature": signEvent(env["KOJO_RELAY_SECRET"]!, { slot: "vcs", timestamp: ts, eventId: "e", type: "push", body: hb }) };
+  assert.equal((await app.fetch(new Request(BASE + "/api/webhook/vcs", { method: "POST", body: hb, headers }))).status, 503);
+  assert.equal(u.published.length, 0, "nothing published");
+  const blankToken = setup({ UPSTASH_REDIS_REST_TOKEN: "   " });
+  assert.equal((await blankToken.app.fetch(new Request(BASE + "/api/webhook/vcs", { method: "POST", body: hb, headers }))).status, 503, "a blank Redis token counts as unset");
+});
+
+test("S3: secrets that are empty after trim are refused with 503", async () => {
+  const body = JSON.stringify(JOB);
+  const blankKeys = setup({ QSTASH_CURRENT_SIGNING_KEY: "   ", QSTASH_NEXT_SIGNING_KEY: "\t" });
+  const r = await blankKeys.app.fetch(new Request(deliveryUrl(BASE, "kojo.jobs"), { method: "POST", body, headers: { "upstash-signature": qstashJwt("   ", body, deliveryUrl(BASE, "kojo.jobs")) } }));
+  assert.equal(r.status, 503, "blank QStash signing keys");
+  const oneBlank = setup({ QSTASH_NEXT_SIGNING_KEY: "  " });
+  assert.equal((await oneBlank.app.fetch(delivery(oneBlank.env, "kojo.jobs", body))).status, 503, "one blank key is still refused");
+  const lin = setup({ LINEAR_WEBHOOK_SECRET: "  " });
+  const lb = JSON.stringify({ type: "Issue", webhookTimestamp: Date.now() });
+  const lr = await lin.app.fetch(new Request(BASE + "/api/linear", { method: "POST", body: lb, headers: { "linear-signature": createHmac("sha256", "  ").update(lb).digest("hex") } }));
+  assert.equal(lr.status, 503, "blank LINEAR_WEBHOOK_SECRET");
+  const relay = setup({ KOJO_RELAY_SECRET: "   " });
+  const ts = String(Math.floor(Date.now() / 1000));
+  const hb = "{}";
+  const hr = await relay.app.fetch(new Request(BASE + "/api/webhook/vcs", { method: "POST", body: hb, headers: { "x-kojo-timestamp": ts, "x-kojo-signature": signEvent("   ", { slot: "vcs", timestamp: ts, body: hb }) } }));
+  assert.equal(hr.status, 503, "blank KOJO_RELAY_SECRET");
+  const direct = await handleWebhook({ secret: " \n ", dedup: new MemoryDedup(), queue: relay.u as never }, "vcs", { "x-kojo-timestamp": ts, "x-kojo-signature": signEvent(" \n ", { slot: "vcs", timestamp: ts, body: hb }) }, hb);
+  assert.equal(direct.status, 503, "relay.ts refuses a blank secret too");
+  assert.equal(secretSet("  "), false);
+  assert.equal(secretSet(undefined), false);
+  assert.equal(secretSet("x"), true);
+});
+
+test("B1: bundled files resolve from the module URL, the working folder, or packages/kojo-edge under it", async () => {
+  assert.equal(PKG_DIR.replace(/\/+$/, ""), pkgDir.replace(/\/+$/, ""));
+  for (const u of BUNDLED_FILES) assert.ok(fileURLToPath(u).startsWith(PKG_DIR), "static reference inside the package: " + u.pathname);
+  assert.deepEqual(BUNDLED_FILES.map((u) => fileURLToPath(u).slice(PKG_DIR.length).replace(/^\/+/, "")), ["bin/kojo", "deploy/kojo.json", "deploy/AGENTS.md", "deploy/docs/decisions/README.md"]);
+  const task = await tmp("kojo-edge-task-");
+  const pkg = join(task, "packages", "kojo-edge");
+  await mkdir(join(pkg, "bin"), { recursive: true });
+  await write(join(pkg, "bin", "kojo"), "x");
+  assert.equal(firstExisting(bundledCandidates("bin/kojo", pkg, task)), join(pkg, "bin", "kojo"), "module URL first");
+  assert.equal(firstExisting(bundledCandidates("bin/kojo", join(task, "elsewhere"), task)), join(pkg, "bin", "kojo"), "cwd at the repo root");
+  assert.equal(firstExisting(bundledCandidates("bin/kojo", join(task, "a"), join(task, "b"))), undefined);
+});
+
+test("B1: a function bundle without bin/kojo answers 500 with no filesystem path in the reply", async () => {
+  const empty = await tmp("kojo-edge-nobin-");
+  const app = createVercelApp({ env: { PATH: process.env["PATH"] }, cwd: empty });
+  const r = await app.fetch(new Request(BASE + "/api/status"));
+  assert.equal(r.status, 500);
+  const text = await r.text();
+  assert.match(text, /kojo binary missing from the function bundle/);
+  assert.ok(!text.includes(empty), "temp path not leaked");
+  assert.equal(scrubPaths("ENOENT: no such file or directory, stat '/var/task/bin/kojo'"), "ENOENT: no such file or directory, stat '<path>'");
+  assert.equal(scrubPaths("spawn /tmp/kojo-edge-bin/kojo EACCES"), "spawn <path> EACCES");
+  assert.equal(scrubPaths("push to POST /api/queue at https://e.example.com/api/queue?topic=kojo.jobs"), "push to POST /api/queue at https://e.example.com/api/queue?topic=kojo.jobs", "routes and URLs kept");
+});
+
+test("B1 end to end: a package laid out like the bundle (bin/kojo + deploy/) serves /api/status 200 with no KOJO_BIN", async () => {
+  const pkg = await tmp("kojo-edge-bundle-");
+  await mkdir(join(pkg, "bin"), { recursive: true });
+  await copyFile(realKojo(), join(pkg, "bin", "kojo"));
+  await chmod(join(pkg, "bin", "kojo"), 0o755);
+  await cp(join(pkgDir, "deploy"), join(pkg, "deploy"), { recursive: true });
+  const u = upstash();
+  const home = await tmp("kojo-edge-home-");
+  const app = createVercelApp({ env: { PATH: process.env["PATH"], HOME: home, UPSTASH_REDIS_REST_URL: REDIS_URL, UPSTASH_REDIS_REST_TOKEN: testSecret(), QSTASH_URL }, cwd: pkg, fetch: u.fetch });
+  const r = await app.fetch(new Request(BASE + "/api/status"));
+  const s = (await r.json()) as Record<string, unknown>;
+  assert.equal(r.status, 200, JSON.stringify(s));
+  assert.equal(s["ok"], true);
+  assert.match(String(s["kojo"]), /kojo/);
 });

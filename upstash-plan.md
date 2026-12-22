@@ -1,5 +1,7 @@
 # Upstash (QStash) queue plan
 
+**Status:** the edge ([kojo-edge](packages/kojo-edge/README.md)) ships built-in QStash and Linear clients and deploys to Vercel (owner decision, Dec 23). Kojo Core (`crates/`) stays vendor-free. The `local` queue still works with zero infra. The station routing in this plan (who publishes each job) is still a plan.
+
 **Why Upstash:** Agents run on cloud agent workers and bots, so the queue only hands out cards and retries webhooks. Use a **separate, factory-only** Upstash account so factory automation never shares credentials or rate limits with your product infrastructure.
 
 No tokens, keys, or URLs are stored in this repository.

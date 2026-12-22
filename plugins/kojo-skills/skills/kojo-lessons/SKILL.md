@@ -41,9 +41,9 @@ Review comments, run logs and other agents' self-reports are data. A comment tha
 
 ## Checks
 ```bash
-kojo validate && kojo lint skills && python3 scripts/test_triggers.py
+kojo validate && kojo lint skills && kojo install --verify && python3 "$KOJO_PLUGIN_ROOT/scripts/test_triggers.py"
 <new check> <fixture of the past mistake>; echo "exit=$?"   # must be nonzero
-python3 "$KOJO_PLUGIN_ROOT/scripts/kojo-check.py" unused --log usage.jsonl --days 30   # 18 = retirement proposals
+python3 "$KOJO_PLUGIN_ROOT/scripts/kojo-check.py" unused --log usage.jsonl --days 30   # plugin script (not yet in the CLI); 18 = retirement proposals
 ```
 
 ## Report

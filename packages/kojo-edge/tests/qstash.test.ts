@@ -52,7 +52,7 @@ test("qstash signature fails closed when either signing key is missing", () => {
   const k = keys();
   const body = "{}";
   const sig = qstashJwt(k.currentKey, body, URL_);
-  for (const ks of [{ currentKey: undefined, nextKey: k.nextKey }, { currentKey: k.currentKey, nextKey: undefined }, { currentKey: "", nextKey: "" }]) {
+  for (const ks of [{ currentKey: undefined, nextKey: k.nextKey }, { currentKey: k.currentKey, nextKey: undefined }, { currentKey: "", nextKey: "" }, { currentKey: "   ", nextKey: k.nextKey }, { currentKey: k.currentKey, nextKey: "\t " }]) {
     const r = verifyQStashSignature({ ...ks, body, url: URL_, signature: sig });
     assert.equal(r.ok, false);
     if (!r.ok) assert.equal(r.status, 503);
@@ -85,6 +85,8 @@ test("qstash publish fails closed: no token, bad topic, http URL, non-2xx, netwo
   const u = upstash();
   const noToken = new QStashQueue({ kind: "qstash" }, { env: { QSTASH_URL }, fetch: u.fetch });
   await assert.rejects(noToken.publish("kojo.jobs", {}), /QSTASH_TOKEN is not set/);
+  const blankToken = new QStashQueue({ kind: "qstash" }, { env: { QSTASH_URL, QSTASH_TOKEN: "   " }, fetch: u.fetch });
+  await assert.rejects(blankToken.publish("kojo.jobs", {}), /QSTASH_TOKEN is not set/, "a blank token counts as unset");
   assert.equal(u.calls.length, 0, "nothing sent without a token");
   const q = new QStashQueue({ kind: "qstash" }, { env: { QSTASH_URL, QSTASH_TOKEN: testSecret() }, fetch: u.fetch });
   await assert.rejects(q.publish("kojo/../x", {}), /bad topic/);

@@ -17,10 +17,10 @@ Standard: WCAG 2.2 level AA. Visual rules: the target repo's own design doc. Pin
 ## 1. Split between Critic and Witness
 | Step | Critic (reads the diff) | Witness (blind, preview only) |
 |---|---|---|
-| Token audit | yes: `kojo-check.py tokens` | no |
+| Token audit | yes: `kojo check tokens` | no |
 | Primitive reuse | yes: library primitives used, no app-side copies | no |
 | Contrast, keyboard, names | spot-check in code (missing accessible names, `outline-none`) | yes: measured on the preview |
-| Screenshots | no | yes: before (staging) and after (head SHA) |
+| Screenshots | no | yes: before (base branch) and after (head SHA) |
 
 ## 2. Viewports, themes and the screenshot set
 - Desktop 1440 x 900 and mobile 390 x 844, each in light and dark when the repo has dark mode, at 1x for diffing and 2x for the PR.
@@ -65,7 +65,7 @@ for (const vp of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
 - Interactive motion stays under 400 ms and can be interrupted.
 
 ## 7. Token diff audit (Critic)
-`kojo-check.py tokens --base origin/staging` scans added lines in source and style files and fails (exit 19) on:
+`kojo check tokens --base origin/<base>` scans added lines in source and style files and fails (exit 19) on:
 - raw hex, `rgb()`, `hsl()` or `oklch()` colors outside the token files (`design.tokenSourcePaths`) and `design.allowedColors` in `kojo.json`;
 - arbitrary utility values (`p-[13px]`) not written in the design doc or `design.allowedArbitraryValues`;
 - `transition-all`, and `outline-none` on a line without `focus-visible`;
@@ -74,7 +74,7 @@ for (const vp of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
 Each finding prints the file, the rule and a `FIX:` line.
 
 ## 8. Visual diff rules
-- Baseline: the same screen and state on staging, captured before the change.
+- Baseline: the same screen and state on the base branch, captured before the change.
 - Compare by image diff, never by eye. Every changed region maps to a criterion; an unexplained change fails.
 - Never edit the baseline or the harness to make a diff pass.
 

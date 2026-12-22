@@ -85,7 +85,7 @@ Post it once on the card (later stations reuse it):
 ## 10. Zero magic values
 - No raw hex, rgb or hsl in components. No arbitrary utility values unless the design doc lists them.
 - Need a new value? Add the token to the token file and a row to the design doc in the same PR, then use it.
-- `kojo-check.py tokens` enforces this on added lines.
+- `kojo check tokens` enforces this on added lines.
 
 ## 11. Repo config for the tokens gate
 Everything lives in `kojo.json` at the repo root (schema: the plugin's `schemas/kojo.schema.json`). Only the owner edits it.

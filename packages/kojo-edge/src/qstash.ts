@@ -60,7 +60,7 @@ export class UpstashRedis {
     const env = envOf(opts);
     const url = env["UPSTASH_REDIS_REST_URL"];
     const token = env["UPSTASH_REDIS_REST_TOKEN"];
-    if (!url || !token) return undefined;
+    if (!url || !token || url.trim().length === 0 || token.trim().length === 0) return undefined;
     return new UpstashRedis(url, token, opts);
   }
 
@@ -141,7 +141,7 @@ export class QStashQueue implements QueueClient {
   async publish(topic: string, payload: unknown): Promise<void> {
     assertTopic(topic);
     const token = envOf(this.#opts)["QSTASH_TOKEN"];
-    if (!token) throw new AdapterError("QSTASH_TOKEN is not set (fail closed)");
+    if (!token || token.trim().length === 0) throw new AdapterError("QSTASH_TOKEN is not set (fail closed)");
     const headers: Record<string, string> = { authorization: "Bearer " + token, "content-type": "application/json" };
     if (this.retries !== undefined) headers["upstash-retries"] = String(this.retries);
     const id = typeof payload === "object" && payload !== null ? (payload as { id?: unknown }).id : undefined;
@@ -301,7 +301,7 @@ function trimSlash(u: string): string {
  */
 export function verifyQStashSignature(input: VerifyInput): SignatureCheck {
   const { currentKey, nextKey } = input;
-  if (!currentKey || !nextKey) {
+  if (!currentKey || !nextKey || currentKey.trim().length === 0 || nextKey.trim().length === 0) {
     return { ok: false, status: 503, error: "QSTASH_CURRENT_SIGNING_KEY and QSTASH_NEXT_SIGNING_KEY must both be set (fail closed)" };
   }
   const jwt = input.signature?.trim() ?? "";

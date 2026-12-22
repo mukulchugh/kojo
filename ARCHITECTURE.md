@@ -14,7 +14,7 @@ Kojo turns asks into reviewed pull requests. A human merges every one.
 |---|---|
 | One binary: `kojo` | Rust core: deterministic gates, guard, installer |
 | One file: `kojo.json` | Embedded JSON Schema + hard invariants in code |
-| One command: `kojo init` | Detection, 5-question interview, `FIX:` on every failure |
+| One command: `kojo init` | Detection, a short interview, `FIX:` on every failure |
 | Any tools you already use | 6 adapter slots, vendor knowledge as data only |
 
 - **Core is vendor-free.** No core logic branches on a vendor name. Tools live in one data table: `adapters::CATALOG`.
@@ -91,14 +91,16 @@ Six data contracts. Every station and adapter speaks only these (`kojo_core::pro
 
 Each slot is a Rust trait (`kojo_core::adapters`). Pick one per slot in `kojo.json` under `adapters`.
 
-| Slot | Contract (minimal) | Supported now | Zero-infra default |
+| Slot | Contract (minimal) | Names `kojo.json` accepts | Zero-infra default |
 |---|---|---|---|
-| `runtime` | `dispatch(job) -> run id` | claude-code, codex, cursor, grok, pi, opencode, manual | `manual` |
+| `runtime` | `dispatch(job) -> run id` | claude-code, codex, cursor, grok, pi, opencode, cmux, manual | `manual` |
 | `vcs` | `open_pr`, `snapshot`, `comment` (**no merge**) | github, gitlab, bitbucket, forgejo, gitea, git | `git` |
 | `tracker` | `get`, `post`, `set_state` | linear, github-issues, gitlab-issues, jira, shortcut, plane, none | `none` (PR-only) |
 | `preview` | `url_for(pr, sha) -> url?` | vercel, netlify, cloudflare, fly, render, docker, local-playwright, url-template, none | `none` |
 | `queue` | `publish`, `acquire_lease`, `release_lease`, `stopped` | local, upstash, redis, postgres, sqs, temporal | `local` (files) |
 | `signals` | `poll(since) -> signals` (read-only) | posthog, datadog, sentry, grafana, slack, teams, webhook, none | `none` |
+
+**An accepted name is not a built-in client.** `kojo-edge` has built-in clients for queue `local`, runtime `manual` and `cmux`, and tracker `none` and `local`. Any other tool needs a `command` or `webhook`.
 
 **Escape hatch for any tool:** `"kind": "custom"` plus one of:
 
@@ -198,21 +200,24 @@ kojo init  ->  kojo init --baseline  ->  kojo doctor  ->  kojo try  ->  kojo ins
 
 ## 7. Edge control plane (`packages/kojo-edge`)
 
-**Thin, typed, vendor-free. The `kojo` binary makes every decision.** Node built-ins only at runtime.
+**Thin and typed. The `kojo` binary makes every decision.** Node built-ins only at runtime (no SDKs). Kojo Core (`crates/`) stays vendor-free; by owner decision (Dec 23) the edge ships two built-in clients, QStash and Linear, so it runs on Vercel with no wrapper.
 
 | Module | Job |
 |---|---|
 | `types.ts` | Mirrors of `WorkItem`, `FrozenSpec`, `BranchLease`, `GateVerdict`, `ProofArtifact`, `PrSnapshot`, `StationJob`, `AdapterSlot` (same JSON as Rust) |
 | `kojo-bin.ts` | Runs `kojo` (`KOJO_BIN` or PATH) for `config`, `doctor`, `check`, `guard`, `try`. No gate logic in TS |
-| `queue.ts` | `local` (same files as `LocalQueue`: `topics/`, `leases/`, `STOP`) or any queue via `command`/`webhook` |
+| `queue.ts` | `local` (same files as `LocalQueue`: `topics/`, `leases/`, `STOP`), `upstash`/`qstash` (built in), or any queue via `command`/`webhook` |
+| `qstash.ts` | QStash publish over REST, `Upstash-Signature` JWT check (current and next key), leases, STOP and dedup in Upstash Redis |
+| `linear.ts` | Linear GraphQL tracker (`get`, `post`, `set_state`) and Linear webhook signature check |
+| `vercel.ts`, `api/` | Vercel Functions routes: `/api/health`, `/api/status`, `/api/queue`, `/api/linear`, `/api/webhook/:slot` |
 | `relay.ts` | HMAC-SHA256 check (configurable header and secret env var), event id dedup, canonical `Envelope`, publish |
 | `worker.ts` | `runOnce` and `runLoop`: STOP first, exclusive lease, gates via `kojo`, SHA-bound verdicts, then dispatch to `runtime` |
-| `sync.ts` | Legal `WorkItem` moves, 5-part handoff posts through `tracker` (`none`, `local`, `command`/`webhook`), `PrSnapshot` normalization for `kojo check ready` |
+| `sync.ts` | Legal `WorkItem` moves, 5-part handoff posts through `tracker` (`none`, `local`, `linear`, `command`/`webhook`), `PrSnapshot` normalization for `kojo check ready` |
 | `server.ts`, `index.ts` | `GET /health`, `GET /status`, `POST /webhook/:slot`; CLI `serve`, `worker [--once]`, `check-ready` |
 
 - **Fails closed.** No relay secret refuses every event. A failing STOP check counts as stopped. A missing `kojo` is a deny or an unknown verdict, never a pass. Unknown stations, kinds without a client and malformed replies are rejected.
 - **No merge path.** The edge has no merge call, never moves a work item to `merged`, and `allowAutoMerge` is the constant `false`.
-- **Any tool plugs in** through a slot's `command` (JSON stdin and stdout) or HTTPS `webhook`; no TS code names a vendor.
+- **Any tool plugs in** through a slot's `command` (JSON stdin and stdout) or HTTPS `webhook`. Only `qstash.ts`, `linear.ts` and `vercel.ts` name a vendor; a `command` or `webhook` always wins over them.
 - **Tests:** `npm test` runs unit suites plus an E2E suite against the real `target/release/kojo`.
 
 Round 34: an owner reset is compared with the previous signed record and the next step asks with what it took in; a plain reset never moves the reviewed staging base past protected commits (only `--accept-staging` does), and a reset is refused while any step is open or any step's agent is alive.

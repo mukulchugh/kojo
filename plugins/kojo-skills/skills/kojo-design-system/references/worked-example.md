@@ -16,5 +16,5 @@
 
 **Refused:** a new colored `<span>` with `bg-[#ecfdf5]` (raw value, not a token) and a `gray-500` timestamp (the canonical neutral is `zinc` and `text-muted-foreground` exists).
 **Dark mode:** `Badge` and `Table` already switch with the tokens.
-**Check:** `kojo-check.py tokens --base origin/staging` exit 0.
+**Check:** `kojo check tokens --base origin/<base>` exit 0.
 **What did not run:** mobile layout of the new column (handed to `kojo-ui-craft`).

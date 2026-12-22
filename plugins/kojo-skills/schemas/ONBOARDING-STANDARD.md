@@ -2,7 +2,7 @@
 
 **One file. One schema. Any repo.** Every Kojo skill reads `kojo.json` at the repo root instead of guessing. Unknown stays `null`, never guessed.
 
-Schema: `kojo.schema.json` (JSON Schema 2020-12). The ratchet baseline lives inside the same file at `ratchet.baseline`. Validator: `kojo-check.py config` in the plugin (the same code ships standalone as `validate_config.py`). `schemaVersion` 1.1.0 adds optional design allowlists; 1.0.0 files stay valid.
+Schema: `kojo.schema.json` (JSON Schema 2020-12). The ratchet baseline lives inside the same file at `ratchet.baseline`. Validator: `kojo config` in the `kojo` CLI; the plugin's `scripts/kojo-check.py config` runs the same checks where the CLI is not installed. `schemaVersion` 1.1.0 adds optional design allowlists; 1.0.0 files stay valid.
 
 ## 1. Rules that never change
 
@@ -16,7 +16,7 @@ Schema: `kojo.schema.json` (JSON Schema 2020-12). The ratchet baseline lives ins
 | 6 | No secret values anywhere. Env var NAMES only | validator secret scan |
 | 7 | `null` command means "unavailable", and the run reports it under **What did not run** | skills |
 | 8 | Station overrides only add skills and checks | schema (no weakening keys exist) |
-| 9 | Tier 0 needs: every file in `tier0EligiblePaths` and none in `tier0BlockedPaths`. Blocked wins | validator overlap check, `kojo-check` |
+| 9 | Tier 0 needs: every file in `tier0EligiblePaths` and none in `tier0BlockedPaths`. Blocked wins | validator overlap check, `kojo check tier0` |
 
 ## 2. Repo layout
 
@@ -80,7 +80,7 @@ Stacks: `commands` are plain strings, so TS/JS, Python, Go, Rust, JVM and monore
 | Step | Command | What it does | Writes |
 |---|---|---|---|
 | 1 | `kojo-setup.sh --init` | Detects stack and fills a starter config | `kojo.json` only if absent. Otherwise writes nothing and prints a proposed diff |
-| 2 | `kojo-check.py config` | Validates schema, invariants, and that every declared path exists | nothing |
+| 2 | `kojo config` | Validates schema, invariants, and that every declared path exists | nothing |
 | 3 | `kojo-setup.sh --baseline` | Counts skipped tests, suppressions, a11y and guide-budget violations on the base branch tip | only `ratchet.baseline` inside `kojo.json` |
 
 **Step 1 detection** (first match wins, nothing found means `null`):
@@ -103,7 +103,7 @@ Stacks: `commands` are plain strings, so TS/JS, Python, Go, Rust, JVM and monore
 
 **Step 3 rule:** counts may fall, never rise. `ratchet.trackedMetrics` must all exist in `ratchet.baseline`. Refreshing the baseline is an owner-approved PR, never an agent edit. Custom metrics set `direction`: `max` (current at most baseline) or `min` (current at least baseline).
 
-**Done when:** `kojo-check.py config --repo-root .` exits 0 (it fails while `ratchet.baseline` is still `null`) and one dry-run card passes.
+**Done when:** `kojo config --repo-root .` exits 0 (it fails while `ratchet.baseline` is still `null`) and one dry-run card passes.
 
 ## 6. Mature repos: map, do not move
 
@@ -125,10 +125,10 @@ Worked example for a real mature monorepo (zero file moves): the mapped config i
 ## 7. Validate
 
 ```bash
-python3 "$KOJO_PLUGIN_ROOT/scripts/kojo-check.py" config                     # kojo.json at the repo root: schema + invariants
-python3 "$KOJO_PLUGIN_ROOT/scripts/kojo-check.py" config --repo-root .       # plus every declared path + captured baseline
-python3 "$KOJO_PLUGIN_ROOT/scripts/kojo-check.py" config --print-effective   # config with schema defaults filled in
-python3 validate_config.py --repo-root .                                     # standalone copy, same checks
+kojo config                     # kojo.json at the repo root: schema + invariants
+kojo config --repo-root .       # plus every declared path + captured baseline
+kojo config --print-effective   # config with schema defaults filled in
+python3 "$KOJO_PLUGIN_ROOT/scripts/kojo-check.py" config --repo-root .   # plugin fallback without the CLI, same checks
 ```
 
 Output shape:

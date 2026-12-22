@@ -5,7 +5,7 @@
 
 
 1. **Repeat found:** 3 Scribe PRs in a row skipped the repo's required Guide changes section and logged no decisions. Class: "docs PR body misses required repo sections". Count 3, so it qualifies (G5).
-2. **Level:** a check, not prose. `kojo-check.py pr-body --docs` now fails on a missing Decisions logged table or Guide changes section.
+2. **Level:** a check, not prose. `kojo check pr-body --docs` now fails on a missing Decisions logged table or Guide changes section.
 3. **Proof:** run the check on the body of #801: exit 14 with "missing: section Guide changes". Run it on a fixed body: exit 0.
 4. **Decision cases (G5):** the three real bodies are the failing fixtures; one compliant body is the passing fixture, all in `golden/`.
 5. **Model-written gate:** the rule text was model-drafted, so it shipped only after the owner reviewed the Kojo PR and the eval showed the check catching 3 of 3 bad bodies with 0 false alarms on the good one.

@@ -28,7 +28,7 @@ The frozen spec and documented repo standards outrank this table. A principle ne
 | Idempotent operations | What if it runs twice, or crashed at every point? Write to a temp path and rename. |
 | Separate before serializing | Each worker gets its own file, key or branch (matches branch leases). |
 | Migrate callers, then delete | ADAPTED: if the wave exceeds one slice or needs an owner-run migration, use expand, migrate, contract (`kojo-card-split`). |
-| Outcome-oriented execution | ADAPTED: intermediate breakage only on an owner-approved integration branch. Every PR into staging stays green. |
+| Outcome-oriented execution | ADAPTED: intermediate breakage only on an owner-approved integration branch. Every PR into the base branch stays green. |
 
 ## Prove it
 

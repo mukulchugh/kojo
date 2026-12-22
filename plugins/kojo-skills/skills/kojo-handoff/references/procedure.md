@@ -10,7 +10,7 @@ Loaded on demand from `SKILL.md`. The contract, checks and stop rules in `SKILL.
 
 ## Resuming
 
-- Live state means `git log`, `git diff origin/staging...` and `gh pr view`.
+- Live state means `git log`, `git diff origin/<base>...` and `gh pr view`.
 - Name the resume point. Do not redo finished work. Recheck inherited "passing" claims on the real artifact.
 - Long-tail features: tag each thread merged, open PR, in flight, verified not pushed, reverted or planned. Cap problems at 5 and name the single next move.
 

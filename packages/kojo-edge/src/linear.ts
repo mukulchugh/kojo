@@ -131,7 +131,7 @@ export class LinearTracker implements TrackerClient {
   /** One GraphQL call. Any HTTP error, GraphQL error or missing data is an AdapterError. */
   async gql(query: string, variables: Record<string, unknown>): Promise<Record<string, unknown>> {
     const key = (this.#opts.env ?? process.env)["LINEAR_API_KEY"];
-    if (!key) throw new AdapterError("LINEAR_API_KEY is not set (fail closed)");
+    if (!key || key.trim().length === 0) throw new AdapterError("LINEAR_API_KEY is not set (fail closed)");
     const f = this.#opts.fetch ?? ((i: string, init: RequestInit) => fetch(i, init));
     let res: Response;
     try {
@@ -237,7 +237,7 @@ export function verifyLinearWebhook(
   nowMs: number = Date.now(),
   toleranceMs = 60000,
 ): LinearWebhookCheck {
-  if (!secret) return { ok: false, status: 503, error: "LINEAR_WEBHOOK_SECRET is not set; refusing all Linear webhooks (fail closed)" };
+  if (!secret || secret.trim().length === 0) return { ok: false, status: 503, error: "LINEAR_WEBHOOK_SECRET is not set; refusing all Linear webhooks (fail closed)" };
   const sig = signature?.trim() ?? "";
   if (!/^[0-9a-fA-F]{64}$/.test(sig)) return { ok: false, status: 401, error: "missing or malformed Linear-Signature" };
   const want = createHmac("sha256", secret).update(rawBody).digest();

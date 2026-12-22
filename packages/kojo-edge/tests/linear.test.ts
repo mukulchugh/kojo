@@ -104,6 +104,7 @@ test("linear setState picks the team state (stateMap name, else lowest position 
 test("linear errors: no key (no request sent), GraphQL errors, HTTP errors, bad JSON, network", async () => {
   const f = linear();
   await assert.rejects(new LinearTracker({ kind: "linear" }, { env: {}, fetch: f.fetch }).get("ABC-12"), /LINEAR_API_KEY is not set/);
+  await assert.rejects(new LinearTracker({ kind: "linear" }, { env: { [KEY_ENV]: "   " }, fetch: f.fetch }).get("ABC-12"), /is not set/, "a blank key counts as unset");
   assert.equal(f.calls.length, 0);
   const gqlErr = fakeFetch(() => ({ body: { errors: [{ message: "Entity not found" }] } }));
   await assert.rejects(new LinearTracker({ kind: "linear" }, { env: { [KEY_ENV]: testSecret() }, fetch: gqlErr.fetch }).get("ABC-12"), /Entity not found/);
@@ -141,6 +142,7 @@ test("linear webhook: hex HMAC-SHA256 of the raw body, constant-time, 60 s times
     }
   };
   refuse(verifyLinearWebhook(undefined, body, sig, now), 503, /not set/);
+  refuse(verifyLinearWebhook("  	", body, createHmac("sha256", "  	").update(body).digest("hex"), now), 503, /not set/);
   refuse(verifyLinearWebhook(secret, body, undefined, now), 401, /malformed/);
   refuse(verifyLinearWebhook(secret, body, "zz", now), 401, /malformed/);
   refuse(verifyLinearWebhook(testSecret(), body, sig, now), 401, /bad Linear-Signature/);

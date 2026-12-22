@@ -100,7 +100,7 @@ Each slot is a Rust trait (`kojo_core::adapters`). Pick one per slot in `kojo.js
 | `queue` | `publish`, `acquire_lease`, `release_lease`, `stopped` | local, upstash, redis, postgres, sqs, temporal | `local` (files) |
 | `signals` | `poll(since) -> signals` (read-only) | posthog, datadog, sentry, grafana, slack, teams, webhook, none | `none` |
 
-**An accepted name is not a built-in client.** `kojo-edge` has built-in clients for queue `local`, runtime `manual` and `cmux`, and tracker `none` and `local`. Any other tool needs a `command` or `webhook`.
+**An accepted name is not a built-in client.** `kojo-edge` has built-in clients for queue `local` and `upstash`/`qstash`, runtime `manual` and `cmux`, and tracker `none`, `local`, and `linear` (QStash and Linear by owner decision, Dec 23; see section 7). Any other tool needs a `command` or `webhook`.
 
 **Escape hatch for any tool:** `"kind": "custom"` plus one of:
 

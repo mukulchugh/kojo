@@ -1,7 +1,7 @@
 {
   "schemaVersion": "1.1.0",
   "notes": [
-    "Mapped from the repo as read on staging. Zero file moves.",
+    "Sample values for a fictional app. Replace them with your own.",
     "Commands marked null were not verified from package.json and stay null until kojo-check.py config confirms them.",
     "The app-level guide budget (5000 chars) is enforced by guideBudgetCommand, not by docBudgets.",
     "preview.urlPattern is a placeholder shape: replace with the real preview host once PR previews are confirmed.",
@@ -189,10 +189,10 @@
       "min-h-[3.5rem]"
     ],
     "allowedColors": [
-      "#2f6b4f",
-      "#1a3a2a",
-      "#e9f1ec",
-      "#bfd5c8"
+      "#0055cc",
+      "#003380",
+      "#e6f0ff",
+      "#b3d1ff"
     ],
     "warnPatterns": [
       {

@@ -26,7 +26,7 @@
 | **Owner** | Merge packet | Merges by hand (or declines), runs migrations | Moves card to **Done** |
 | **Recorder** | Card **Done** or **Canceled**, or stalled | Scorecard on 11 checks (check 10: base is `staging` and branch fresh; check 11: no factory run touched staging or prod DB); LIVE vs PASS flags | Adds `station:recorder` as audited. Fail opens a reopen or factory-fix card (with Owner's yes) |
 
-Until Conveyor (the plain-code router) is deployed, each station moves its own `station:*` label.
+Conveyor (the plain-code router) is planned, not built. Each station moves its own `station:*` label.
 
 ---
 

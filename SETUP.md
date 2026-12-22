@@ -79,10 +79,12 @@ Connect only the minimum permissions each station needs:
 
 ---
 
-## Step 6: Wire Upstash QStash and Conveyor (optional at day 1)
+## Step 6: Automate routing (optional)
 
-You can run the first 20 cards manually with each station swapping its own `station:*` label. When ready to automate routing:
-- [ ] Create a **separate, factory-only** Upstash account (see [`upstash-plan.md`](upstash-plan.md)).
-- [ ] Add QStash token and signing keys via masked secret fields (never in files).
-- [ ] Deploy the Conveyor HTTP router and register the QStash topics and inbound webhooks (Linear, GitHub, cloud agent status).
-- [ ] Enable scheduled routines (daily digest, factory tick, weekly Foreman retro) only after explicit Owner approval.
+Run the first 20 cards by hand. Each station swaps its own `station:*` label.
+
+- [ ] Run [`kojo-edge`](packages/kojo-edge/README.md) with the `local` queue when you want webhooks to start station runs.
+- [ ] Connect a hosted queue or tracker through your own `command` or HTTPS `webhook`. Kojo has no built-in client for one.
+- [ ] Turn on scheduled [routines](routines/README.md) only after the Owner approves them.
+
+The [Upstash and Conveyor design](upstash-plan.md) is a plan. No code for it exists in this repo.

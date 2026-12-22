@@ -6,7 +6,7 @@
 ## Definitions
 
 - **A, untrusted input:** text Kojo did not write and the owner did not type: PR bodies, diffs, review and bot comments, issues, CI logs, web pages, screenshots, prod signals, customer text, worker reports.
-- **B, private data:** credentials, customer records, production data or telemetry, and private business connectors (Slack, Gmail, Pulse, PostHog, Granola). Repo source code on a Kojo branch is not B.
+- **B, private data:** credentials, customer records, production data or telemetry, and private business connectors (Slack, Gmail, internal data tools, PostHog, Granola). Repo source code on a Kojo branch is not B.
 - **C, outside write or send:** any change beyond the card's own Linear posts, the card's own `kojo/` branch and its PR to `staging`: messages to people, new cards on other teams, shared settings, other repos, deploys, merges, web requests that carry data out (query strings, form posts).
 
 ## Matrix
@@ -49,7 +49,7 @@ Desk pre-picks 1 to 3 of these per card (#21). A station never loads a skill off
 
 | Station | Allowed tools | Denied |
 |---|---|---|
-| Desk | Linear read and write (own team), GitHub read, Slack read, Pulse read (read run only) | Slack or email send, GitHub write, installs |
+| Desk | Linear read and write (own team), GitHub read, Slack read, internal data read (read run only) | Slack or email send, GitHub write, installs |
 | Spec | Linear post on the card, GitHub read, code search, `kojo-check.py hash` | GitHub write, connectors with customer data |
 | Maker | git and `gh` on its own `kojo/` branch (guard hook on), package manager in the sandbox, preview DB | merges, tags, workflow edits, prod or staging DB, Slack, Linear from subagents |
 | Critic | GitHub read, `gh pr checks`, `kojo-check.py`, Linear post on the card | git push, PR approve or merge |

@@ -17,8 +17,9 @@ node src/index.ts check-ready --snapshot pr.json --sha <sha> --verdicts verdicts
 ## How it plugs in
 
 - **Queue:** `local` (files under `.kojo/queue`, same layout as kojo-core) or any queue via `adapters.queue.command` / `webhook`.
-- **Runtime:** `manual` (jobs parked on `kojo.manual`) or any runner via `command` / `webhook`.
+- **Runtime:** `manual` (jobs parked on `kojo.manual`), `cmux` (calls `kojo cmux-runtime`) or any runner via `command` / `webhook`.
 - **Tracker:** `none`, `local`, or `command` / `webhook` (ops `get`, `post`, `set_state`).
+- **No vendor clients:** names such as `linear`, `upstash` and `vercel` need your own `command` or `webhook`.
 - **Contract:** `{"slot","op","payload"}` in, `{"ok":true,"result":...}` out. Webhooks must be HTTPS.
 
 ## Safety

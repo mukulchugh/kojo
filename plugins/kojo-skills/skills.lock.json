@@ -80,7 +80,7 @@
     },
     "kojo-merge-packet": {
       "files": 3,
-      "sha256": "2900ec6a1c57a92512d55ae311047e32a50500b9898c27d3838336c13e4ee7c1",
+      "sha256": "64f4865b9344a16a8281393c9e797890386d67a40cbeefd6a3fdcd96a6c835b6",
       "version": "2.2.0"
     },
     "kojo-review": {

@@ -562,7 +562,8 @@ impl Runtimes {
     /// From the runtime adapter kind in kojo.json.
     pub fn for_kind(kind: &str) -> Runtimes {
         match kind {
-            "claude-code" => Runtimes {
+            // cmux runs every writer station on Claude Code (cmux::station_run).
+            "claude-code" | "cmux" => Runtimes {
                 claude: true,
                 cursor: false,
             },

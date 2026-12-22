@@ -169,6 +169,9 @@ test("runtimes: manual parks the job, endpoint needs a run id, unknown kinds fai
   const bad = createRuntime({ kind: "custom", command: "cat >/dev/null; echo '{\"ok\":true,\"result\":7}'" }, q);
   await assert.rejects(bad.dispatch({ station: "maker", workItemId: "ABC-3", freshContext: false }), /run id/);
   assert.throws(() => createRuntime({ kind: "some-agent" }, q), /no built-in edge client/);
+  const c = createRuntime({ kind: "cmux" }, q);
+  assert.ok(c instanceof EndpointRuntime);
+  assert.equal((c as EndpointRuntime).ref.command, "kojo cmux-runtime");
 });
 
 test("runLoop drains then stops on abort", async () => {

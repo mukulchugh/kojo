@@ -9,6 +9,7 @@
 
 pub mod adapters;
 pub mod baseline;
+pub mod cmux;
 pub mod config;
 pub mod detect;
 pub mod diff;

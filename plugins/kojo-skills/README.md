@@ -57,7 +57,7 @@ Skills call the `kojo` CLI: `kojo check <gate>` and `kojo config`. Four gates ar
 | `tier0` | 0 all six confirmed, 13 not tier:0 (including unknown) |
 | `hash spec\|contract FILE` | prints `sha256:...` |
 | `failsig ... [--state F] [--record]` | 0 new, 20 already sent |
-| `ready --pr N --sha S --verdicts F [--flagged]` (`kojo check ready`: PASS verdicts on the head SHA from Critic, Witness and, when flagged, Sentinel; the plugin script's older form takes `--critic-sha`, `--witness-sha`, `--sentinel-sha`) | 0 ready, 1 not ready, 3 unknown |
+| `ready --pr N --sha S --verdicts F [--flagged]` (`kojo check ready`: the Maker verdict (`actor.station` `"maker"`, its `session` and `modelFamily`), plus PASS verdicts on the head SHA from Critic, Witness and, when flagged, Sentinel; the plugin script's older form takes `--critic-sha`, `--witness-sha`, `--sentinel-sha`) | 0 ready, 1 not ready, 3 unknown |
 | `watch --pr N` | 0 green, 2 review, 3 checks failed or none, 4 head moved, 5 conflict, 6 timeout, 7 closed |
 | `pr-body FILE [--docs]` | 0 ok, 14 missing parts |
 | `ratchet` | 0 clean, 21 new skip, ignore, lint disable, deleted test, lowered threshold, or a count above `ratchet.baseline` |

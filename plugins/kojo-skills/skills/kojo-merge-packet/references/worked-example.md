@@ -4,7 +4,7 @@
 > **Status:** illustrative. A typical Next.js monorepo (`apps/web`, `packages/ui`) whose folder `AGENTS.md` lists known gaps; names and numbers are examples.
 
 
-`kojo check ready --pr <n> --sha <head> --verdicts verdicts.json` exits 0 (Critic and Witness PASS verdicts on `<head>`, each from its own session). WIP count is 2 of 5.
+`kojo check ready --pr <n> --sha <head> --verdicts verdicts.json` exits 0 (the Maker verdict with `actor.station` `"maker"`, its `session` and `modelFamily`, plus Critic and Witness PASS verdicts on `<head>`, each from its own session). WIP count is 2 of 5.
 
 **1. What and why:** Breadcrumbs no longer flash a loading skeleton when you go back to a page you already opened. Labels were thrown away when the crumb unmounted; now they are kept per page and cleared on workspace switch.
 **2. Proof:** PR link, head SHA, Witness verdict link, preview link.

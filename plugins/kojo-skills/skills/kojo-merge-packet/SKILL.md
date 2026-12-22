@@ -12,7 +12,7 @@ Station: Desk (writes it), Recorder (audits it after the owner moves the card to
 Credit: Kojo original. Also adapted from pstack `ketchup` and the `babysit` playbook (MIT, (c) 2026 Lauren Tan).
 
 ## Contract
-- **Inputs:** PR number, head SHA, the recorded PASS verdicts (`GateVerdict` JSON) of Critic proceed, Sentinel clear (when flagged) and Witness PASS on that SHA; must-look rule output; migration list.
+- **Inputs:** PR number, head SHA, the recorded verdicts (`GateVerdict` JSON): the Maker verdict (`actor.station` `"maker"`, with its `session` and `modelFamily`), plus Critic proceed, Sentinel clear (when flagged) and Witness PASS on that SHA; must-look rule output; migration list.
 - **Output:** one packet post (one screen) and the `needs-owner` label on card and PR (the WIP count).
 - **Invariants:** `kojo check ready` exits 0 or there is no packet (G1); base `<base>` (`repo.defaultBaseBranch` in `kojo.json`); WIP cap 5 (G10); tier from code (G7); the owner alone merges, runs migrations, promotes and closes the card.
 - **Terminal states:** `PASS` (packet posted, card waits with `needs-owner`) or a send-back to Maker with the readiness reasons; at the cap the packet queues and Maker dispatch pauses.
@@ -48,7 +48,7 @@ A new push or base branch move after `ready` ran. WIP count at 5. Anyone asking 
 ## Checks
 ```bash
 KC="kojo check"
-$KC ready --pr <n> --sha <head> --verdicts verdicts.json [--flagged]   # PASS verdicts on <head> from Critic, Witness (and Sentinel when flagged), each from its own session
+$KC ready --pr <n> --sha <head> --verdicts verdicts.json [--flagged]   # the Maker verdict (actor.station "maker", its session and modelFamily), plus PASS verdicts on <head> from Critic, Witness (and Sentinel when flagged), each from its own session
 gh pr list --base <base> --label agent-authored --label needs-owner --json number --jq length   # cap 5
 ```
 

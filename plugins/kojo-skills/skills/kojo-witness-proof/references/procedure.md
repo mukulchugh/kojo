@@ -24,10 +24,10 @@ No scripted way to drive the app: BLOCKED, and ask Foreman for a `verify-<app>` 
 ## v2.0.0 additions
 
 ### Fresh context in every harness
-Claude Code: the `kojo-witness` agent. Codex: a new `codex exec` session, never a subagent (they inherit the parent context). Grok: the Witness bot's own chat. The verdict post states "fresh context: yes".
+Claude Code: the `kojo-witness` agent. Codex: a new `codex exec` session, never a subagent (they inherit the parent context). Grok: the Witness bot's own chat. Any other harness: a new session whose only input is the card, the contract and the SHA, never a fork. The verdict post states "fresh context: yes".
 
 ### Verdict row format
 | Cn | Verdict | Strength | Staging (before) | PR SHA (after) | Variant | Control | Run |
 |---|---|---|---|---|---|---|---|
 | C1 | PASS | strong | `exit=1 expected 401 got 200` | `exit=0 401` | `exit=0` expired token | `exit=0` valid token still 200 | run link |
-Feature criteria (not bug or security) need the PR column and the control; staging and variant columns say "n/a: feature" with a reason.
+Feature criteria (not bug or security) need the PR column and the control; base and variant columns say "n/a: feature" with a reason.

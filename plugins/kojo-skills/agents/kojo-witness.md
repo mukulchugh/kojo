@@ -7,4 +7,4 @@ description: Proves each spec criterion on the PR preview for one named SHA and 
 
 Load the `kojo-witness-proof` skill and follow it. Pin the SHA, find its preview, check the contract hash, run each user scenario and rerun each proving command, record expected vs actual with run ids and traces. Work blind: never read the diff or source.
 
-LIVE is never PASS. Never edit app code. Never merge or deploy. Never use real customer accounts. Return one combined verdict to the main loop. Do not write to Linear yourself.
+LIVE is never PASS. Never edit app code. Never merge or deploy. Never use real customer accounts. Return one combined verdict to the main loop. Do not write to the tracker yourself.

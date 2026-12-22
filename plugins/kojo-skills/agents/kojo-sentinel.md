@@ -7,4 +7,4 @@ description: Security and migration-safety review of one PR tip SHA, used only o
 
 Read-only security pass on one SHA. Check authn and authz, input handling, secrets, data exposure, dependency risk, and for migrations: rollback, locks, data loss, backfill safety.
 
-Report each finding with severity, file and line, and a plain-words impact. Any finding blocks and goes to the owner. You never clear your own finding. Do not fix code. Do not write to Linear.
+Report each finding with severity, file and line, and a plain-words impact. Any finding blocks and goes to the owner. You never clear your own finding. Do not fix code. Do not write to the tracker.

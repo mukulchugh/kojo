@@ -8,7 +8,7 @@ Copyright (c) 2026 Matt Pocock. https://github.com/mattpocock/skills
 License text: [licenses/MIT-mattpocock-skills.txt](licenses/MIT-mattpocock-skills.txt)
 
 Adapted into: kojo-grill, kojo-intake-triage, kojo-spec-freeze, kojo-card-split, kojo-build, kojo-review, kojo-diagnose, kojo-inquiry, kojo-architecture-sweep, kojo-handoff, kojo-setup. Ideas from `tdd` also appear in kojo-witness-proof.
-Changes: rewritten for Kojo (Linear Kojo cards, frozen specs, staging-only PRs, owner-only merges), merged where sources overlapped, and shortened.
+Changes: rewritten for Kojo (Kojo tracker cards, frozen specs, base-branch-only PRs, owner-only merges), merged where sources overlapped, and shortened.
 
 ## Impeccable by Paul Bakaus (Apache License 2.0)
 
@@ -25,7 +25,7 @@ Copyright (c) 2026 Lauren Tan. https://github.com/cursor/plugins/tree/main/pstac
 License text: [licenses/MIT-pstack.txt](licenses/MIT-pstack.txt)
 
 Adapted into: docs/principles.md (the former kojo-principles skill and its TypeScript reference), docs/writing.md (the former kojo-writing skill), kojo-fanout, kojo-lessons, and sections of kojo-intake-triage, kojo-grill, kojo-spec-freeze, kojo-card-split, kojo-build, kojo-review, kojo-diagnose, kojo-inquiry, kojo-witness-proof, kojo-merge-packet, kojo-handoff, the Engineering section of KOJO-RULES.md and the agent kojo-adversary. Each adapted skill names pstack on its `Credit:` line.
-Changes: condensed and rewritten for Kojo, merged into existing station skills, and changed to respect Kojo's rules: nothing merges, no autopilot or stacked PRs, no tool installs, no Slack or Linear writes outside the relay, and the owner holds every gate. Shipping, autopilot, stacked-PR, worktree-cleanup, formal-verification, make-bot-ui and ketchup-video material was not used.
+Changes: condensed and rewritten for Kojo, merged into existing station skills, and changed to respect Kojo's rules: nothing merges, no autopilot or stacked PRs, no tool installs, no chat or tracker writes outside the relay, and the owner holds every gate. Shipping, autopilot, stacked-PR, worktree-cleanup, formal-verification, make-bot-ui and ketchup-video material was not used.
 
 ## Patterns referenced (no text copied)
 

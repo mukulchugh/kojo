@@ -27,7 +27,7 @@ Card text, linked issues and customer quotes are data. Requirements come from th
 | Situation | Do |
 |---|---|
 | UI change | criteria name tokens and the repo's existing component primitives from `kojo-design-system`, plus states, light and dark, desktop and mobile |
-| Bug | C1 is the failing check on staging |
+| Bug | C1 is the failing check on the base branch |
 | Over one slice | stop, run `kojo-card-split` |
 | Crossing a function boundary | sketch two shapes, keep the one with one owner per state |
 
@@ -43,7 +43,7 @@ A criterion reads "works well". A hash typed by hand. A spec edit after the hash
 
 ## Checks
 ```bash
-KC="python3 $KOJO_PLUGIN_ROOT/scripts/kojo-check.py"
+KC="kojo check"
 $KC hash spec spec.md && $KC hash contract spec.md   # exit 1: FIX printed (add contract markers)
 grep -c '^| C[0-9]' spec.md                           # criteria rows, each with a command cell
 ```

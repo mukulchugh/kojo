@@ -6,7 +6,7 @@
 
 Witness gets only: card, spec contract block, contract hash, PR head SHA, preview URL. It never opens the diff.
 
-1. Head SHA matches `gh pr view`; the Vercel preview was built from that SHA; contract hash recomputed and equal.
+1. Head SHA matches `gh pr view`; the preview was built from that SHA; contract hash recomputed and equal.
 2. Bug proof for C1:
 
 | Cn | Verdict | Strength | Staging (before) | PR SHA (after) | Variant | Control | Run |

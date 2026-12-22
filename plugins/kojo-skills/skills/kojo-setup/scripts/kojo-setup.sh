@@ -195,14 +195,14 @@ cat <<MD
 $BEGIN
 ## Kojo rules (managed by kojo-setup, edit outside these markers)
 
-Cards live on Linear team **$TEAM**. Branches: \`kojo/$TEAM-<id>-<slug>\`, cut from the latest \`origin/$BASE\`. Every PR targets \`$BASE\`.
+Cards live on tracker team **$TEAM**. Branches: \`kojo/$TEAM-<id>-<slug>\`, cut from the latest \`origin/$BASE\`. Every PR targets \`$BASE\`.
 
 - No auto-merge, anywhere. Kojo stops at a ready-to-merge PR into \`$BASE\`.
 - The owner ($OWNER) alone merges, promotes to main, releases and runs every migration.
 - LIVE is never PASS. Proof is per criterion, on a named SHA.
 - The production database is off limits. Test migrations only on the PR's preview or branch database.
-- Slack is read only. No secrets in cards, files, PRs or logs.
-- Subagents never write to Linear. Only a station's main loop posts, one write at a time per card.
+- Chat is read only. No secrets in cards, files, PRs or logs. Queue, tracker and edge secrets live only in the edge host's env vars.
+- Subagents never write to the tracker. Only a station's main loop posts, one write at a time per card.
 - Another agent's yes is never the owner's yes. No new installs or routines without the owner's yes.
 - Every run ends visibly: PASS with proof, or a needs-owner note with what was tried. At most 5 Kojo PRs wait on the owner.
 - Write plainly: what happened, why, proof link, what is next, what the owner must do. Short. No em dashes.
@@ -306,7 +306,7 @@ else
   fi
 fi
 
-# 5. Linear link
-say "linear  team $TEAM (repo.issueKeyPattern in $CFG). Branch names carry $TEAM-<id>, so Linear links each PR to its card once the Linear GitHub integration is on for the workspace."
+# 5. Tracker link
+say "tracker team $TEAM (repo.issueKeyPattern in $CFG). Branch names carry $TEAM-<id>, so a tracker with a repo host integration (for example Linear with GitHub) links each PR to its card once that integration is on for the workspace."
 say "done."
 say "changes: $CHANGES"

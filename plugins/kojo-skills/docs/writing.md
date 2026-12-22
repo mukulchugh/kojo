@@ -35,7 +35,7 @@ Paste each proving command's real output in a fenced block. Card link and head S
 ## Checks
 
 ```bash
-python3 "$KOJO_PLUGIN_ROOT/scripts/kojo-check.py" pr-body pr-body.md   # 0 ok, 14 lists what is missing, each with a FIX line
+kojo check pr-body pr-body.md   # 0 ok, 14 lists what is missing, each with a FIX line
 grep -nP '\x{2014}' file.md && echo "remove em dashes"
 grep -niwE 'delve|pivotal|showcase|testament|vibrant|crucial|additionally|leverage' file.md
 ```

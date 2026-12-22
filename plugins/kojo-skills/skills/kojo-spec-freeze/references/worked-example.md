@@ -26,6 +26,6 @@
 
 **Allowed paths:** `apps/web/components/breadcrumbs.tsx`, `apps/web/lib/stores/breadcrumb-labels.ts`, `apps/web/components/__tests__/breadcrumbs-labels.test.tsx`. **Flags:** none (no auth, data or migration).
 
-**Freeze:** `kojo-check.py hash spec spec.md` and `hash contract spec.md`, both pasted under the spec. Size estimate 120 lines, one slice. `station:maker`, Skills: `kojo-build`.
+**Freeze:** `kojo check hash spec spec.md` and `hash contract spec.md`, both pasted under the spec. Size estimate 120 lines, one slice. `station:maker`, Skills: `kojo-build`.
 
 **What did not run:** no repro on mobile Safari yet; Witness covers it.

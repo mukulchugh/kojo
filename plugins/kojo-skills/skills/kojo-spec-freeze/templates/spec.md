@@ -1,7 +1,7 @@
 # Spec v1: <title>
 
-**Card:** <KEY>-<n> | **Route:** route:<bug|small|large|product> | **Tier:** computed by `kojo-check.py tier0` | **Flags:** <flags or none>
-**Spec hash:** sha256:<`kojo-check.py hash spec <file>`> | **Contract hash:** sha256:<`kojo-check.py hash contract <file>`> | **Frozen:** YYYY-MM-DD HH:MM <zone> | **Writer:** <model>
+**Card:** <KEY>-<n> | **Route:** route:<bug|small|large|product> | **Tier:** computed by `kojo check tier0` | **Flags:** <flags or none>
+**Spec hash:** <`kojo check hash spec <file>` output, sha256:...> | **Contract hash:** <`kojo check hash contract <file>` output, sha256:...> | **Frozen:** YYYY-MM-DD HH:MM <zone> | **Writer:** <model>
 
 ## In plain words
 What this card does and why, in two or three sentences the owner understands cold.
@@ -46,7 +46,7 @@ Today's behavior and metric. Characterization tests first.
 | `<area>` | `<what we chose>` | `<why, or "reason not recorded">` |
 
 ## Slice size (G9)
-- Each slice stays under about 1,000 changed lines (generated files and lockfiles excluded; `kojo-check.py slice-size`). Bigger: split before freeze.
+- Each slice stays under about 1,000 changed lines (generated files and lockfiles excluded; `kojo check slice-size`). Bigger: split before freeze.
 - Each phase (spec, each slice build, review, proof) starts with fresh context from the card.
 
 ## Allowed paths

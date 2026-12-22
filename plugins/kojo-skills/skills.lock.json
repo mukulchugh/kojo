@@ -15,42 +15,42 @@
   "skills": {
     "kojo-architecture-sweep": {
       "files": 3,
-      "sha256": "e96e03882eb54aaecba475a807cd239b84ccfd117071550dfd83badf65ae4dd6",
+      "sha256": "6621abe813c9728cbf95432b296deae37ba8c6dc2550b435e2c8a580e2951082",
       "version": "2.2.0"
     },
     "kojo-build": {
       "files": 3,
-      "sha256": "9d962a4d07e3e162b4515646d9bb0274ea14c8e2a414beb1c10da15c14cecdfa",
+      "sha256": "4fb242843264496911d3227941b185eeda78c8f1384169fd50ef71badd82e924",
       "version": "2.2.0"
     },
     "kojo-card-split": {
       "files": 3,
-      "sha256": "330a3c6bdbd1c4b3f1018cf562a65b45c1066e9939daba5209153ce21f44e4ce",
+      "sha256": "5445227c38b43e77463ec4b6a033dde459d219201e427271b13985311d3b001d",
       "version": "2.2.0"
     },
     "kojo-design-review": {
       "files": 3,
-      "sha256": "49cedf4885119cc3e38f106bcea9cbf130b7e1cce65d0b53fc8496bc208df148",
+      "sha256": "aaa7447bdf25bc89f2d8c2ecd913a0a9c2e3937a5b361227e728291d414bad8a",
       "version": "2.2.0"
     },
     "kojo-design-system": {
       "files": 3,
-      "sha256": "708967738d2f9af748dbbc136e3842e6ad57da0a4acc08542883d55efb8526b2",
+      "sha256": "e971c352682fab292c00e9141957b5e5d4a2668fd04af8c9cab7f4df78cdcbb7",
       "version": "2.2.0"
     },
     "kojo-diagnose": {
       "files": 3,
-      "sha256": "3b67be27485e140247ad69b73658e6c124606199d71cdba4034e31c85120330f",
+      "sha256": "f2a8eb70e1253be5cc6252488563d8b38f799cea31b825bd3925de4dbb66ec02",
       "version": "2.2.0"
     },
     "kojo-docs-pr": {
       "files": 3,
-      "sha256": "bcd5efc85c52023144b31563d524481fb853a9f1e89b7edbd3d5fcbed21aced8",
+      "sha256": "c83cf9f6c6b4937df2c190eb0a353ad7c1e06db908eba38a50541cdb8fea2f30",
       "version": "2.2.0"
     },
     "kojo-fanout": {
       "files": 3,
-      "sha256": "5e9adf794ff8c25ed440d16b5446a12b04a595468fd1fbea278299e764fbdb7b",
+      "sha256": "bfb0b3e604ad46f75263f76f3f2101cc4834c990f6b0ca5f7525fa5b8865c0c6",
       "version": "2.2.0"
     },
     "kojo-grill": {
@@ -60,52 +60,52 @@
     },
     "kojo-handoff": {
       "files": 3,
-      "sha256": "e2269eac915f0ae50560c2d3056efa228b19ebb42578fed3fe06eb2944f58fc1",
+      "sha256": "20603a6043ab6883aa7bfc7ebdd5edad680da76b8cd8ee5c33b79e5b489c3b96",
       "version": "2.2.0"
     },
     "kojo-inquiry": {
       "files": 3,
-      "sha256": "796c0bd131a3168786b45dd48f5de08f16ca1d09fa565f3fb30f1234637d6516",
+      "sha256": "39cef2f0a91d1e65785e18588f53298126be51154348bfec51805ff91e42f919",
       "version": "2.2.0"
     },
     "kojo-intake-triage": {
       "files": 3,
-      "sha256": "4b3d9789af91a70a398df379b90c25874d23c1667c64e7659825ab0b163e4967",
+      "sha256": "e9333c75475ec9e1176111903c9c1f498ba134784278c428ded92d71b3481327",
       "version": "2.2.0"
     },
     "kojo-lessons": {
       "files": 3,
-      "sha256": "4877b26e6f4af66822d09b76267d67888ce880c5f2a73c70e1efd606e9f52d41",
+      "sha256": "c74dbd758b304c05bee8d85d9049a8b476f002da0830ffdfe54c208b574b5897",
       "version": "2.2.0"
     },
     "kojo-merge-packet": {
       "files": 3,
-      "sha256": "fe89bf3e13ee3a37b2d20a037d7f4a52e570ba93fc388beb25ef0d16e9e7c9cf",
+      "sha256": "2900ec6a1c57a92512d55ae311047e32a50500b9898c27d3838336c13e4ee7c1",
       "version": "2.2.0"
     },
     "kojo-review": {
       "files": 3,
-      "sha256": "eef282020446a834365bd45d768f28b3337015e00a53e67854bd6bbf0c313c69",
+      "sha256": "a1e8d0a66f51c7cfba85d626b662e8aa0a0b96b5313e1e55ab14e6acbc5e574d",
       "version": "2.2.0"
     },
     "kojo-setup": {
       "files": 4,
-      "sha256": "1a8a126144a8552b9d55f654a7d094e2db1a4e2522581cc3333e44b02129b8cd",
+      "sha256": "28f40debd6ec07532891cd16c621e6dc40d41df90546f27eb4a808249765c8ed",
       "version": "2.2.0"
     },
     "kojo-spec-freeze": {
       "files": 5,
-      "sha256": "eaf963275af3243e36f83872182732e768c6c1e04c7f316bfb9356bea806170a",
+      "sha256": "c872702ec86894086af5173b45bfb0ddbcd0f274ce2bba284a88b0e2272bbe37",
       "version": "2.2.0"
     },
     "kojo-ui-craft": {
       "files": 3,
-      "sha256": "4b8677e1f97f3a88ccb21f3ffaca8210be6579e19153c0ae77e923364a072d69",
+      "sha256": "0c5947feef7b6e5c327e5e1b3dfbcf6d6e2068bedc246858c48c7e984785d16e",
       "version": "2.2.0"
     },
     "kojo-witness-proof": {
       "files": 3,
-      "sha256": "993d4cbe0aed2ba1db729ab72ab43cee37b6bbfd45792e738ef322021d70c587",
+      "sha256": "5fddea3abc873289b51ba8eb4540505f664921ea735d1fada585b6bd42c5859a",
       "version": "2.2.0"
     }
   },

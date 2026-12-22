@@ -14,7 +14,7 @@ Kojo turns asks into reviewed pull requests. A human merges every one.
 |---|---|
 | One binary: `kojo` | Rust core: deterministic gates, guard, installer |
 | One file: `kojo.json` | Embedded JSON Schema + hard invariants in code |
-| One command: `kojo init` | Detection, 5-question interview, `FIX:` on every failure |
+| One command: `kojo init` | Detection, a short interview, `FIX:` on every failure |
 | Any tools you already use | 6 adapter slots, vendor knowledge as data only |
 
 - **Core is vendor-free.** No core logic branches on a vendor name. Tools live in one data table: `adapters::CATALOG`.
@@ -91,14 +91,16 @@ Six data contracts. Every station and adapter speaks only these (`kojo_core::pro
 
 Each slot is a Rust trait (`kojo_core::adapters`). Pick one per slot in `kojo.json` under `adapters`.
 
-| Slot | Contract (minimal) | Supported now | Zero-infra default |
+| Slot | Contract (minimal) | Names `kojo.json` accepts | Zero-infra default |
 |---|---|---|---|
-| `runtime` | `dispatch(job) -> run id` | claude-code, codex, cursor, grok, pi, opencode, manual | `manual` |
+| `runtime` | `dispatch(job) -> run id` | claude-code, codex, cursor, grok, pi, opencode, cmux, manual | `manual` |
 | `vcs` | `open_pr`, `snapshot`, `comment` (**no merge**) | github, gitlab, bitbucket, forgejo, gitea, git | `git` |
 | `tracker` | `get`, `post`, `set_state` | linear, github-issues, gitlab-issues, jira, shortcut, plane, none | `none` (PR-only) |
 | `preview` | `url_for(pr, sha) -> url?` | vercel, netlify, cloudflare, fly, render, docker, local-playwright, url-template, none | `none` |
 | `queue` | `publish`, `acquire_lease`, `release_lease`, `stopped` | local, upstash, redis, postgres, sqs, temporal | `local` (files) |
 | `signals` | `poll(since) -> signals` (read-only) | posthog, datadog, sentry, grafana, slack, teams, webhook, none | `none` |
+
+**An accepted name is not a built-in client.** `kojo-edge` has built-in clients for queue `local`, runtime `manual` and `cmux`, and tracker `none` and `local`. Any other tool needs a `command` or `webhook`.
 
 **Escape hatch for any tool:** `"kind": "custom"` plus one of:
 

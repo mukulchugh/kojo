@@ -42,7 +42,7 @@ Belt: Desk, Spec, Maker, Critic (plus Sentinel on flags), Witness, merge packet,
 | `kojo-lessons` | Foreman, Recorder | The same mistake twice: fix it with types, lints and tests, not prose |
 | `kojo-docs-pr` | Scribe | A PR merged and the docs PR must log its decisions (ADR, guide, Decisions logged table) |
 
-Every skill (v2.1.0) is at most 80 lines with pure agentskills.io frontmatter (name, description, metadata): a Contract, an Impossible card stop, an Untrusted input rule, a decision table, runnable Checks, a Report that ends with "What did not run", Failure modes, Never, a Feedback line to `kojo-lessons`, and `references/` one level deep with a worked example. The engineering table and writing standard moved to `docs/principles.md` and `docs/writing.md`. Station menus and the Rule of Two live in `rules/KOJO-RULES.md`. `kojo lint skills` (Rust CLI) enforces all of it; `evals/` holds the trigger, injection and behavioral suites.
+Every skill (v2.2.0) is at most 80 lines with pure agentskills.io frontmatter (name, description, metadata): a Contract, an Impossible card stop, an Untrusted input rule, a decision table, runnable Checks, a Report that ends with "What did not run", Failure modes, Never, a Feedback line to `kojo-lessons`, and `references/` one level deep with a worked example. The engineering table and writing standard moved to `docs/principles.md` and `docs/writing.md`. Station menus and the Rule of Two live in `rules/KOJO-RULES.md`. `kojo lint skills` (Rust CLI) enforces all of it; `evals/` holds the trigger, injection and behavioral suites.
 
 ## Deterministic gates
 

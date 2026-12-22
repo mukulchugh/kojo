@@ -1,5 +1,7 @@
 # Upstash (QStash) queue plan
 
+**Status: plan only.** Kojo ships no Conveyor service, QStash client or Linear client. The queue that works today is `local`. To use a hosted queue now, connect your own `command` or `webhook` ([kojo-edge](packages/kojo-edge/README.md)).
+
 **Why Upstash:** Agents run on cloud agent workers and bots, so the queue only hands out cards and retries webhooks. Use a **separate, factory-only** Upstash account so factory automation never shares credentials or rate limits with your product infrastructure.
 
 No tokens, keys, or URLs are stored in this repository.

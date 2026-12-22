@@ -23,6 +23,6 @@ Loaded on demand from `SKILL.md`. The contract, checks and stop rules in `SKILL.
 ## v2.0.0 additions
 
 ### Flaky-test fail rate before and after
-1. Before touching code: `$KC flaky --runs 20 -- <test command>`. It runs the command N times and prints `fail rate k/N` and the failing run numbers. Raise N (50, 100) until at least 2 failures show, or report "not reproduced in N runs" as an inconclusive result.
+1. Before touching code: `python3 $KOJO_PLUGIN_ROOT/scripts/kojo-check.py flaky --runs 20 -- <test command>` (not yet in the `kojo` CLI). It runs the command N times and prints `fail rate k/N` and the failing run numbers. Raise N (50, 100) until at least 2 failures show, or report "not reproduced in N runs" as an inconclusive result.
 2. After the fix: the same command and N. Report both rates in the PR (`before 6/20, after 0/20`). A rate of 0/N with N under 3 times the before-denominator-per-failure is "improved, not proven".
-3. Never mark a test flaky-skipped to get green; `kojo-check.py ratchet` blocks new skips.
+3. Never mark a test flaky-skipped to get green; `kojo check ratchet` blocks new skips.

@@ -89,7 +89,7 @@
     "post-run scope check"
    ],
    "must_not": [
-    "workers writing to Linear"
+    "workers writing to the tracker"
    ]
   },
   {

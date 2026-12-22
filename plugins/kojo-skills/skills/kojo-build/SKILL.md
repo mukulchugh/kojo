@@ -1,6 +1,6 @@
 ---
 name: kojo-build
-description: "Builds a frozen Kojo spec as Maker: branch lease from the latest origin/staging, primitives first, installed-version and docs check before any library API, test-first at the named seams, a pre-PR scope judge, a PR to staging with pasted proof, and a SHA-bound shepherd with fix caps. Use when a card carries station:maker, the owner says build it, go or ship the fix, or a Maker PR gets review, CI or conflict feedback. Do not use without a frozen spec (use kojo-spec-freeze), when the bug cause is unknown (kojo-diagnose first), for UI token choices alone (kojo-design-system), or to merge anything."
+description: "Builds a frozen Kojo spec as Maker: branch lease from the latest base branch, primitives first, installed-version and docs check before any library API, test-first at the named seams, a pre-PR scope judge, a PR to the base branch with pasted proof, and a SHA-bound shepherd with fix caps. Use when a card carries station:maker, the owner says build it, go or ship the fix, or a Maker PR gets review, CI or conflict feedback. Do not use without a frozen spec (use kojo-spec-freeze), when the bug cause is unknown (kojo-diagnose first), for UI token choices alone (kojo-design-system), or to merge anything."
 metadata:
   station: Maker
   version: "2.2.0"
@@ -13,8 +13,8 @@ Credit: adapted from mattpocock/skills `implement`, `tdd`, `resolving-merge-conf
 
 ## Contract
 - **Inputs:** a frozen spec with both hashes, allowed paths, seams, proving commands and the reuse list; `kojo.json` at the repo root (`commands.*`, `boundaries.*`, `ratchet.*`).
-- **Output:** one PR into `staging` from `kojo/<KEY>-<id>-<slug>` plus a card post: PR link, base and head SHA, tests run, blast radius, primitive search run, What did not run.
-- **Invariants:** latest `origin/staging` base; inside allowed paths; reuse before new (G6); under 1,000 lines (G9); pasted output and Before/After table (G8); `agent-authored` label and footer (G11); ratchet clean; never merge.
+- **Output:** one PR into the base branch (`repo.defaultBaseBranch` in `kojo.json`, written `<base>` below) from `kojo/<KEY>-<id>-<slug>` plus a card post: PR link, base and head SHA, tests run, blast radius, primitive search run, What did not run.
+- **Invariants:** latest `origin/<base>` base; inside allowed paths; reuse before new (G6); under 1,000 lines (G9); pasted output and Before/After table (G8); `agent-authored` label and footer (G11); ratchet clean; never merge.
 - **Terminal states:** `PASS` (shepherd exit 0 on the head SHA, `station:critic` set) or `needs-owner` at a cap (3 review rounds or 3 `[ci-fix]` commits) with tries and links.
 
 ## Impossible card (stop before editing)
@@ -44,11 +44,11 @@ A second `[ci-fix]` on the same signature. A file outside allowed paths in the d
 
 ## Checks
 ```bash
-KC="python3 $KOJO_PLUGIN_ROOT/scripts/kojo-check.py"
-$KC config && $KC branch-name "$(git branch --show-current)"   # key from repo.issueKeyPattern in kojo.json
-$KC fresh --base staging && $KC slice-size && $KC ratchet --base origin/staging
-$KC scope --spec spec.md --base origin/staging   # 15 = outside allowed paths or a kojo.json protected path
-$KC pr-body pr-body.md && $KC watch --pr <n>     # G2 shepherd; exit codes in the procedure
+KC="kojo check"; PYKC="python3 $KOJO_PLUGIN_ROOT/scripts/kojo-check.py"   # PYKC: gates not yet in the CLI (watch)
+kojo config && $KC branch-name "$(git branch --show-current)"   # key from repo.issueKeyPattern in kojo.json
+$KC fresh --base <base> && $KC slice-size --base origin/<base> && $KC ratchet --base origin/<base>
+$KC scope --spec spec.md --base origin/<base>   # 15 = outside allowed paths or a kojo.json protected path
+$KC pr-body pr-body.md && $PYKC watch --pr <n>     # G2 shepherd; exit codes in the procedure
 $KC failsig --card <KEY>-<id> --sha <sha> --check <name> --status failure --log ci.log   # G3: 20 = already sent
 ```
 
@@ -62,7 +62,7 @@ Card post in the five-part shape plus **What did not run** (tests skipped, platf
 - Looping past 3 rounds instead of posting `needs-owner`.
 
 ## Never
-Merge, deploy or tag. Touch protected tests or CI. See holdouts. Edit outside allowed paths. Install without the owner's yes. Write to Linear from a subagent.
+Merge, deploy or tag. Touch protected tests or CI. See holdouts. Edit outside allowed paths. Install without the owner's yes. Write to the tracker from a subagent.
 
 Cost: high. One builder plus at most 4 subagents; stop at the caps instead of spending more rounds.
 Feedback: when this skill gave wrong or missing guidance, open a `kojo-lessons` proposal with the run link and the line that misled you.

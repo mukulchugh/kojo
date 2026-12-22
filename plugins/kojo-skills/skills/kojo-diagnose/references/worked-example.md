@@ -4,7 +4,7 @@
 > **Status:** illustrative. A typical Next.js monorepo (`apps/web`, `packages/ui`) whose folder `AGENTS.md` lists known gaps; names and numbers are examples.
 
 
-1. **Loop:** Playwright script on a preview: open customer A, open customer B, go back to A, fail if a `Skeleton` appears in the breadcrumb within 500 ms. Red on staging.
+1. **Loop:** Playwright script on a preview: open customer A, open customer B, go back to A, fail if a `Skeleton` appears in the breadcrumb within 500 ms. Red on the base branch preview.
 2. **Hypotheses (posted first):**
    1. Labels are deleted on unmount (AGENTS.md known gap). Test: log store size around navigation.
    2. The query for the label refetches on mount with no cached data. Test: check the query cache entry on return.

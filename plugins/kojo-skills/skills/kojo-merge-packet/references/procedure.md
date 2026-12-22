@@ -16,7 +16,7 @@ Loaded on demand from `SKILL.md`. The contract, checks and stop rules in `SKILL.
 5. **Files you must look at (G7):** each file a code-run rule flagged (env var read, dependency added or bumped, persisted state, auth, public API change without docs) with the reason, or "none flagged" plus the rules that ran.
 6. **Migrations:** each in order with the exact command, expected result and rollback, for the owner to run. "None" if none.
 7. **Not tested.**
-8. **Needed from the owner:** merge to staging, run migrations (if any), later promote to main, move the card to Done.
+8. **Needed from the owner:** merge to the base branch, run migrations (if any), later promote to production, move the card to Done.
 
 ## Daily decisions digest
 
@@ -24,4 +24,4 @@ Open with one sentence naming what waits on the owner, or that nothing does. The
 
 ## While waiting
 
-Approval is a wait, never a go. A new push or staging move reruns every gate and voids the packet. A flaky check earns one fresh run. Never rebase, retarget or force-push while the owner reviews.
+Approval is a wait, never a go. A new push or base branch move reruns every gate and voids the packet. A flaky check earns one fresh run. Never rebase, retarget or force-push while the owner reviews.

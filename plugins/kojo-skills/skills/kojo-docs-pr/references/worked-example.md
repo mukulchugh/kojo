@@ -4,7 +4,7 @@
 > **Status:** illustrative. A typical Next.js monorepo (`apps/web`, `packages/ui`) whose folder `AGENTS.md` lists known gaps; names and numbers are examples.
 
 
-**Branch:** `kojo/APP-<id>-docs-resolve-me` from the latest `origin/staging`.
+**Branch:** `kojo/APP-<id>-docs-resolve-me` from the latest `origin/<base>`.
 
 **Decisions logged:**
 | Decision | Choice | Why | Alternatives rejected | Where logged | Source PR or card |

@@ -253,6 +253,8 @@ kojo sandbox gc                                       # idle and over-budget fol
 ```
 
 - Clone and build inside the folder `open` prints. Steps also get it as `KOJO_RUN_DIR`, and `TMPDIR` points inside it.
+- `--root` must not be, hold or sit in the guard's state folder. `kojo sandbox` refuses it, and so does the guard.
+- In an agent step, write the words before `--` out in full, with an absolute `--root`. The guard asks the owner about a variable there (`--run "$ID"`).
 - A run is idle after `idleTtlMinutes` with no `open`, `start` or `exec`. A running `exec` counts as activity.
 - `exec` stops what its step leaves. A step over `--timeout-seconds` stops every process of the run.
 - A teardown with `step-failed` keeps the folder, without temp files, until `maxScratchDirs`, the disk budget or the idle TTL removes it.

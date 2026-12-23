@@ -5,6 +5,7 @@ use std::time::{Duration, SystemTime};
 
 use clap::{Args, Subcommand};
 use kojo_core::environment::{CleanupPolicy, Reason, Remaining};
+use kojo_core::post_guard::overlaps_state;
 use kojo_core::sandbox::{default_root, Sandbox};
 use serde_json::{json, Value};
 
@@ -127,6 +128,13 @@ fn open(scope: &Scope) -> Result<(Sandbox, CleanupPolicy), String> {
     };
     let policy = CleanupPolicy::from_config(&cfg);
     let root = scope.root.clone().unwrap_or_else(default_root);
+    // Before Sandbox::new, which creates and marks the folder.
+    if overlaps_state(&root) {
+        return Err(format!(
+            "{} is, holds or sits in the guard's state folder; pick another --root",
+            root.display()
+        ));
+    }
     Ok((Sandbox::new(&root, policy)?, policy))
 }
 

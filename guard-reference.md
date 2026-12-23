@@ -324,4 +324,10 @@ These are the detailed notes for each review round. A later round can replace an
 - **Step denies drop such a boundary.** When a flagged commit sits at or below the suggested boundary, the step-deny flags leave `--accept-through` out (and never carry the flagged sha), so pasting them refuses and lists the commit first.
 - **Lows.** The no-start `--accept-through` refusal and the "differs from the reviewed base" refusal list a flagged staging tip in full before naming it, and the latter puts no flag in the deny for it.
 
+### Round 47
+
+- **Sandbox steps in any spelling (KJO-52).** `KOJO` and `kojo.exe` are read as `kojo`, so the command after `kojo sandbox exec|start ... --` is checked, and `guard` and `init` rules apply.
+- **Computed words ask.** A variable, substitution, glob or brace list in kojo's subcommand, or anywhere before `--` in `kojo sandbox`, asks. So does `exec` or `start` without a plain `--`. The wrapped command is still checked and can deny.
+- **Sandbox roots stay off guard state.** `--root` that is, holds or sits in the guard's state folder is denied here and refused by `kojo sandbox` itself, links and letter case included. A protected path follows the write rules. A relative `--root`, or `HOME=` set for the command, asks.
+
 </details>

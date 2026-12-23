@@ -340,6 +340,38 @@ pub fn state_root() -> PathBuf {
     home.join(".local").join("state").join("kojo").join("guard")
 }
 
+/// p is, holds or sits in a folder with guard state: the resolved one, or a default one the
+/// environment moved it from. Links are followed, and letter case is ignored.
+pub fn overlaps_state(p: &Path) -> bool {
+    let dir = |var: &str| std::env::var_os(var).filter(|d| !d.is_empty());
+    let mut states = vec![state_root()];
+    states.extend(dir("XDG_STATE_HOME").map(|d| PathBuf::from(d).join("kojo/guard")));
+    states.extend(dir("HOME").map(|d| PathBuf::from(d).join(".local/state/kojo")));
+    // Word by word, as the system reads it: .. after a link leaves the link's target, and ..
+    // after a folder that does not exist yet still goes up.
+    let real = |p: &Path| {
+        let mut out = PathBuf::new();
+        for part in std::env::current_dir()
+            .unwrap_or_default()
+            .join(p)
+            .components()
+        {
+            if part == std::path::Component::ParentDir {
+                out.pop();
+            } else {
+                out.push(part);
+                out = std::fs::canonicalize(&out).unwrap_or(out);
+            }
+        }
+        PathBuf::from(out.to_string_lossy().to_lowercase())
+    };
+    let p = real(p);
+    states
+        .iter()
+        .map(|s| real(s))
+        .any(|s| s.starts_with(&p) || p.starts_with(&s))
+}
+
 fn mkdir_private(d: &Path) -> Result<(), String> {
     std::fs::create_dir_all(d).map_err(|e| format!("cannot create {}: {e}", d.display()))?;
     #[cfg(unix)]

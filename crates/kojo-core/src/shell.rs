@@ -53,6 +53,12 @@ pub fn is_kojo(name: &str) -> bool {
     name.eq_ignore_ascii_case("kojo") || name.eq_ignore_ascii_case("kojo.exe")
 }
 
+/// A word the shell builds at run time: a variable, a substitution, a glob or a brace list. It
+/// can become any word, or several.
+pub fn is_computed(w: &str) -> bool {
+    w.contains(['$', '`', '*', '?', '[', '{'])
+}
+
 /// Deepest nesting the splitter follows. Deeper input becomes a "<too-deep>" command.
 pub const MAX_DEPTH: usize = 8;
 /// Longest input the splitter reads (bytes). Longer input becomes a "<too-long>" command.
@@ -415,11 +421,15 @@ fn is_assign(w: &str) -> bool {
 fn wrapper_skip(name: &str, rest: &[String]) -> Option<usize> {
     if is_kojo(name) {
         // kojo sandbox exec|start <flags> -- <command>: the command after -- is what runs.
-        let runs = matches!(rest, [s, v, ..] if s == "sandbox" && (v == "exec" || v == "start"));
-        return runs
-            .then(|| rest.iter().position(|w| w == "--"))
-            .flatten()
-            .map(|i| i + 1);
+        // A computed subcommand or verb can be exec or start, so it is unwrapped too.
+        let is = |w: &String, names: &[&str]| is_computed(w) || names.contains(&w.as_str());
+        let end = rest.iter().position(|w| w == "--")?;
+        let runs = match &rest[..end] {
+            [s] => is_computed(s),
+            [s, v, ..] => is(s, &["sandbox"]) && (is_computed(s) || is(v, &["exec", "start"])),
+            [] => false,
+        };
+        return runs.then_some(end + 1);
     }
     let takes_value: &[&str] = match name {
         "sudo" | "doas" => &["-u", "-g", "-C", "-h", "-p", "-U", "-r", "-t", "-D", "-R"],
@@ -513,6 +523,10 @@ fn expand(mut c: SimpleCmd, depth: usize, out: &mut Vec<SimpleCmd>) {
                 c.assigns.extend(moved);
             }
             let mut stub = vec![first.clone()];
+            if is_kojo(&name) {
+                // The guard checks kojo's own words (--root, --run) on the stub.
+                stub.extend_from_slice(&c.argv[1..=n.min(c.argv.len() - 1)]);
+            }
             if name == "env" {
                 // Round 29 (N109): env -C <dir> is kept on the stub, so a check can follow it.
                 let words = &c.argv[1..=n.min(c.argv.len() - 1)];

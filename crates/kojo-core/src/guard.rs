@@ -2086,6 +2086,73 @@ fn runs_kojo_guard(c: &shell::SimpleCmd) -> bool {
     sub == Some(&"guard") && rest != ["guard", "--verify"]
 }
 
+/// kojo sandbox creates, fills and deletes the folder that --root and --run name, and exec and
+/// start run the words after --. The words before -- must show which folder and which command.
+fn kojo_sandbox_problems(c: &shell::SimpleCmd, paths: &Paths) -> Vec<(Permission, String)> {
+    let mut out = Vec::new();
+    if !shell::is_kojo(c.name()) {
+        return out;
+    }
+    let end = c.argv.iter().position(|w| w == "--");
+    let words = &c.argv[1..end.unwrap_or(c.argv.len())];
+    let sub = words.iter().position(|w| !w.starts_with('-'));
+    let head = &words[..sub.map_or(words.len(), |i| i + 1)];
+    let sandbox = sub.is_some_and(|i| words[i] == "sandbox");
+    let seen = if sandbox { words } else { head };
+    let computed = seen.iter().find(|w| shell::is_computed(w));
+    if let Some(w) = computed {
+        out.push((Permission::Ask, format!("kojo with a computed word ({w}), so the guard cannot see what runs or which folder it deletes. Write it out.")));
+    }
+    if !sandbox && computed.is_none() {
+        return out;
+    }
+    let runs = words.iter().any(|w| w == "exec" || w == "start");
+    let help = words.iter().any(|w| w == "--help" || w == "-h");
+    if runs && end.is_none() && !help {
+        out.push((Permission::Ask, "kojo sandbox exec or start without a plain --, so the guard cannot see the command it runs. Write -- before it.".into()));
+    }
+    if c.assigns.iter().any(|a| a.starts_with("HOME=")) {
+        out.push((
+            Permission::Ask,
+            "HOME is set for kojo sandbox, and it moves the folders it uses. Run it without HOME=."
+                .into(),
+        ));
+    }
+    let values = |flag: &str| -> Vec<String> {
+        let joined = format!("{flag}=");
+        let next = |i: usize| words.get(i + 1).cloned();
+        let value = |(i, w): (usize, &String)| match w.strip_prefix(&joined) {
+            Some(v) => Some(v.to_string()),
+            None => (w == flag).then(|| next(i)).flatten(),
+        };
+        words.iter().enumerate().filter_map(value).collect()
+    };
+    for root in values("--root") {
+        let dir = PathBuf::from(expand_home(&root));
+        if !dir.is_absolute() {
+            out.push((Permission::Ask, format!("kojo sandbox --root {root} is not an absolute path, so the guard cannot tell which folder it uses. Give the full path.")));
+        }
+        if crate::post_guard::overlaps_state(&dir) {
+            out.push((Permission::Deny, format!("kojo sandbox --root {root} is, holds or sits in the guard's state dir. Only the guard touches it.")));
+        }
+        let runs = values("--run").into_iter().map(|run| dir.join(run));
+        for d in std::iter::once(dir.clone()).chain(runs) {
+            let rel = paths.resolve("", &d.to_string_lossy());
+            let hit = paths.classify(&rel, true);
+            out.extend(hit.map(|(p, why)| {
+                (
+                    p,
+                    format!(
+                        "kojo sandbox uses a protected path: {why} ({})",
+                        d.display()
+                    ),
+                )
+            }));
+        }
+    }
+    out
+}
+
 /// rm, mv, chmod and friends aimed at a folder that holds the state dir (rm -rf ~/.local/state).
 fn removes_guard_state_parent(c: &shell::SimpleCmd) -> bool {
     const WRITERS: [&str; 13] = [
@@ -4192,6 +4259,9 @@ fn structured(cmd: &str, paths: &Paths, v: &mut Verdicts) {
         if let Some(why) = computed_verb(&c) {
             v.add(Some((Permission::Ask, why)));
         }
+        for problem in kojo_sandbox_problems(&c, paths) {
+            v.add(Some(problem));
+        }
         if let Some(why) = shell::merge_problem(&c) {
             v.add(Some((
                 Permission::Deny,
@@ -5421,6 +5491,87 @@ mod tests {
         }
         // Only the exact name counts.
         for c in ["kojo2 guard reset", "mykojo.exe guard reset"] {
+            assert_eq!(permission(c), Permission::Allow, "{c}");
+        }
+    }
+
+    /// KJO-52 (B1): a computed word before the wrapped command hides the verb or the --.
+    #[test]
+    fn a_computed_word_in_kojo_sandbox_is_never_allowed() {
+        for c in [
+            "V=exec; kojo sandbox $V --run r -- sh -c 'gh api -X PUT repos/o/r/pulls/1/merge'",
+            "D=--; kojo sandbox exec --run r $D sh -c 'gh api -X PUT repos/o/r/pulls/1/merge'",
+            "V=exec; kojo sandbox $V --run r -- rm -rf .github",
+            "V=exec; KOJO.EXE sandbox $V --run r -- true",
+            r#"X="r -- g\h pr merge 1"; kojo sandbox exec --run $X -- true"#,
+            "kojo sandbox $(echo exec) --run r -- true",
+            "kojo sandbox `echo exec` --run r -- true",
+            "kojo sandbox exe[c] --run r -- true",
+            "kojo sandbox {exec,--run=r} -- true",
+            "S=sandbox; kojo $S exec --run r -- true",
+            "V='sandbox exec --run r -- x'; kojo $V",
+            "V=guard; kojo $V reset",
+            "xargs -a f kojo sandbox exec --run r",
+        ] {
+            assert_ne!(permission(c), Permission::Allow, "{c}");
+        }
+        // The wrapped command is still read, so it denies as it would alone.
+        for c in [
+            r"V=exec; kojo sandbox $V --run r -- g\h pr merge 1",
+            r"S=sandbox; kojo $S exec --run r -- g\h pr merge 1",
+        ] {
+            assert_eq!(permission(c), Permission::Deny, "{c}");
+        }
+        for c in [
+            "kojo sandbox exec --run r -- cargo test $FILTER",
+            "kojo sandbox exec --help",
+            "kojo check ready --json",
+        ] {
+            assert_eq!(permission(c), Permission::Allow, "{c}");
+        }
+    }
+
+    /// KJO-52 (B2): teardown and gc delete folders, so --root never reaches the guard's state.
+    #[test]
+    fn kojo_sandbox_never_reaches_the_guard_state_or_protected_paths() {
+        let home = std::env::var("HOME").unwrap();
+        let state = crate::post_guard::state_root();
+        let up = state.parent().unwrap().parent().unwrap().display();
+        for c in [
+            "kojo sandbox teardown --root ~/.local --run state --reason post-merge".to_string(),
+            "kojo sandbox teardown --root=$HOME/.local --run=state --reason post-merge".into(),
+            format!(
+                "KOJO.EXE sandbox teardown --reason post-merge --run state --root {home}/.local"
+            ),
+            format!("kojo sandbox teardown --root {up} --run kojo --reason post-merge"),
+            format!("kojo sandbox gc --root {up}"),
+            format!("kojo sandbox gc --root {}", state.display()),
+            format!("kojo sandbox gc --root {}/sub", state.display()),
+            format!("kojo sandbox gc --root {home}/x/../.local/state"),
+            "kojo sandbox gc --root ~/.LOCAL/state".into(),
+            "kojo sandbox gc --root /".into(),
+            "V=gc; kojo sandbox $V --root ~/.local/state".into(),
+            "kojo sandbox exec --root ~/.local/state --run r -- true".into(),
+            "sh -c 'kojo sandbox gc --root ~/.local/state'".into(),
+        ] {
+            assert_eq!(permission(&c), Permission::Deny, "{c}");
+        }
+        for c in [
+            "R=$PWD; kojo sandbox gc --root $R",
+            "kojo sandbox teardown --root /tmp/s --run $R --reason post-merge",
+            "cd ~ && kojo sandbox teardown --root .local --run state --reason post-merge",
+            "kojo sandbox gc --root ~root/.local",
+            "HOME=/home kojo sandbox gc --root ~/x/.local/state",
+            "env HOME=/home kojo sandbox gc --root ~/x/.local/state",
+        ] {
+            assert_ne!(permission(c), Permission::Allow, "{c}");
+        }
+        for c in [
+            "kojo sandbox gc",
+            "kojo sandbox gc --root /tmp/scratch",
+            "kojo sandbox teardown --run KJO-1-critic --reason post-merge",
+            "kojo sandbox teardown --root ~/.cache/kojo/sandbox --run r --reason post-merge",
+        ] {
             assert_eq!(permission(c), Permission::Allow, "{c}");
         }
     }

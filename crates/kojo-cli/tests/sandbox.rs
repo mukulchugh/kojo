@@ -185,3 +185,63 @@ fn bad_input_is_refused_without_deleting_anything() {
     let out = kojo(&root, &["exec", "--run", "r", "true"]);
     assert_eq!(out.status.code(), Some(2), "{out:?}");
 }
+
+/// KJO-52 (B2): a marked root and run folder must not make the guard's state deletable.
+#[test]
+fn a_root_that_overlaps_the_guard_state_is_refused() {
+    let t = tempfile::tempdir().unwrap();
+    let home = t.path().join("home");
+    let moved = t.path().join("moved");
+    let states = [home.join(".local/state/kojo/guard"), moved.join("guard")];
+    for state in &states {
+        std::fs::create_dir_all(state).unwrap();
+        std::fs::write(state.join("key"), "k").unwrap();
+    }
+    // What an agent would plant: markers that make these folders look like a root and a run.
+    let local = home.join(".local");
+    for root in [&local, &local.join("state"), t.path()] {
+        std::fs::write(root.join(".kojo-sandbox"), "kojo sandbox root\n").unwrap();
+    }
+    for run in [local.join("state"), local.join("state/kojo"), moved.clone()] {
+        std::fs::create_dir(run.join(".kojo-run")).unwrap();
+    }
+    std::os::unix::fs::symlink(&local, t.path().join("link")).unwrap();
+    let options = serde_json::json!({"idleTtlMinutes": 0, "maxDiskPercent": 100});
+    let cfg = config(t.path(), options);
+    std::thread::sleep(Duration::from_millis(20));
+
+    let root = |p: &Path| p.display().to_string();
+    let refused = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_kojo"))
+            .arg("sandbox")
+            .args(args)
+            .args(["--config", &cfg])
+            .env("HOME", &home)
+            .env("KOJO_STATE_DIR", &states[1])
+            .env_remove("XDG_STATE_HOME")
+            .current_dir(&home)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{args:?} {out:?}");
+        let why = String::from_utf8_lossy(&out.stderr);
+        assert!(why.contains("the guard's state folder"), "{args:?} {why}");
+        for state in &states {
+            assert!(state.join("key").is_file(), "{args:?}");
+        }
+    };
+    let end = ["--reason", "post-merge"];
+    for (dir, run) in [
+        (root(&local), "state"),
+        (root(&local.join("state")), "kojo"),
+        (".local".to_string(), "state"),
+        ("new/../.local".to_string(), "state"),
+        (root(&t.path().join("link")), "state"),
+        (root(t.path()), "moved"),
+    ] {
+        refused(&[&["teardown", "--root", &dir, "--run", run], &end[..]].concat());
+        refused(&["gc", "--root", &dir]);
+    }
+    let inside = states[1].join("new");
+    refused(&["open", "--root", &root(&inside), "--run", "r"]);
+    assert!(!inside.exists(), "a refused root is not created");
+}

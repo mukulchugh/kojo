@@ -47,7 +47,8 @@ function setup(extra: NodeJS.ProcessEnv = {}, queueOptions?: Record<string, unkn
 
 // Composed because cli.rs refuses the retired team key as a literal in any tracked file.
 const TAG = ["DE", "SK", "-AUTH "].join("");
-const JOB = { job: { station: "maker", workItemId: "ABC-1", sha: "c".repeat(40), freshContext: true }, branch: "kojo/ABC-1-add-x", baseSha: "b".repeat(40), requestedBy: "desk" };
+const BARE_JOB = { job: { station: "maker", workItemId: "ABC-1", sha: "c".repeat(40), freshContext: true }, branch: "kojo/ABC-1-add-x", baseSha: "b".repeat(40), requestedBy: "desk" };
+const JOB = { ...BARE_JOB, evidence: [{ kind: "telemetry", link: "https://example.invalid/trace/1" }] };
 
 function delivery(env: NodeJS.ProcessEnv, topic: string, body: string, key = env["QSTASH_CURRENT_SIGNING_KEY"]!): Request {
   const url = deliveryUrl(BASE, topic);
@@ -114,6 +115,34 @@ test("POST /api/queue runs one worker step for a signed kojo.jobs delivery", asy
   assert.equal(u.redis.data.size, 0, "lease released");
   const next = await app.fetch(delivery(env, "kojo.jobs", JSON.stringify(JOB), env["QSTASH_NEXT_SIGNING_KEY"]));
   assert.equal(next.status, 200, "next signing key accepted");
+});
+
+test("EVIDENCE C12: both the hosted edge and the CLI worker refuse a maker job with no evidence", async () => {
+  const { app, env, u, kojo } = setup();
+  const body = JSON.stringify(BARE_JOB);
+  assert.equal((await app.fetch(delivery(env, "kojo.jobs", body, testSecret()))).status, 401, "signature is checked first");
+  assert.equal(u.published.length, 0);
+  const res = await app.fetch(delivery(env, "kojo.jobs", body));
+  assert.equal(res.status, 200);
+  assert.deepEqual(((await res.json()) as { result: unknown }).result, { kind: "escalated", reason: "evidence-missing", to: "desk" });
+  assert.deepEqual(u.published.map((p) => p.topic), ["kojo.jobs"], "one escalation, nothing dispatched or parked");
+  assert.equal(kojo.calls.length, 0);
+  assert.equal(u.redis.data.size, 0, "no lease");
+
+  const spec = JSON.stringify({ ...JOB, job: { ...JOB.job, station: "spec" } });
+  const local = (await (await app.fetch(delivery(env, "kojo.jobs", spec))).json()) as { result: { reason: string } };
+  assert.equal(local.result.reason, "spec-not-remote", "the injected manual runtime is local");
+  const remoteApp = createVercelApp({ env, cwd: pkgDir, fetch: u.fetch, kojo, adapters: { ...adapters(), runtime: { kind: "custom", command: "cat >/dev/null; echo '{\"ok\":true,\"result\":\"r-1\"}'", options: { remote: true } } } });
+  const remote = (await (await remoteApp.fetch(delivery(env, "kojo.jobs", spec))).json()) as { result: { kind: string } };
+  assert.equal(remote.result.kind, "dispatched", "runtime placement reaches the worker step");
+
+  const bin = realKojo();
+  const repo = await kojoRepo(bin);
+  const queue = new LocalQueue(join(repo, ".kojo", "queue"));
+  await queue.publish("kojo.jobs", BARE_JOB);
+  const cli = promisify(execFile)(process.execPath, [join(pkgDir, "src", "index.ts"), "worker", "--once", "--allow-unpinned", "--repo-root", repo], { env: { ...process.env, KOJO_BIN: bin } });
+  await assert.rejects(cli, (e: { code?: number; stdout?: string }) => e.code === 1 && /"evidence-missing"/.test(e.stdout ?? ""));
+  await assert.rejects(readFile(join(queue.dir, "topics", "kojo.manual.jsonl")), /ENOENT/);
 });
 
 test("POST /api/queue with KOJO_EDGE_REQUIRE_PINNED_GUARD=1 runs kojo guard --verify first", async () => {

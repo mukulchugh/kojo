@@ -1,9 +1,9 @@
 # Kojo guardrails (from open-source factories)
 
-**What:** 13 rules. G1 to G5 come from open-source factory code, G6 and G13 from the Owner, G7 to G12 from a corpus of factory talks and demos.
+**What:** 14 rules. G1 to G5 come from open-source factory code, G6 and G14 from the Owner, G7 to G12 from a corpus of factory talks and demos, G13 from the Owner (card KJO-51).
 **Why:** each one closes a gap that caused loops, double work or false "ready" claims elsewhere.
 **Sources:** [examples/sample-app/research/oss-software-factories.md](examples/sample-app/research/oss-software-factories.md) (commit-pinned links); [examples/sample-app/research/ctxr-software-factories.md](examples/sample-app/research/ctxr-software-factories.md) (timestamped video frames).
-**Status:** part of the generic core. Sample adopted these as D-024 to D-035 ([examples/sample-app/decisions.md](examples/sample-app/decisions.md)).
+**Status:** part of the generic core. Sample adopted G1 to G12 as D-024 to D-035 ([examples/sample-app/decisions.md](examples/sample-app/decisions.md)).
 **Never changes:** no auto-merge, PRs target `staging`, the Owner alone merges, releases and runs migrations, LIVE is never PASS.
 
 ---
@@ -183,7 +183,20 @@
 - **#17 Agent-readiness scorecard.** Per repo, 8 categories: style, build, tests, docs, dev env, observability, security, task discovery. Foreman reviews it monthly; low scores become proposals.
 - **Copied from:** Knox and Cooke (outcome metrics, meta loop); Ona Day 4 auditor (gate pruning) and Day 5 (quality grades); Boundary 1 (repro-match eval); Tížková (agent readiness).
 
-## G13. The interface station is the sole permission authority
+## G13. Evidence before planning, Spec plans only in a remote sandbox
+
+- **Evidence first.** Every plan, spec and build cites attached evidence links before Spec freezes or Maker builds. No speculative builds.
+- **What counts as evidence:**
+  - data: `prod-signal`, `telemetry`, `metrics`, `benchmark`, or `bug-repro` with a real failing test or repro log;
+  - research: `inquiry-brief`.
+- **Every card, every route.** Small and urgent bug fixes are included. An owner directive alone is not evidence.
+- **Every configured source counts.** Each configured read-only signal or service source is a first-class evidence source for every card type.
+- **Spec plans only in a remote sandbox.** Spec's planning and freezing session runs only in the configured remote sandbox, through the `runtime` adapter. It ingests the card's attached data sources and Inquiry briefs, writes the frozen spec with cited evidence links, and hands off to Maker.
+- **The edge enforces both rules** at `spec` and `maker` dispatch and escalates refusals to the interface station.
+
+---
+
+## G14. The interface station is the sole permission authority
 
 **Stations:** all stations.
 
@@ -212,7 +225,8 @@
 | G10 | shared-template.md (all stations); stations/desk.md; KOJO-RULES.md; kojo-intake-triage, kojo-merge-packet skills |
 | G11 | stations/critic.md, scribe.md, maker.md; kojo-review, kojo-design-system, kojo-ui-craft, kojo-design-review skills; KOJO-RULES.md Writing section |
 | G12 | stations/recorder.md, foreman.md, watch.md, desk.md; kojo-lessons skill |
-| G13 | guardrails.md; crates/kojo-core/schema/kojo.schema.json (governance); packages/kojo-edge/src/authority.ts |
+| G13 | guardrails.md; crates/kojo-core/schema/kojo.schema.json (planning); packages/kojo-edge/src/evidence.ts |
+| G14 | guardrails.md; crates/kojo-core/schema/kojo.schema.json (governance); packages/kojo-edge/src/authority.ts |
 
 ## v2.0.0 additions
 

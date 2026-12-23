@@ -1,5 +1,5 @@
 /**
- * Guardrail G13: the configured interface station is the sole permission authority for
+ * Guardrail G14: the configured interface station is the sole permission authority for
  * delegation, routing and every approval outside OWNER_ONLY, which stays with the human owner.
  * A pure decision on the job message; the worker applies it before any lease, gate or dispatch.
  * `requestedBy` and `origin` are routing claims carried on the queue, not identity proofs.
@@ -76,7 +76,7 @@ export function decideAuthority(job: WorkerJob, g: Governance): AuthorityDecisio
 }
 
 /** The job that puts a refused one in front of the interface station. origin "edge" marks it as the edge's own. */
-export function escalationJob(job: WorkerJob, g: Governance, reason: EscalationReason, needsOwner: boolean): WorkerJob {
+export function authorityEscalationJob(job: WorkerJob, g: Governance, reason: EscalationReason, needsOwner: boolean): WorkerJob {
   return {
     job: { ...job.job, station: g.interfaceStation },
     branch: job.branch,

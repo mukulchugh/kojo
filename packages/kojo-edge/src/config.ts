@@ -1,10 +1,12 @@
 /**
  * Edge view of kojo.json. Validation is kojo's job (`kojo config` must exit 0); the edge only
- * reads the adapters and governance blocks, filling defaults for what is missing.
+ * reads the adapters block, filling zero-infra defaults for missing slots, and the planning
+ * and governance policies.
  */
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { governanceFrom, type Governance } from "./authority.ts";
+import { planningFrom, type PlanningPolicy } from "./evidence.ts";
 import type { KojoBin } from "./kojo-bin.ts";
 import { DEFAULT_KINDS, SLOTS, type AdapterSlot, type AdaptersConfig } from "./types.ts";
 
@@ -13,6 +15,7 @@ export interface EdgeConfig {
   raw: Record<string, unknown>;
   adapters: AdaptersConfig;
   baseBranch: string;
+  planning: PlanningPolicy;
   governance: Governance;
 }
 
@@ -43,6 +46,7 @@ export async function loadEdgeConfig(repoRoot: string, kojo: KojoBin): Promise<E
     raw,
     adapters: adaptersFrom(raw),
     baseBranch: typeof repo["defaultBaseBranch"] === "string" ? repo["defaultBaseBranch"] : "staging",
+    planning: planningFrom(raw),
     governance: governanceFrom(raw),
   };
 }

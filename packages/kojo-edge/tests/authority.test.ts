@@ -3,7 +3,8 @@ import { execFileSync } from "node:child_process";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { governanceFrom, OWNER_ONLY, type Governance } from "../src/authority.ts";
+import { governanceFrom, OWNER_ONLY, type Escalation, type Governance } from "../src/authority.ts";
+import { planningFrom } from "../src/evidence.ts";
 import { LocalQueue } from "../src/queue.ts";
 import { STATIONS, type StationJob } from "../src/types.ts";
 import { runOnce, type RuntimeClient, type WorkerConfig, type WorkerJob } from "../src/worker.ts";
@@ -19,8 +20,12 @@ const msg = (station: string, over: Record<string, unknown> = {}) => ({
   job: { station, workItemId: "ABC-1", sha: null, freshContext: false },
   branch: BRANCH,
   baseSha: BASE_SHA,
+  evidence: [{ kind: "telemetry", link: "https://example.invalid/trace/1" }],
   ...over,
 });
+
+// The evidence gate runs after the authority rule; this policy lets every allowed job through it.
+const planning = () => planningFrom({ adapters: { runtime: { kind: "custom", command: "true", options: { remote: true } } } });
 
 class RecRuntime implements RuntimeClient {
   readonly kind = "rec";
@@ -35,7 +40,7 @@ async function setup(over: Partial<WorkerConfig> = {}) {
   const q = new LocalQueue(await tmp());
   const kojo = new StubKojo();
   const rt = new RecRuntime();
-  const cfg: WorkerConfig = { queue: q, kojo, runtime: rt, repoRoot: "/repo", holder: "w1", now: () => 1000, ...over };
+  const cfg: WorkerConfig = { queue: q, kojo, runtime: rt, repoRoot: "/repo", holder: "w1", now: () => 1000, planning, ...over };
   return { q, kojo, rt, cfg };
 }
 
@@ -70,7 +75,7 @@ async function assertEscalated(message: unknown, reason: string, needsOwner = fa
   assert.equal(esc.action, "escalation");
   assert.equal(esc.requestedBy, "edge");
   assert.equal(esc.escalation?.reason, reason);
-  assert.equal(esc.escalation?.needsOwner, needsOwner);
+  assert.equal((esc.escalation as Escalation).needsOwner, needsOwner);
   return esc;
 }
 

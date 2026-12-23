@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 /// Hard limits no config can loosen.
 pub const MAX_WIP_PRS: u64 = 5;
 pub const MAX_SLICE_LINES: u64 = 1000;
-/// Actions the human owner alone approves (guardrail G13).
+/// Actions the human owner alone approves (guardrail G14).
 pub const OWNER_ONLY: [&str; 5] = ["merge", "release", "migration", "architecture", "security"];
 
 /// A loaded `kojo.json` with typed accessors over the raw value.
@@ -189,6 +189,28 @@ pub fn invariants(cfg: &Value) -> Vec<Diag> {
                 serde_json::json!(OWNER_ONLY)
             ),
         ));
+    }
+    let kinds = [
+        "prod-signal",
+        "telemetry",
+        "metrics",
+        "benchmark",
+        "bug-repro",
+        "inquiry-brief",
+    ];
+    for (pointer, want) in [
+        ("/planning/evidence/required", Value::from(true)),
+        ("/planning/evidence/kinds", Value::from(kinds.to_vec())),
+        ("/planning/specPlacement/remoteOnly", Value::from(true)),
+    ] {
+        if cfg.pointer(pointer).is_some_and(|v| *v != want) {
+            let path = format!("${}", pointer.replace('/', "."));
+            e.push(Diag::error(
+                &path,
+                format!("INVARIANT violated: must be {want}."),
+                format!("set {path} to {want}"),
+            ));
+        }
     }
     if cget(cfg, "repo.maxWipPrs")
         .and_then(Value::as_u64)
@@ -490,6 +512,94 @@ mod tests {
         assert!(text.contains("kojo.json"), "{text}");
         assert!(text.contains("bad regex"), "{text}");
         assert!(errs.iter().all(|e| !e.fix.is_empty()));
+    }
+
+    fn assert_planning_invariant(planning: Value, path: &str) {
+        let mut c = starter();
+        c["planning"] = planning;
+        for errs in [invariants(&c), validate_value(&c)] {
+            assert_eq!(errs.len(), 1, "{c}: {errs:?}");
+            assert_eq!(errs[0].path, path);
+            assert!(errs[0].msg.contains("INVARIANT"), "{errs:?}");
+            assert!(errs[0].lines()[1].starts_with("FIX: set "), "{errs:?}");
+        }
+    }
+
+    #[test]
+    fn planning_invariant_evidence_cannot_be_turned_off() {
+        for bad in [json!(false), json!("true"), json!(null)] {
+            assert_planning_invariant(
+                json!({"evidence": {"required": bad}}),
+                "$.planning.evidence.required",
+            );
+        }
+    }
+
+    #[test]
+    fn planning_invariant_evidence_kinds_are_fixed() {
+        for bad in [
+            json!([]),
+            json!(["prod-signal"]),
+            json!([
+                "telemetry",
+                "prod-signal",
+                "metrics",
+                "benchmark",
+                "bug-repro",
+                "inquiry-brief"
+            ]),
+            json!([
+                "prod-signal",
+                "telemetry",
+                "metrics",
+                "benchmark",
+                "bug-repro",
+                "inquiry-brief",
+                "opinion"
+            ]),
+        ] {
+            assert_planning_invariant(
+                json!({"evidence": {"kinds": bad}}),
+                "$.planning.evidence.kinds",
+            );
+        }
+    }
+
+    #[test]
+    fn planning_invariant_spec_stays_remote_only() {
+        assert_planning_invariant(
+            json!({"specPlacement": {"remoteOnly": false}}),
+            "$.planning.specPlacement.remoteOnly",
+        );
+    }
+
+    #[test]
+    fn planning_invariant_absent_empty_and_defaults_pass() {
+        let mut c = starter();
+        c.as_object_mut().unwrap().remove("planning");
+        assert!(validate_value(&c).is_empty());
+        for planning in [
+            json!({}),
+            json!({"evidence": {}, "specPlacement": {}}),
+            json!({
+                "evidence": {
+                    "required": true,
+                    "kinds": [
+                        "prod-signal",
+                        "telemetry",
+                        "metrics",
+                        "benchmark",
+                        "bug-repro",
+                        "inquiry-brief"
+                    ]
+                },
+                "specPlacement": {"remoteOnly": true}
+            }),
+        ] {
+            c["planning"] = planning;
+            let errs = validate_value(&c);
+            assert!(errs.is_empty(), "{c}: {errs:?}");
+        }
     }
 
     #[test]

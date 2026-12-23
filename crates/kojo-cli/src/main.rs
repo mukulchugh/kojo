@@ -101,6 +101,11 @@ enum Cmd {
         #[arg(long)]
         print_effective: bool,
     },
+    /// The instruction files that apply to this repo, as pointers.
+    Context {
+        #[command(subcommand)]
+        what: ContextWhat,
+    },
     /// Run one deterministic gate. Fixed exit codes, FIX lines on failure.
     Check(CheckArgs),
     /// PreToolUse hook: reads hook JSON on stdin, answers allow, ask or deny, and snapshots
@@ -179,6 +184,21 @@ enum Cmd {
         /// Owner only, after a reviewed skill change: re-pin skills.lock.json.
         #[arg(long, conflicts_with_all = ["verify", "harness"])]
         write_lock: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ContextWhat {
+    /// List instruction files at the merge-base (path, SHA, scope) with one digest. Read-only.
+    /// 0 ok, 1 missing pointer or dropped required doc, 3 unknown.
+    Compile {
+        #[arg(long)]
+        repo_root: Option<PathBuf>,
+        /// Base ref (default: the one the gates use).
+        #[arg(long)]
+        base: Option<String>,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -1103,6 +1123,20 @@ fn main() {
                     .join(kojo_core::CONFIG_NAME)
             });
             emit(&config::run(&path, root.as_deref(), print_effective), false)
+        }
+        Cmd::Context { what } => {
+            let ContextWhat::Compile {
+                repo_root,
+                base,
+                json,
+            } = what;
+            let root = resolve_root(repo_root.as_deref());
+            let c = kojo_core::context::compile(&root, base.as_deref());
+            match json {
+                true => println!("{:#}", c.to_json()),
+                false => print!("{}", c.report.text()),
+            }
+            c.report.code
         }
         Cmd::Check(a) => run_check(a),
         Cmd::Validate { root } => {

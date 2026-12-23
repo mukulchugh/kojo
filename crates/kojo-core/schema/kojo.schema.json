@@ -8,7 +8,6 @@
   "required": [
     "schemaVersion",
     "repo",
-    "docs",
     "commands",
     "boundaries",
     "design",
@@ -217,9 +216,29 @@
         }
       }
     },
+    "context": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Where this repo's rules live, as pointers. Never the rule text itself.",
+      "properties": {
+        "sources": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["path"],
+            "properties": {
+              "path": { "$ref": "#/$defs/relPath", "description": "One file or one folder in this repo." },
+              "required": { "type": "boolean", "default": false, "description": "true: a branch that deletes, blanks or unlists it fails kojo context compile." }
+            }
+          }
+        }
+      }
+    },
     "docs": {
       "type": "object",
       "additionalProperties": false,
+      "description": "Deprecated and optional: list these paths in context.sources instead.",
       "required": [
         "agentsGuide",
         "decisionsDir"

@@ -119,6 +119,23 @@ class Config(unittest.TestCase):
         eff = json.loads(out[out.index("{"):])
         self.assertEqual(eff["repo"]["maxSliceLines"], 1000)
 
+    def test_context_is_pointer_only(self):
+        cfg = load("starter.kojo.json")
+        cfg["schemaVersion"] = "1.1.0"
+        self.assertEqual(run(["config", write(cfg, self.d)])[0], 0, "no context")
+        del cfg["docs"]
+        ok = {"path": "docs/rules.md"}
+        for good in ([], [ok], [dict(ok, required=True), {"path": "docs/adr"}]):
+            code, out = run(["config", write(dict(cfg, context={"sources": good}), self.d)])
+            self.assertEqual(code, 0, out)
+        bad = [{"sources": [s]} for s in (dict(ok, text="be nice"), dict(ok, id="x"), dict(ok, required="yes"), {"required": True},
+                                          {"path": "/etc/passwd"}, {"path": "../x.md"}, {"path": "docs/../../x.md"})]
+        for ctx in bad + [{"sources": [ok], "text": "be nice"}]:
+            code, out = run(["config", write(dict(cfg, context=ctx), self.d)])
+            self.assertEqual(code, 1, ctx)
+            self.assertIn("ERROR $.context", out)
+            self.assertTrue(fix_after_every_error(out), out)
+
     def test_unreadable_json(self):
         p = os.path.join(self.d, "kojo.json")
         with open(p, "w") as f:

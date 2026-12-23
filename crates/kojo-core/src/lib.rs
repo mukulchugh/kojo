@@ -11,6 +11,7 @@ pub mod adapters;
 pub mod baseline;
 pub mod cmux;
 pub mod config;
+pub mod context;
 pub mod detect;
 pub mod diff;
 pub mod environment;

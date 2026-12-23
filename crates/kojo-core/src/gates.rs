@@ -150,7 +150,7 @@ impl Ctx {
         }
     }
     /// The base for a gate: --base, else the trusted default. Err when there is none.
-    fn require_base(&self, given: Option<&str>) -> Result<String, String> {
+    pub(crate) fn require_base(&self, given: Option<&str>) -> Result<String, String> {
         match given {
             Some(b) => Ok(b.to_string()),
             None if self.no_base => Err(NO_TRUSTED_BASE.to_string()),
@@ -206,7 +206,7 @@ fn excluded(p: &str) -> bool {
     .is_match(p)
 }
 
-fn merge_base(root: &Path, base: &str) -> Result<String, String> {
+pub(crate) fn merge_base(root: &Path, base: &str) -> Result<String, String> {
     git(root, &["merge-base", base, "HEAD"]).map(|s| s.trim().to_string())
 }
 

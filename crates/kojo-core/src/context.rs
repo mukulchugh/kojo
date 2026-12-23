@@ -8,7 +8,7 @@
 
 use crate::adapters::CONTEXT_FILES;
 use crate::config::{validate_value, KojoConfig};
-use crate::gates::{merge_base, Ctx};
+use crate::gates::{default_base, merge_base, NO_TRUSTED_BASE};
 use crate::git::git;
 use crate::glob::GlobSet;
 use crate::report::{Diag, Report};
@@ -259,8 +259,10 @@ fn try_compile(root: &Path, base: Option<&str>) -> Result<Compiled, Unknown> {
     if base.is_some_and(|b| b.starts_with('-')) {
         return Err(no_base("--base is not a ref".into()));
     }
-    let ctx = Ctx::for_base(root, base);
-    let base_ref = ctx.require_base(base).map_err(no_base)?;
+    let base_ref = base
+        .map(str::to_string)
+        .or_else(|| default_base(root))
+        .ok_or_else(|| no_base(NO_TRUSTED_BASE.into()))?;
     let mb = merge_base(root, &base_ref).map_err(no_base)?;
     let short = &mb[..mb.len().min(12)];
     let trusted = Tree::read(root, &mb)?;

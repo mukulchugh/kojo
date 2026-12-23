@@ -269,6 +269,15 @@ fn refuses_links_that_leave_the_repo() {
         .has(1, "ERROR context-pointers hops/9.md")
         .lacks("context-pointers ok/")
         .lacks("context-pointers hops/8.md");
+
+    #[cfg(unix)]
+    {
+        let pipe = outside.path().join("pipe");
+        r.exec("mkfifo", &[pipe.to_str().unwrap()]).has(0, "");
+        r.link("kojo.json", pipe.to_str().unwrap());
+        r.put(&[]);
+        r.compile().has(3, "CONTEXT unknown").lacks("OK");
+    }
 }
 
 #[test]

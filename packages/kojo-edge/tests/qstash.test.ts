@@ -142,7 +142,7 @@ test("without Upstash Redis the worker never dispatches (fail closed)", async ()
   const q = new QStashQueue({ kind: "qstash" }, { env: { QSTASH_URL, QSTASH_TOKEN: testSecret() }, fetch: u.fetch });
   await assert.rejects(q.stopped(), /UPSTASH_REDIS_REST_URL/);
   await assert.rejects(q.acquireLease({ branch: "b", workItemId: "W", holder: "h", baseSha: "s", acquiredAt: 0, expiresAt: 9 }, 0), /fail closed/);
-  const job = { job: { station: "maker", workItemId: "ABC-1", sha: null, freshContext: true }, branch: "kojo/ABC-1-x", baseSha: "b".repeat(40) };
+  const job = { job: { station: "maker", workItemId: "ABC-1", sha: null, freshContext: true }, branch: "kojo/ABC-1-x", baseSha: "b".repeat(40), evidence: [{ kind: "metrics", link: "x" }] };
   const kojo = new StubKojo();
   const r = await runOnce({ queue: new DeliveredQueue(q, "kojo.jobs", job), kojo, runtime: new ManualRuntime(q), repoRoot: ".", holder: "h", requirePinnedGuard: false });
   assert.equal(r.kind, "stopped");

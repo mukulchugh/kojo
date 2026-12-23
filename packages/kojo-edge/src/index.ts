@@ -29,6 +29,7 @@ export * from "./qstash.ts";
 export * from "./linear.ts";
 export * from "./topics.ts";
 export * from "./vercel.ts";
+export * from "./evidence.ts";
 
 const USAGE = [
   "kojo-edge serve       [--repo-root DIR] [--port 8787] [--host 127.0.0.1] [--secret-env KOJO_RELAY_SECRET] [--signature-header x-kojo-signature] [--replay-window 300]",
@@ -156,6 +157,7 @@ export async function main(argv: string[]): Promise<number> {
     holder: workerHolder(),
     topic: values.topic,
     requirePinnedGuard: !values["allow-unpinned"],
+    planning: () => cfg.planning,
   };
   if (values.once) {
     const r = await runOnce(wcfg);

@@ -1,12 +1,14 @@
 /**
  * Queue worker. One `runOnce`: STOP check first, take one job, lease its branch exclusively,
  * run kojo gates (the binary decides), record SHA-bound GateVerdicts, dispatch the StationJob to
- * the runtime adapter only when every gate passed, release the lease. Any error fails closed
+ * the runtime adapter only when every gate passed, release the lease. A spec or maker job that
+ * the evidence gate refuses is escalated before any lease. Any error fails closed
  * (no dispatch). There is no merge code path anywhere in the edge.
  */
 import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
 import { callAdapter, hasEndpoint, type CallOptions } from "./adapter.ts";
+import { checkEvidence, checkSpecPlacement, escalationJob, isObj, planningFrom, type EvidenceEntry, type PlanningPolicy, type RefusalReason } from "./evidence.ts";
 import { guardVerifyReport, toVerdict, type KojoLike } from "./kojo-bin.ts";
 import type { QueueClient } from "./queue.ts";
 import { TOPICS } from "./topics.ts";
@@ -26,6 +28,13 @@ export interface WorkerJob {
   branch: string;
   baseSha: string;
   attempts?: number;
+  route?: string;
+  urgent?: boolean;
+  evidence?: EvidenceEntry[];
+  action?: string;
+  origin?: string;
+  requestedBy?: string;
+  escalation?: { from: string; reason: RefusalReason; workItemId: string };
 }
 
 export interface RuntimeClient {
@@ -102,6 +111,8 @@ export interface WorkerConfig {
   maxAttempts?: number;
   /** Unix seconds. */
   now?: () => number;
+  /** The loaded planning policy. Absent means the defaults, which refuse every spec job. A throw refuses the job. */
+  planning?: () => PlanningPolicy;
 }
 
 export type RunOnceResult =
@@ -109,6 +120,7 @@ export type RunOnceResult =
   | { kind: "idle" }
   | { kind: "invalid"; error: string }
   | { kind: "lease-busy"; branch: string; requeued: boolean }
+  | { kind: "escalated"; reason: string; to: string }
   | { kind: "gates-failed"; verdicts: GateVerdict[] }
   | { kind: "dispatched"; runId: string; verdicts: GateVerdict[] }
   | { kind: "error"; error: string; verdicts: GateVerdict[] };
@@ -124,7 +136,14 @@ export function parseWorkerJob(raw: unknown): WorkerJob {
   if (typeof branch !== "string" || branch.length === 0) throw new Error("job message needs a branch");
   if (typeof baseSha !== "string" || baseSha.length === 0) throw new Error("job message needs a baseSha");
   const attempts = typeof m["attempts"] === "number" ? m["attempts"] : 0;
-  return { job, branch, baseSha, attempts };
+  const evidence = m["evidence"];
+  if (evidence !== undefined && !(Array.isArray(evidence) && evidence.every(isObj))) throw new Error("job message evidence must be a list of objects");
+  const wj: WorkerJob = { job, branch, baseSha, attempts };
+  // Copied onto the job so that a requeued message still carries them.
+  for (const k of ["route", "urgent", "evidence", "action", "origin", "requestedBy", "escalation"] as const) {
+    if (m[k] !== undefined) Object.assign(wj, { [k]: m[k] });
+  }
+  return wj;
 }
 
 const nowSec = () => Math.floor(Date.now() / 1000);
@@ -159,6 +178,26 @@ export async function runOnce(cfg: WorkerConfig): Promise<RunOnceResult> {
     const error = (e as Error).message;
     await q.publish(dead, { reason: error, message: raw }).catch(() => undefined);
     return { kind: "invalid", error };
+  }
+
+  const failJob = async (error: string): Promise<RunOnceResult> => {
+    await q.publish(dead, { reason: error, message: wj }).catch(() => undefined);
+    return { kind: "error", error, verdicts: [] };
+  };
+  let policy: PlanningPolicy;
+  try {
+    policy = cfg.planning?.() ?? planningFrom({});
+  } catch (e) {
+    return failJob((e as Error).message);
+  }
+  const reason = checkEvidence(wj, policy) ?? checkSpecPlacement(wj.job, policy);
+  if (reason) {
+    try {
+      await q.publish(TOPICS.jobs, escalationJob(wj, reason, policy));
+    } catch (e) {
+      return failJob("escalation publish failed: " + (e as Error).message);
+    }
+    return { kind: "escalated", reason, to: policy.interfaceStation };
   }
 
   const now = (cfg.now ?? nowSec)();

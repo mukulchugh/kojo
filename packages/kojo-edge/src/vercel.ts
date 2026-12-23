@@ -20,6 +20,7 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { assertSlotsSafe, protectedEnvOf, type CallOptions } from "./adapter.ts";
 import { loadEdgeConfig } from "./config.ts";
+import { planningFrom, type PlanningPolicy } from "./evidence.ts";
 import { KojoBin, type KojoLike } from "./kojo-bin.ts";
 import { verifyLinearWebhook } from "./linear.ts";
 import { DeliveredQueue, RedisDedup, UpstashRedis, verifyQStashSignature } from "./qstash.ts";
@@ -103,6 +104,7 @@ interface Ctx {
   queue: QueueClient;
   kojo: KojoLike;
   runtime: RuntimeClient;
+  planning: PlanningPolicy;
   /** Undefined when Upstash Redis is not configured: webhook routes then refuse (fail closed). */
   dedup: DedupStore | undefined;
 }
@@ -192,9 +194,9 @@ export function createVercelApp(o: VercelAppOptions = {}): EdgeApp {
       bin = await ensureExecutable(found);
       return bin;
     };
-    const adapters =
-      o.adapters ??
-      (await loadEdgeConfig(repoRoot, new KojoBin({ bin: await binPath(), cwd: repoRoot, env: childEnv, protectedEnv: protectedEnvOf({}, RELAY_SECRET_ENV) }))).adapters;
+    const { adapters, planning } = o.adapters
+      ? { adapters: o.adapters, planning: planningFrom({ adapters: o.adapters }) }
+      : await loadEdgeConfig(repoRoot, new KojoBin({ bin: await binPath(), cwd: repoRoot, env: childEnv, protectedEnv: protectedEnvOf({}, RELAY_SECRET_ENV) }));
     const protectedEnv = protectedEnvOf(adapters, RELAY_SECRET_ENV);
     assertSlotsSafe(adapters, protectedEnv);
     const kojo = o.kojo ?? new KojoBin({ bin: await binPath(), cwd: repoRoot, env: childEnv, protectedEnv });
@@ -205,7 +207,7 @@ export function createVercelApp(o: VercelAppOptions = {}): EdgeApp {
     const queue = createQueue(adapters.queue, repoRoot, callOpts);
     const redis = UpstashRedis.fromEnv(callOpts);
     const dedup = redis ? new RedisDedup(redis, protectMsFor(300)) : undefined;
-    return { repoRoot, adapters, queue, kojo, runtime: createRuntime(adapters.runtime, queue, callOpts), dedup };
+    return { repoRoot, adapters, queue, kojo, runtime: createRuntime(adapters.runtime, queue, callOpts), planning, dedup };
   }
 
   function ctx(): Promise<Ctx> {
@@ -268,6 +270,7 @@ export function createVercelApp(o: VercelAppOptions = {}): EdgeApp {
       holder: workerHolder(),
       topic,
       requirePinnedGuard: env["KOJO_EDGE_REQUIRE_PINNED_GUARD"] === "1",
+      planning: () => c.planning,
       ...(o.now ? { now: () => Math.floor(o.now!().getTime() / 1000) } : {}),
     });
     return json(deliveryStatus(r), { ok: r.kind !== "stopped", result: r });

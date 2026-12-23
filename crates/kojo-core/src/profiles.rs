@@ -112,9 +112,16 @@ fn opens_egress(entry: &str) -> bool {
         let labels: Vec<&str> = rest.split('.').collect();
         labels.len() > 1 && labels.iter().all(|l| !l.is_empty() && !l.contains('*'))
     };
-    // 0.0.0.0/0 and ::/0 are every address.
-    entry.ends_with("/0")
-        || (host.contains('*') && !host.strip_prefix("*.").is_some_and(one_domain))
+    // 0.0.0.0/0 and ::/0 are every address. A URL path that ends in /0 is not a range.
+    let every_address = address.strip_suffix("/0").is_some_and(|ip| {
+        ip.split('.').all(|n| n.parse::<u8>().is_ok())
+            || ip
+                .trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .is_ok()
+            || ip.parse::<std::net::SocketAddr>().is_ok()
+    });
+    every_address || (host.contains('*') && !host.strip_prefix("*.").is_some_and(one_domain))
 }
 
 /// One sandbox serves several repos.
@@ -592,6 +599,8 @@ mod tests {
             "api.*.com",
             "0.0.0.0/0",
             "::/0",
+            "[::]/0",
+            "https://0.0.0.0/0",
         ] {
             for egress in [
                 json!({"default": "deny", "allow": ["api.example.com", host]}),
@@ -608,7 +617,9 @@ mod tests {
             "*.example.com",
             "https://*.example.com:443/v1/*",
             "https://example.com/*",
-            "10.0.0.0/8"
+            "10.0.0.0/8",
+            "https://api.example.com/v/0",
+            "api.example.com/0"
         ]);
         assert!(run("chat", json!({"default": "deny", "allow": named})).is_empty());
     }

@@ -340,13 +340,45 @@ pub fn state_root() -> PathBuf {
     home.join(".local").join("state").join("kojo").join("guard")
 }
 
+/// The home folder in the OS user database, which no environment variable can move.
+#[cfg(unix)]
+pub fn account_home() -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut buf = vec![0; 16 * 1024];
+    let mut found = std::ptr::null_mut();
+    // SAFETY: passwd is plain data that zeroes are valid for. getpwuid_r writes only to the three
+    // buffers, which outlive the call, and pw_dir points into buf when the entry was found.
+    let dir = unsafe {
+        let mut entry: libc::passwd = std::mem::zeroed();
+        let (uid, len) = (libc::getuid(), buf.len());
+        libc::getpwuid_r(uid, &mut entry, buf.as_mut_ptr(), len, &mut found);
+        if found.is_null() || entry.pw_dir.is_null() {
+            return None;
+        }
+        std::ffi::CStr::from_ptr(entry.pw_dir)
+    };
+    let dir = PathBuf::from(std::ffi::OsStr::from_bytes(dir.to_bytes()));
+    Some(dir).filter(|d| d.is_absolute())
+}
+
+#[cfg(not(unix))]
+pub fn account_home() -> Option<PathBuf> {
+    None
+}
+
 /// p is, holds or sits in a folder with guard state: the resolved one, or a default one the
-/// environment moved it from. Links are followed, and letter case is ignored.
+/// environment moved it from, also when HOME itself was moved. Links are followed, and letter
+/// case is ignored.
 pub fn overlaps_state(p: &Path) -> bool {
     let dir = |var: &str| std::env::var_os(var).filter(|d| !d.is_empty());
     let mut states = vec![state_root()];
     states.extend(dir("XDG_STATE_HOME").map(|d| PathBuf::from(d).join("kojo/guard")));
-    states.extend(dir("HOME").map(|d| PathBuf::from(d).join(".local/state/kojo")));
+    let homes = dir("HOME").map(PathBuf::from).into_iter();
+    states.extend(
+        homes
+            .chain(account_home())
+            .map(|d| d.join(".local/state/kojo")),
+    );
     // Word by word, as the system reads it: .. after a link leaves the link's target, and ..
     // after a folder that does not exist yet still goes up.
     let real = |p: &Path| {

@@ -27,6 +27,8 @@ pub struct SimpleCmd {
     pub assigns: Vec<String>,
     pub argv: Vec<String>,
     pub redirects: Vec<Redirect>,
+    /// xargs or find adds words the text does not show, up to a whole command.
+    pub fed: bool,
 }
 
 impl SimpleCmd {
@@ -437,16 +439,12 @@ fn wrapper_skip(name: &str, rest: &[String]) -> Option<usize> {
         "nice" => &["-n", "--adjustment"],
         "timeout" => &["-s", "-k", "--signal", "--kill-after"],
         "xargs" => &[
-            "-I",
-            "-L",
-            "-n",
-            "-P",
-            "-d",
-            "-E",
-            "-s",
-            "-a",
             "--arg-file",
             "--delimiter",
+            "--max-args",
+            "--max-chars",
+            "--max-procs",
+            "--process-slot-var",
         ],
         "stdbuf" => &["-i", "-o", "-e"],
         "ionice" => &["-c", "-n", "-p"],
@@ -470,7 +468,14 @@ fn wrapper_skip(name: &str, rest: &[String]) -> Option<usize> {
         if !w.starts_with('-') || w == "-" {
             break;
         }
-        if takes_value.contains(&w.as_str()) {
+        // xargs -0I {} is -0 -I {}: the first letter that takes a value ends the bundle.
+        let bundle = || {
+            let at = w[1..].find(|l| "ILnPdEsaJRSiel".contains(l));
+            at == Some(w.len() - 2) && !w.ends_with(['i', 'e', 'l'])
+        };
+        if takes_value.contains(&w.as_str())
+            || (name == "xargs" && !w.starts_with("--") && bundle())
+        {
             i += 2;
         } else {
             i += 1;
@@ -483,6 +488,8 @@ fn wrapper_skip(name: &str, rest: &[String]) -> Option<usize> {
 }
 
 fn expand(mut c: SimpleCmd, depth: usize, out: &mut Vec<SimpleCmd>) {
+    // Everything pushed from here on gets words at run time.
+    let mut fed_from = c.fed.then_some(out.len());
     loop {
         while c.argv.first().is_some_and(|w| is_assign(w)) {
             let w = c.argv.remove(0);
@@ -511,6 +518,9 @@ fn expand(mut c: SimpleCmd, depth: usize, out: &mut Vec<SimpleCmd>) {
                     parse_into(&s, depth + 1, out);
                 }
             }
+        }
+        if name == "xargs" {
+            fed_from.get_or_insert(out.len());
         }
         if let Some(n) = wrapper_skip(&name, &c.argv[1..]) {
             if name == "env" {
@@ -544,7 +554,7 @@ fn expand(mut c: SimpleCmd, depth: usize, out: &mut Vec<SimpleCmd>) {
             out.push(SimpleCmd {
                 assigns: c.assigns.clone(),
                 argv: stub,
-                redirects: Vec::new(),
+                ..SimpleCmd::default()
             });
             c.argv.drain(..=n.min(c.argv.len() - 1));
             continue;
@@ -569,6 +579,9 @@ fn expand(mut c: SimpleCmd, depth: usize, out: &mut Vec<SimpleCmd>) {
     }
     if !c.argv.is_empty() || !c.redirects.is_empty() || !c.assigns.is_empty() {
         out.push(c);
+    }
+    for inner in fed_from.map_or(&mut [][..], |from| &mut out[from..]) {
+        inner.fed = true;
     }
 }
 
@@ -699,6 +712,11 @@ fn nested_commands(c: &SimpleCmd, depth: usize, out: &mut Vec<SimpleCmd>) {
                         out.push(marker("<too-deep>"));
                     } else if !words.is_empty() {
                         let inner = SimpleCmd {
+                            // {} after a -- can be the command that kojo sandbox runs.
+                            fed: words
+                                .iter()
+                                .skip_while(|w| *w != "--")
+                                .any(|w| w.contains("{}")),
                             argv: words,
                             ..SimpleCmd::default()
                         };

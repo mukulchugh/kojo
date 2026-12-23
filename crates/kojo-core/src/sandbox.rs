@@ -4,7 +4,8 @@
 //! it starts gets its own process group, recorded in that folder, so a later call can stop it.
 //! A group is signalled only while its recorded leader exists. Otherwise, and for processes that
 //! left their group, only the run tag in the environment counts, which only Linux can read. A
-//! process found once is followed by pid and start time until that cleanup ends.
+//! process found once is followed by pid and start time, also after its leader has exited: the
+//! run folder records what each `open`, `start` and running `exec` finds.
 //! Core deletes only folders it marked, under a root it marked.
 
 use std::collections::HashSet;
@@ -24,6 +25,8 @@ const RUN_MARKER: &str = ".kojo-run";
 const RUN_TAG: &str = "KOJO_RUN_DIR";
 const STEP_TAG: &str = "KOJO_STEP";
 const POLL: Duration = Duration::from_millis(50);
+/// How long `start` watches a new server, to record the processes it starts first.
+const SETTLE: Duration = Duration::from_millis(500);
 
 /// How one step ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,6 +114,7 @@ impl Sandbox {
         fs::create_dir_all(dir.join("tmp")).map_err(fail)?;
         let _ = fs::remove_file(dir.join(RUN_MARKER).join("retained"));
         touch(&dir).map_err(fail)?;
+        self.remember(&dir)?;
         Ok(dir)
     }
 
@@ -128,7 +132,20 @@ impl Sandbox {
             .spawn()
             .map_err(|e| format!("command did not start: {e}"))?;
         record(&dir, &mut child)?;
-        Ok(child.id())
+        // Until we return, an exited leader is our unreaped child and still names its group, so
+        // the last listing has what a server that daemonizes at once leaves behind.
+        let (group, started) = (child.id(), Instant::now());
+        loop {
+            let last = exited(group) || started.elapsed() >= SETTLE;
+            self.remember(&dir).inspect_err(|_| {
+                signal_group(group, "KILL");
+                let _ = child.wait();
+            })?;
+            if last {
+                return Ok(group);
+            }
+            std::thread::sleep(POLL);
+        }
     }
 
     /// Run one step and wait for it. When it ends, every process it left is stopped; servers
@@ -163,13 +180,18 @@ impl Sandbox {
             if beat.elapsed() >= Duration::from_secs(1) {
                 // The step may have been torn down meanwhile; the wait above then ends it.
                 let _ = touch(&dir);
+                let _ = self.remember(&dir);
                 beat = Instant::now();
             }
         };
         let left = if timed_out {
             self.stop(|known| self.run_processes(&dir, Some(group), known))?
         } else {
-            self.stop(|known| processes(&[(group, None)], STEP_TAG, &token, known))?
+            // Not the recorded members: the run's servers outlive the step.
+            self.stop(|known| {
+                let known: Vec<_> = known.iter().map(|p| (p.pid, p.started.clone())).collect();
+                processes(&[(group, None)], STEP_TAG, &token, &known)
+            })?
         };
         if left > 0 {
             return Err(format!("the step left {left} processes running"));
@@ -305,6 +327,30 @@ impl Sandbox {
         })
     }
 
+    /// Record the run's live processes as `member-<pid>` files that hold the start time, and drop
+    /// the ones that are gone. One file each, so two calls at once lose nothing.
+    fn remember(&self, dir: &Path) -> Result<(), String> {
+        if saved(dir, "group-").is_empty() {
+            return Ok(());
+        }
+        let old = saved(dir, "member-");
+        let live = self.run_processes(dir, None, &[])?;
+        for (pid, _) in &old {
+            if !live.iter().any(|p| p.pid == *pid) {
+                let _ = fs::remove_file(dir.join(RUN_MARKER).join(format!("member-{pid}")));
+            }
+        }
+        for p in live {
+            let entry = (p.pid, p.started);
+            if !old.contains(&entry) {
+                let name = format!("member-{}", entry.0);
+                write_marker(dir, &name, &entry.1).map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The run's live processes, found by group, tag, `known` or the recorded members.
     /// `held` is a group whose leader is our own unreaped child.
     fn run_processes(
         &self,
@@ -312,23 +358,12 @@ impl Sandbox {
         held: Option<u32>,
         known: &[Proc],
     ) -> Result<Vec<Proc>, String> {
-        let records = fs::read_dir(dir.join(RUN_MARKER));
-        let mut groups: Vec<(u32, Option<String>)> = records
-            .into_iter()
-            .flatten()
-            .filter_map(Result::ok)
-            .filter_map(|e| {
-                let group = e
-                    .file_name()
-                    .to_str()?
-                    .strip_prefix("group-")?
-                    .parse()
-                    .ok()?;
-                Some((group, Some(fs::read_to_string(e.path()).ok()?)))
-            })
-            .collect();
+        let recorded = saved(dir, "group-").into_iter();
+        let mut groups: Vec<_> = recorded.map(|(pid, at)| (pid, Some(at))).collect();
         groups.extend(held.map(|group| (group, None)));
-        processes(&groups, RUN_TAG, &dir.to_string_lossy(), known)
+        let mut seen = saved(dir, "member-");
+        seen.extend(known.iter().map(|p| (p.pid, p.started.clone())));
+        processes(&groups, RUN_TAG, &dir.to_string_lossy(), &seen)
     }
 
     /// Ask what `find` returns to stop, force after `killGraceSeconds`. Returns the survivors.
@@ -360,6 +395,18 @@ impl Sandbox {
 fn marked(dir: &Path) -> bool {
     let real = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
     real(dir) && real(&dir.join(RUN_MARKER))
+}
+
+/// The pids and start times in the run's `<prefix><pid>` marker files.
+fn saved(dir: &Path, prefix: &str) -> Vec<(u32, String)> {
+    let entries = fs::read_dir(dir.join(RUN_MARKER)).into_iter().flatten();
+    entries
+        .filter_map(|e| {
+            let e = e.ok()?;
+            let pid = e.file_name().to_str()?.strip_prefix(prefix)?.parse();
+            Some((pid.ok()?, fs::read_to_string(e.path()).ok()?))
+        })
+        .collect()
 }
 
 fn touch(dir: &Path) -> std::io::Result<()> {
@@ -493,7 +540,7 @@ fn processes(
     groups: &[(u32, Option<String>)],
     tag: &str,
     value: &str,
-    known: &[Proc],
+    known: &[(u32, String)],
 ) -> Result<Vec<Proc>, String> {
     let all = snapshot()?;
     let find = |pid: u32| all.iter().find(|p| p.pid == pid);
@@ -518,7 +565,7 @@ fn processes(
     let same = |p: &Proc| {
         known
             .iter()
-            .any(|k| k.pid == p.pid && k.started == p.started)
+            .any(|(pid, started)| *pid == p.pid && *started == p.started)
     };
     let kept: HashSet<(u32, u32)> = all
         .iter()
@@ -945,6 +992,41 @@ mod tests {
         }
     }
 
+    /// The leader is gone and reaped before teardown starts, so only the run folder's record
+    /// proves that what is left of its group is ours.
+    #[test]
+    fn a_child_that_ignores_term_is_killed_when_its_leader_died_before_teardown() {
+        let t = tempfile::tempdir().unwrap();
+        let s = sandbox(t.path(), policy());
+        let child = "(trap '' TERM; exec env -i sleep 60) & echo $! > PID";
+        for (i, (script, step)) in [
+            (format!("{child}; sleep 0.2"), None),
+            (child.to_string(), None),
+            // Started after start returned: the next step's heartbeat records it.
+            (format!("sleep 1; {child}; sleep 3"), Some("sleep 3")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let file = t.path().join(format!("pid{i}"));
+            let script = script.replace("PID", &file.display().to_string());
+            let leader = s.start("r", &sh(&script)).unwrap();
+            if let Some(step) = step {
+                run(&s, "r", step);
+            }
+            let child = pid_in(&file);
+            // SAFETY: leader is our own child, and nothing else waits for it.
+            let reaped = unsafe { libc::waitpid(leader as i32, std::ptr::null_mut(), 0) };
+            assert_eq!(reaped, leader as i32);
+            assert!(alive(child), "script {i}");
+            let left = s.teardown("r", Reason::StepComplete).unwrap();
+            let survived = alive(child);
+            signal("KILL", &[child]);
+            assert!(!survived, "script {i} left {child}");
+            assert_eq!(left.processes, 0);
+        }
+    }
+
     #[test]
     fn a_known_process_counts_only_with_the_same_start_time() {
         let mut cmd = Command::new("sleep");
@@ -952,12 +1034,14 @@ mod tests {
         std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
         let mut child = cmd.spawn().unwrap();
         let pid = child.id();
-        let found = |known: &[Proc]| pids(&processes(&[], RUN_TAG, "/no/such/run", known).unwrap());
-        let mut known = snapshot().unwrap();
-        known.retain(|p| p.pid == pid);
-        let same = found(&known);
-        known[0].started = "Thu Jan 1 00:00:00 1970".into();
-        let reused = found(&known);
+        let found = |started: &str| {
+            let known = [(pid, started.to_string())];
+            pids(&processes(&[], RUN_TAG, "/no/such/run", &known).unwrap())
+        };
+        let mut all = snapshot().unwrap();
+        all.retain(|p| p.pid == pid);
+        let same = found(&all[0].started);
+        let reused = found("Thu Jan 1 00:00:00 1970");
         let _ = child.kill();
         let _ = child.wait();
         assert_eq!(same, [pid]);
@@ -1027,10 +1111,10 @@ mod tests {
         cmd.arg("60");
         std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
         let mut stranger = cmd.spawn().unwrap();
-        let record = dir
-            .join(RUN_MARKER)
-            .join(format!("group-{}", stranger.id()));
-        fs::write(record, "Thu Jan 1 00:00:00 1970").unwrap();
+        for kind in ["group", "member"] {
+            let name = format!("{kind}-{}", stranger.id());
+            write_marker(&dir, &name, "Thu Jan 1 00:00:00 1970").unwrap();
+        }
         s.teardown("r", Reason::StepComplete).unwrap();
         assert!(alive(stranger.id()));
         stranger.kill().unwrap();

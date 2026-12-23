@@ -398,6 +398,9 @@ fn decide_inner(raw: &str, repo_root: Option<&Path>, tamper: Tamper) -> Decision
         .filter(|c| !c.trim().is_empty())
         .flat_map(|c| shell::parse(c))
         .collect();
+    if simple.iter().any(is_kojo_sandbox) && cmds.iter().any(|c| changes_home(c)) {
+        v.add(Some((Permission::Ask, "HOME is changed next to kojo sandbox, and it moves the folders it uses. Run it without changing HOME.".into())));
+    }
     if simple.iter().any(removes_guard_state_parent) {
         v.add(Some((Permission::Deny, "the command deletes, moves or changes a folder that holds the guard's state dir. Only the guard touches it.".into())));
     }
@@ -2086,11 +2089,46 @@ fn runs_kojo_guard(c: &shell::SimpleCmd) -> bool {
     sub == Some(&"guard") && rest != ["guard", "--verify"]
 }
 
+fn is_kojo_sandbox(c: &shell::SimpleCmd) -> bool {
+    shell::is_kojo(c.name()) && c.argv.iter().any(|w| w == "sandbox")
+}
+
+/// The text names HOME other than to read it as $HOME or ${HOME}: an assignment, or a word that
+/// for, read, printf -v, unset, env -u and the like take as a variable. Read as text, since a
+/// script passed to sh -c or eval inherits the change.
+fn changes_home(cmd: &str) -> bool {
+    let text = cmd.replace("\\\n", "").replace(['\'', '"', '\\'], "");
+    let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    text.match_indices("HOME").any(|(at, word)| {
+        let (before, after) = (&text[..at], &text[at + word.len()..]);
+        // The letters of -uHOME and -vHOME are a flag.
+        let name = before.trim_end_matches(ident);
+        let whole = name.len() == before.len() || name.ends_with('-');
+        let set = after.starts_with('=') || after.starts_with(":=");
+        let read = before.ends_with('$') || (before.ends_with("${") && !set);
+        whole && !after.starts_with(ident) && !read
+    })
+}
+
+/// A command line for parallel or sem that names kojo, in a word of its own or in a quoted one.
+fn parallel_names_kojo(c: &shell::SimpleCmd) -> bool {
+    let runs = matches!(c.name(), "parallel" | "sem") || c.name().starts_with("env_parallel");
+    let word = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_');
+    runs && c.argv[1..]
+        .iter()
+        .flat_map(|w| w.split(|c| !word(c)))
+        .any(shell::is_kojo)
+}
+
 /// kojo sandbox creates, fills and deletes the folder that --root and --run name, and exec and
 /// start run the words after --. The words before -- must show which folder and which command.
 fn kojo_sandbox_problems(c: &shell::SimpleCmd, paths: &Paths) -> Vec<(Permission, String)> {
     let mut out = Vec::new();
-    if !shell::is_kojo(c.name()) {
+    let is_kojo = shell::is_kojo(c.name());
+    if (is_kojo && c.fed) || parallel_names_kojo(c) {
+        out.push((Permission::Ask, "kojo gets words from xargs, parallel or find when it runs, so the guard cannot see the command. Write each kojo command out.".into()));
+    }
+    if !is_kojo {
         return out;
     }
     let end = c.argv.iter().position(|w| w == "--");
@@ -2110,13 +2148,6 @@ fn kojo_sandbox_problems(c: &shell::SimpleCmd, paths: &Paths) -> Vec<(Permission
     let help = words.iter().any(|w| w == "--help" || w == "-h");
     if runs && end.is_none() && !help {
         out.push((Permission::Ask, "kojo sandbox exec or start without a plain --, so the guard cannot see the command it runs. Write -- before it.".into()));
-    }
-    if c.assigns.iter().any(|a| a.starts_with("HOME=")) {
-        out.push((
-            Permission::Ask,
-            "HOME is set for kojo sandbox, and it moves the folders it uses. Run it without HOME=."
-                .into(),
-        ));
     }
     let values = |flag: &str| -> Vec<String> {
         let joined = format!("{flag}=");
@@ -5531,6 +5562,95 @@ mod tests {
         }
     }
 
+    /// KJO-52: xargs, parallel and find add words when they run, so the command is not visible.
+    #[test]
+    fn kojo_fed_by_xargs_or_parallel_is_never_allowed() {
+        let xargs = [
+            "cat f | xargs",
+            "xargs -a f",
+            "cat f | /usr/bin/xargs",
+            "cat f | xargs -0",
+            "cat f | xargs -d ,",
+            "cat f | xargs -d '\\n' -n 9",
+            "cat f | xargs -I{}",
+            "cat f | xargs -0I %",
+            "cat f | xargs --max-args 9",
+            "cat f | xargs env A=1",
+            "cat f | env xargs",
+            "cat f | parallel",
+            "parallel -a f -j 4",
+            "cat f | sem --fg",
+        ];
+        for x in xargs {
+            for k in ["kojo", "KOJO.EXE", "/usr/local/bin/kojo"] {
+                for rest in [
+                    "",
+                    " sandbox",
+                    " sandbox exec --run r --",
+                    " sandbox start --run r --",
+                    " sandbox exec --run r -- sh -c",
+                    " sandbox exec --run r -- bash",
+                    " sandbox exec --run r -- env",
+                    " sandbox exec --run r -- timeout 5",
+                    " sandbox exec --run r -- %",
+                ] {
+                    let c = format!("{x} {k}{rest}");
+                    assert_ne!(permission(&c), Permission::Allow, "{c}");
+                }
+            }
+        }
+        for c in [
+            "parallel 'kojo sandbox exec --run r -- {}' ::: 'true'",
+            "parallel ::: 'cd x;kojo sandbox gc'",
+            "xargs -I{} sh -c 'kojo sandbox exec --run r -- {}'",
+            "find . -exec kojo sandbox exec --run r -- {} \\;",
+        ] {
+            assert_ne!(permission(c), Permission::Allow, "{c}");
+        }
+        for c in [
+            "git ls-files | xargs grep -n kojo",
+            "find . -name SKILL.md -exec kojo lint {} \\;",
+            "parallel cargo test ::: a b",
+            "kojo sandbox exec --run r -- xargs -a f echo",
+            "ls | xargs -n 1 echo; kojo sandbox exec --run r -- cargo test",
+        ] {
+            assert_eq!(permission(c), Permission::Allow, "{c}");
+        }
+    }
+
+    /// KJO-52: with HOME changed, ~ and $HOME name another folder than the guard checked.
+    #[test]
+    fn a_changed_home_next_to_kojo_sandbox_is_never_allowed() {
+        let gc = "kojo sandbox gc --root ~/x/.local/state";
+        for c in [
+            format!("HOME=/h {gc}"),
+            format!("env HOME=/h {gc}"),
+            format!("HOME=/h sh -c '{gc}'"),
+            format!("HOME=/h eval '{gc}'"),
+            format!("env HOME=/h bash -c '{gc}'"),
+            format!("for HOME in /h; do {gc}; done"),
+            format!("read HOME <<< /h; {gc}"),
+            format!("printf -v HOME /h; {gc}"),
+            format!("printf -vHOME /h; {gc}"),
+            format!("read -r 'HO'ME < f; {gc}"),
+            format!("HOME+=/h; {gc}"),
+            format!("export HOME=/h; {gc}"),
+            format!("unset HOME; {gc}"),
+            format!("env -u HOME {gc}"),
+            format!("declare -n x=HOME; x=/h; {gc}"),
+            format!(": ${{HOME:=/h}}; {gc}"),
+        ] {
+            assert_ne!(permission(&c), Permission::Allow, "{c}");
+        }
+        for c in [
+            "ls $HOME \"${HOME}/x\"; kojo sandbox gc --root /tmp/s",
+            "XDG_HOME=/h HOME_DIR=/h kojo sandbox gc",
+            "HOME=/h ls",
+        ] {
+            assert_eq!(permission(c), Permission::Allow, "{c}");
+        }
+    }
+
     /// KJO-52 (B2): teardown and gc delete folders, so --root never reaches the guard's state.
     #[test]
     fn kojo_sandbox_never_reaches_the_guard_state_or_protected_paths() {
@@ -5561,8 +5681,6 @@ mod tests {
             "kojo sandbox teardown --root /tmp/s --run $R --reason post-merge",
             "cd ~ && kojo sandbox teardown --root .local --run state --reason post-merge",
             "kojo sandbox gc --root ~root/.local",
-            "HOME=/home kojo sandbox gc --root ~/x/.local/state",
-            "env HOME=/home kojo sandbox gc --root ~/x/.local/state",
         ] {
             assert_ne!(permission(c), Permission::Allow, "{c}");
         }

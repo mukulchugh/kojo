@@ -328,6 +328,8 @@ These are the detailed notes for each review round. A later round can replace an
 
 - **Sandbox steps in any spelling (KJO-52).** `KOJO` and `kojo.exe` are read as `kojo`, so the command after `kojo sandbox exec|start ... --` is checked, and `guard` and `init` rules apply.
 - **Computed words ask.** A variable, substitution, glob or brace list in kojo's subcommand, or anywhere before `--` in `kojo sandbox`, asks. So does `exec` or `start` without a plain `--`. The wrapped command is still checked and can deny.
-- **Sandbox roots stay off guard state.** `--root` that is, holds or sits in the guard's state folder is denied here and refused by `kojo sandbox` itself, links and letter case included. A protected path follows the write rules. A relative `--root`, or `HOME=` set for the command, asks.
+- **Sandbox roots stay off guard state.** `--root` that is, holds or sits in the guard's state folder is denied here and refused by `kojo sandbox` itself, links and letter case included. A protected path follows the write rules. A relative `--root` asks. The state folder in the account's own home (the OS user database) is covered too, whatever `HOME` says.
+- **Changing `HOME` next to `kojo sandbox` asks.** That covers an assignment, `env`, `for`, `read`, `printf -v`, `unset` and the like, also in front of `sh -c` or `eval`. Reading `$HOME` is fine.
+- **Words added at run time ask.** `xargs` or `parallel` in front of any `kojo` command asks, since it can add the whole command after `--`. So does `find -exec` with `{}` after the `--`.
 
 </details>

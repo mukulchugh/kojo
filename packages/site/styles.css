@@ -1,0 +1,644 @@
+:root {
+  --paper: #ffebc8;
+  --ink: #122b39;
+  --vermilion: #ef3919;
+  --hairline: rgba(255, 235, 200, 0.4);
+
+  --bg: var(--paper);
+  --fg: var(--ink);
+  --line: var(--ink);
+
+  --sans: "Helvetica Neue", Helvetica, Arial, sans-serif;
+  --mono: Menlo, ui-monospace, SFMono-Regular, monospace;
+  --ease: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: var(--ink);
+    --fg: var(--paper);
+    --line: var(--hairline);
+  }
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: var(--sans);
+  font-size: 16px;
+  line-height: 24px;
+  -webkit-text-size-adjust: 100%;
+  -webkit-tap-highlight-color: var(--hairline);
+}
+
+img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+}
+
+h1,
+h2,
+h3 {
+  margin: 0;
+  font-weight: 700;
+  text-wrap: balance;
+}
+
+h1 {
+  font-size: 56px;
+  line-height: 56px;
+  letter-spacing: -0.04em;
+}
+
+h2 {
+  font-size: clamp(32px, 4.4vw, 48px);
+  line-height: 1.1;
+  letter-spacing: -0.03em;
+}
+
+h3 {
+  font-size: 20px;
+  line-height: 24px;
+  letter-spacing: -0.02em;
+}
+
+p {
+  margin: 0;
+  max-width: 65ch;
+}
+
+ul,
+ol {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+code,
+pre {
+  font-family: var(--mono);
+  font-size: 16px;
+}
+
+a {
+  color: inherit;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 4px;
+  touch-action: manipulation;
+}
+
+a:hover {
+  text-decoration-thickness: 2px;
+}
+
+:focus-visible {
+  outline: 3px solid var(--vermilion);
+  outline-offset: 2px;
+}
+
+main:focus {
+  outline: none;
+}
+
+section,
+main {
+  scroll-margin-top: 16px;
+}
+
+.wrap {
+  width: 100%;
+  max-width: 1200px;
+  margin-inline: auto;
+  padding-inline: 16px;
+}
+
+.skip {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  z-index: 1;
+  padding: 8px 16px;
+  background: var(--fg);
+  color: var(--bg);
+  border-radius: 4px;
+  transform: translateY(-200%);
+}
+
+.skip:focus {
+  transform: none;
+}
+
+.masthead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  padding-block: 16px;
+}
+
+.home {
+  display: block;
+  border-radius: 4px;
+}
+
+.masthead ul {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 24px;
+}
+
+.masthead nav a {
+  text-decoration-color: var(--bg);
+  font-weight: 500;
+}
+
+.masthead nav a:hover {
+  text-decoration-color: currentColor;
+}
+
+/* Hero: the lockup and statement sit on paper above the illustrated print. */
+
+.hero {
+  padding-block: 16px 0;
+}
+
+.hero-copy {
+  display: grid;
+  gap: 24px;
+  margin-bottom: 32px;
+}
+
+.lockup {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+}
+
+.tile {
+  flex: none;
+  border: 2px solid var(--line);
+  border-radius: 24px;
+}
+
+.tagline {
+  margin-top: 8px;
+  font-size: 20px;
+  font-weight: 500;
+  letter-spacing: -0.02em;
+}
+
+.statement {
+  font-size: clamp(32px, 4.8vw, 56px);
+  font-weight: 700;
+  line-height: 1.05;
+  letter-spacing: -0.035em;
+  text-wrap: balance;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+  margin-top: 24px;
+}
+
+.button {
+  display: inline-block;
+  padding: 8px 24px;
+  border: 2px solid var(--fg);
+  border-radius: 4px;
+  background: var(--fg);
+  color: var(--bg);
+  box-shadow: 4px 4px 0 var(--vermilion);
+  font-weight: 700;
+  line-height: 24px;
+  text-decoration: none;
+}
+
+.button-quiet {
+  background: var(--bg);
+  color: var(--fg);
+}
+
+.button:hover {
+  transform: translate(-2px, -2px);
+}
+
+.button:active {
+  transform: translate(2px, 2px);
+}
+
+.print {
+  margin: 0;
+  overflow: hidden;
+  border: 2px solid var(--line);
+  border-radius: 4px;
+  background: var(--paper);
+}
+
+.print img {
+  width: 100%;
+}
+
+/* Too small to read whole on a phone, so show the factory and operator. */
+
+@media (max-width: 599px) {
+  .print img {
+    aspect-ratio: 4 / 3;
+    object-fit: cover;
+    object-position: right;
+  }
+}
+
+section.wrap {
+  padding-block: 64px;
+}
+
+section.wrap > h2 {
+  padding-top: 32px;
+  border-top: 2px solid var(--line);
+}
+
+.intro {
+  margin-top: 16px;
+}
+
+.prose {
+  display: grid;
+  gap: 16px;
+  margin-top: 32px;
+  font-size: 20px;
+  line-height: 32px;
+}
+
+/* Stations: a vertical conveyor. The crate is sticky, so scrolling moves the line past it. */
+
+.belt {
+  display: grid;
+  grid-template-columns: 48px minmax(0, 1fr);
+  column-gap: 16px;
+  margin-top: 32px;
+}
+
+.rail {
+  position: relative;
+}
+
+.rail::before {
+  content: "";
+  position: absolute;
+  inset-block: 0;
+  left: 14px;
+  width: 20px;
+  border-inline: 2px solid var(--line);
+}
+
+.crate {
+  position: sticky;
+  top: 45vh;
+  display: block;
+  width: 48px;
+  height: 40px;
+  border: 2px solid var(--line);
+  border-radius: 4px;
+  background: var(--vermilion);
+  box-shadow: 0 8px 0 -4px var(--fg);
+}
+
+.crate::before {
+  content: "";
+  position: absolute;
+  inset: 4px 8px;
+  border-inline: 2px solid var(--ink);
+}
+
+.crate::after {
+  content: "";
+  position: absolute;
+  inset-block: 4px;
+  left: 21px;
+  border-left: 2px solid var(--ink);
+}
+
+.station {
+  position: relative;
+  display: grid;
+  gap: 8px;
+  padding: 24px 0;
+  border-bottom: 2px solid var(--line);
+}
+
+.station::before {
+  content: "";
+  position: absolute;
+  left: -16px;
+  top: 24px;
+  width: 8px;
+  height: 24px;
+  background: var(--vermilion);
+  transform: scaleX(0);
+  transform-origin: left;
+}
+
+.station:hover::before {
+  transform: scaleX(1);
+}
+
+.station h3 {
+  font-family: var(--mono);
+  letter-spacing: -0.03em;
+}
+
+/* Ink band, as on the poster and social card. */
+
+.band {
+  --line: var(--hairline);
+  --fg: var(--paper);
+  --bg: var(--ink);
+  background: var(--ink);
+  color: var(--paper);
+}
+
+#workflow {
+  padding-block: 64px;
+}
+
+.flow {
+  display: grid;
+  gap: 32px;
+  margin-top: 48px;
+}
+
+.flow li {
+  position: relative;
+  padding-top: 16px;
+  border-top: 2px solid var(--line);
+}
+
+.flow p {
+  margin-top: 8px;
+}
+
+/* The red sun marks the one step a person takes. */
+
+.flow .owner::before {
+  content: "";
+  position: absolute;
+  top: -13px;
+  left: 0;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background: var(--vermilion);
+}
+
+.rules {
+  display: grid;
+  gap: 16px;
+  margin-top: 48px;
+  padding-top: 32px;
+  border-top: 2px solid var(--line);
+}
+
+.rules li {
+  max-width: 40ch;
+  font-size: 24px;
+  font-weight: 700;
+  line-height: 32px;
+  letter-spacing: -0.02em;
+  text-wrap: balance;
+}
+
+/* Quickstart */
+
+#quickstart h3 {
+  margin-top: 48px;
+}
+
+#quickstart h3 + p {
+  margin-top: 8px;
+}
+
+#quickstart .command + p {
+  margin-top: 16px;
+}
+
+.command {
+  position: relative;
+  max-width: 720px;
+  margin-top: 16px;
+  border: 2px solid var(--line);
+  border-radius: 4px;
+  background: var(--ink);
+  color: var(--paper);
+  box-shadow: 8px 8px 0 var(--vermilion);
+}
+
+.command pre {
+  margin: 0;
+  padding: 16px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* Added by copy.js, so it only exists when it can work. */
+
+.copy {
+  display: grid;
+  margin: 0 16px 16px auto;
+  padding: 8px 16px;
+  overflow: hidden;
+  border: 2px solid var(--hairline);
+  border-radius: 4px;
+  background: var(--ink);
+  color: var(--paper);
+  font: 700 16px/24px var(--sans);
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+.copy:hover {
+  border-color: var(--paper);
+}
+
+.copy:active {
+  transform: scale(0.96);
+}
+
+.copy span {
+  grid-area: 1 / 1;
+}
+
+.copy span + span {
+  opacity: 0;
+  transform: translateY(100%);
+}
+
+.copy[data-copied] {
+  border-color: var(--vermilion);
+}
+
+.copy[data-copied] span {
+  opacity: 0;
+  transform: translateY(-100%);
+}
+
+.copy[data-copied] span + span {
+  opacity: 1;
+  transform: none;
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+footer {
+  padding-block: 48px;
+  border-top: 2px solid var(--hairline);
+}
+
+footer .wrap {
+  display: grid;
+  gap: 16px;
+}
+
+.footer-name {
+  font-size: 32px;
+  font-weight: 700;
+  line-height: 40px;
+  letter-spacing: -0.03em;
+}
+
+footer ul {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 32px;
+  padding-top: 16px;
+  border-top: 2px solid var(--hairline);
+}
+
+@media (min-width: 600px) {
+  .wrap {
+    padding-inline: 32px;
+  }
+
+  .tagline {
+    font-size: 24px;
+    line-height: 32px;
+  }
+}
+
+@media (min-width: 960px) {
+  .hero-copy {
+    grid-template-columns: auto minmax(0, 1fr);
+    align-items: center;
+    gap: 64px;
+  }
+
+  .station {
+    grid-template-columns: 192px minmax(0, 1fr);
+    gap: 32px;
+    align-items: baseline;
+  }
+
+  .station p {
+    font-size: 20px;
+    line-height: 32px;
+  }
+
+  .flow {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 16px;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  html {
+    scroll-behavior: smooth;
+  }
+
+  .skip,
+  .button,
+  .copy,
+  .copy span,
+  .station,
+  .station::before,
+  .flow li {
+    transition:
+      transform 320ms var(--ease),
+      opacity 320ms var(--ease);
+  }
+
+  .station:hover {
+    transform: translateX(8px);
+  }
+
+  .flow li:hover {
+    transform: translateY(-8px);
+  }
+
+  .hero-copy,
+  .print {
+    animation: rise 640ms var(--ease) both;
+  }
+
+  .print {
+    animation-delay: 120ms;
+  }
+
+  @supports (animation-timeline: view()) {
+    section h2,
+    .flow li,
+    .command {
+      animation: rise linear both;
+      animation-timeline: view();
+      animation-range: entry 0% entry 100%;
+    }
+
+    .station::before {
+      animation: station-focus linear both;
+      animation-timeline: view();
+      animation-range: cover 30% cover 70%;
+    }
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .crate {
+    position: relative;
+    top: 0;
+  }
+}
+
+@keyframes rise {
+  from {
+    opacity: 0;
+    translate: 0 24px;
+  }
+}
+
+@keyframes station-focus {
+  0%,
+  100% {
+    transform: scaleX(0);
+  }
+
+  35%,
+  65% {
+    transform: scaleX(1);
+  }
+}

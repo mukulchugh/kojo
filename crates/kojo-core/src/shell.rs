@@ -407,6 +407,14 @@ fn is_assign(w: &str) -> bool {
 
 /// Number of words after a wrapper's name that belong to the wrapper (flags and values).
 fn wrapper_skip(name: &str, rest: &[String]) -> Option<usize> {
+    if name == "kojo" {
+        // kojo sandbox exec|start <flags> -- <command>: the command after -- is what runs.
+        let runs = matches!(rest, [s, v, ..] if s == "sandbox" && (v == "exec" || v == "start"));
+        return runs
+            .then(|| rest.iter().position(|w| w == "--"))
+            .flatten()
+            .map(|i| i + 1);
+    }
     let takes_value: &[&str] = match name {
         "sudo" | "doas" => &["-u", "-g", "-C", "-h", "-p", "-U", "-r", "-t", "-D", "-R"],
         "env" => &["-u", "-C", "--unset", "--chdir"],
@@ -1652,6 +1660,19 @@ mod tests {
             .any(|r| r.writes() && r.target == "out.txt"));
         let a = parse("GIT_CONFIG_COUNT=1 git status");
         assert_eq!(a[0].assigns, vec!["GIT_CONFIG_COUNT=1"]);
+    }
+
+    #[test]
+    fn unwraps_kojo_sandbox_exec_and_start() {
+        for verb in ["exec", "start"] {
+            let v = parse(&format!(
+                "/usr/bin/kojo sandbox {verb} --run r --root /t -- env A=1 gh pr merge 3"
+            ));
+            assert!(v.iter().any(|c| c.line() == "gh pr merge 3"), "{v:?}");
+        }
+        let v = parse("kojo sandbox teardown --run r --reason post-merge");
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].argv.len(), 7);
     }
 
     #[test]

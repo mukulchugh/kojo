@@ -5377,6 +5377,21 @@ mod tests {
     }
 
     #[test]
+    fn a_sandbox_step_is_checked_like_the_command_it_runs() {
+        for c in [
+            "kojo sandbox exec --run r -- gh pr merge 1",
+            "kojo sandbox start --run r -- git push origin main",
+            "kojo sandbox exec --run r -- sh -c 'kojo guard reset --repo .'",
+        ] {
+            assert_eq!(permission(c), Permission::Deny, "{c}");
+        }
+        assert_eq!(
+            permission("kojo sandbox exec --run r -- cargo test"),
+            Permission::Allow
+        );
+    }
+
+    #[test]
     fn writers_with_globs_or_variables_ask() {
         // A HOME or XDG folder under /tmp must not turn the Allow cases into Ask.
         set_test_dirs(Some(PathBuf::from("/nonexistent/home")), None, None);

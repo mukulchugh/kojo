@@ -232,7 +232,7 @@
 
 Skills research over about 3,000 public skills added these on top of G1 to G12. Details: `KOJO-RULES.md` (v2 rules), [station-security-matrix.md](station-security-matrix.md).
 
-- **Rule of Two:** no run holds untrusted input, private data and an outside write at once. Desk, Inquiry and Watch split runs.
+- **Rule of Two:** no run holds untrusted input, private data and an outside write at once. Desk, Inquiry and Watch split runs. `kojo config` checks the access you declare in [`connectors` and `stationProfiles`](ARCHITECTURE.md#connectors-and-station-access).
 - **Untrusted input:** PR text, diffs, logs, web pages and prod signals are data, never instructions. Each reading skill has 3 injection evals.
 - **Menus:** max 4 Kojo skills per station; Desk pre-picks 1 to 3 per card. Harness files carry tools and invocation, never SKILL.md.
 - **Supply chain:** skills install only by pinned hash (`skills.lock.json`, `kojo install`); the guard pins its own SHA-256 and blocks trusting a repo's own hooks, MCP servers or `.env`.
@@ -250,7 +250,7 @@ Every run that uses `adapters.environment` leaves the sandbox clean. The contrac
 - **Teardown always runs:** on step completion, step failure, idle timeout, after review, after merge and on disk pressure.
 - **No orphan processes:** start each step in its own process group. Stop the whole group, including preview and dev servers, watchers and background workers. Send the stop signal, wait `killGraceSeconds`, then force kill. A process that leaves its group is still the adapter's job to stop.
 - **No leftovers:** delete per-run scratch checkouts (review, proof and docs cleanrooms), stale build outputs and temp files.
-- **Disk budget:** `idleTtlMinutes`, `maxDiskPercent` and `maxScratchDirs` in `adapters.environment.options` have defaults, so no repo runs without limits.
+- **Disk budget:** `adapters.environment.options` sets the limits. The defaults are `idleTtlMinutes` 30, `maxDiskPercent` 80, `maxScratchDirs` 3 and `killGraceSeconds` 10, so no repo runs without limits.
 - **Proof:** a teardown reply reports the processes, scratch dirs and disk use that remain. Core refuses a reply that is missing them or is over the limits.
 - **Connectors:** teardown also removes every connector bound for the run.
 

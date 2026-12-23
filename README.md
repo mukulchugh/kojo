@@ -6,7 +6,7 @@
 
 ## How it works
 
-1. **Desk** turns your request into a card.
+1. **Desk** turns your request into a card. It assigns the work and is the only station that brings you questions.
 2. **Spec** freezes numbered pass criteria before any code exists.
 3. **Maker** builds the change on its own branch and opens a PR.
 4. **Critic** reviews the diff. **Sentinel** joins when the PR carries a risk flag.
@@ -99,7 +99,8 @@ Run `kojo <command> --help` for all flags. Most failures print a `FIX:` line.
 | `kojo init` | Detects your stack and writes `kojo.json`. |
 | `kojo doctor` | Checks the repo, config, adapters, guard and skills. |
 | `kojo try` | Runs the core gates on one sample card in a temp clone. |
-| `kojo config` | Validates `kojo.json`. |
+| `kojo config` | Validates `kojo.json`, including [station access and models](#optional-settings). |
+| `kojo context compile` | Lists the [instruction files](#instruction-files) that apply to the repo, with one digest. |
 | `kojo check <gate>` | Runs one [gate](#gates). |
 | `kojo guard` | Runs as an agent hook. Allows, asks about or denies each step. |
 | `kojo install` | Installs the hash-pinned skills. |
@@ -107,7 +108,7 @@ Run `kojo <command> --help` for all flags. Most failures print a `FIX:` line.
 | `kojo routines print <runtime>` | Prints routines for `cron`, `claude-code`, `grok-bot` or `github-actions`. |
 | `kojo mcp` | Starts a read-only MCP server on stdio. |
 | `kojo cmux-runtime` | Starts one station run in [cmux](#run-stations-on-cmux). |
-| `kojo sandbox` | Runs a station's steps in a scratch folder, then removes its processes and files. |
+| `kojo sandbox` | Runs a station's steps in a [scratch folder](guardrails.md#local-runs), then removes its processes and files. |
 | `kojo validate`, `kojo lint skills` | Check the content of this repo. |
 
 ### The guard
@@ -119,6 +120,53 @@ The guard runs before and after each agent step. It blocks merges, pushes to `ma
 - **Need a hard boundary?** Turn on branch protection. The guard can be bypassed by a determined process.
 
 **Next:** read the [guard reference](guard-reference.md) for recovery steps, limits and the change log.
+
+### Optional settings
+
+Add any of these blocks to `kojo.json`, then run `kojo config`. Each error names the field and prints a `FIX:` line.
+
+| Block | What it sets | What `kojo config` refuses |
+| --- | --- | --- |
+| `governance` | The station that assigns work. Default: `desk`. | Any change to the owner-only list |
+| `connectors` | The outside systems a station can use, by kind | A mode the kind does not allow |
+| `stationProfiles` | What each station may do with each connector | A run that reads raw outside text and can also write |
+| `stations` | Model, fallbacks and banned models per station | A model that matches `bannedModels` |
+| `context` | The files that hold your rules | Rule text in place of a path |
+
+**Next:** copy a working block from [connectors and station access](ARCHITECTURE.md#connectors-and-station-access) or [models per station](ARCHITECTURE.md#models-per-station).
+
+### Instruction files
+
+`kojo context compile` shows which rule files agents should follow. It takes the list from your base branch, so a PR cannot drop a rule that applies to it.
+
+```sh
+kojo context compile --base origin/<base>
+```
+
+- **Exit 0.** The list is complete. Warnings do not change the exit code.
+- **Exit 1.** A listed file is missing, or the branch dropped a required one.
+- **Exit 3.** Kojo could not find a trusted base or read the config.
+
+<details>
+<summary><strong>Choose files and read warnings</strong></summary>
+
+Kojo finds common files such as `AGENTS.md` by itself. List others in `kojo.json`:
+
+```json
+"context": {
+  "sources": [
+    { "path": "DESIGN.md", "required": true, "tracksPaths": ["src/ui/**"] }
+  ]
+}
+```
+
+- **`aliases=`.** Copies, links and one-line `@<path>` stubs of one file share one row.
+- **`context-stale`.** Code under `tracksPaths` changed, but the doc did not. Update the doc or narrow the globs.
+- **`context-dupes`.** Two files share a paragraph of 200 or more characters. Keep it in one and link to it.
+
+`context` replaces `docs`, which still works but is deprecated.
+
+</details>
 
 ## Gates
 
@@ -202,6 +250,10 @@ node packages/kojo-edge/src/index.ts worker --once --repo-root <app-repo>
 | Runtime | `manual`, `cmux` | Your `command` or HTTPS `webhook` |
 | Tracker | `none`, `local`, `linear` | Your `command` or HTTPS `webhook` |
 
+**Only Desk assigns work.** If you publish jobs yourself, set `"requestedBy": "desk"` (or your `interfaceStation`) on each job for another station. The worker sends any other job back to Desk, unless it came from the webhook relay (`"origin": "relay"`). Spec and Maker jobs also need [evidence](packages/kojo-edge/README.md#safety).
+
+**Handoffs can be typed.** `kojo.handoff/v1` is an optional packet that cites commits. Its [blind view](ARCHITECTURE.md#typed-handoff-packet-optional) hides the sender's story from Critic and Witness.
+
 **Two hosted clients are built in.** `kojo-edge` ships a QStash queue client (`upstash`) and a Linear tracker client (`linear`) and deploys to Vercel ([deploy notes](packages/kojo-edge/README.md#deploy-to-vercel)). Kojo Core stays vendor-free. Other names such as `vercel` or `jira` still need your own `command` or `webhook`.
 
 ### Run stations on cmux
@@ -257,6 +309,6 @@ The edge passes only `PATH`, `HOME` and `LANG` to the adapter. To use these vari
 | Fix a locked agent | [Guard reference](guard-reference.md) |
 | See who does what | [Handoffs](conventions.md) and [permissions](station-security-matrix.md) |
 | Read the rules | [Standing rules](KOJO-RULES.md) and [guardrails](guardrails.md) |
-| Copy a config | [Examples](examples/) and [schema](plugins/kojo-skills/schemas/kojo.schema.json) |
+| Copy a config | [Examples](examples/) and [schema](crates/kojo-core/schema/kojo.schema.json) |
 | Schedule routines | [Routines](routines/README.md) |
 | Contribute | [Contributing](CONTRIBUTING.md) and [design language](DESIGN.md) |

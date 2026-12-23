@@ -193,6 +193,21 @@ pub const CATALOG: &[AdapterSpec] = &[
     spec!(Environment, "custom", "Custom sandbox provider (command or webhook)", needs_endpoint: true),
 ];
 
+/// Where agent tools look for repo instruction files: what `kojo context compile` discovers.
+/// Add a row to support a tool; Core code never changes.
+pub const CONTEXT_FILES: &[&str] = &[
+    "**/AGENTS.md",
+    "**/AGENTS.override.md",
+    "**/CLAUDE.md",
+    "**/.claude/rules/**/*.md",
+    "**/.cursorrules",
+    "**/.cursor/rules/**/*.mdc",
+    "**/.devin/rules/**/*.md",
+    "**/.windsurf/rules/**/*.md",
+    "**/.github/copilot-instructions.md",
+    "**/.github/instructions/**/*.instructions.md",
+];
+
 /// Catalog rows for one slot.
 /// Round 27 (N90): the variable each runtime sets for its hooks naming the project folder the
 /// session serves. Vendor names live here, in the adapter table, not in the guard.

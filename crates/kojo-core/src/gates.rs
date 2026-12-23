@@ -74,7 +74,7 @@ pub struct Ctx {
 /// The base ref used when no --base is given: origin/staging; when the config committed there
 /// names another base branch, that branch. Without origin/staging there is no trusted base:
 /// the base name is never taken from the working tree, because a branch could name itself.
-fn default_base(root: &Path) -> Option<String> {
+pub(crate) fn default_base(root: &Path) -> Option<String> {
     let boot = "origin/staging".to_string();
     if !git_ok(root, &["rev-parse", "--verify", "--quiet", &boot]) {
         return None;
@@ -85,7 +85,7 @@ fn default_base(root: &Path) -> Option<String> {
     })
 }
 
-const NO_TRUSTED_BASE: &str = "no trusted base; pass --base <base>";
+pub(crate) const NO_TRUSTED_BASE: &str = "no trusted base; pass --base <base>";
 
 /// `kojo.json` at the merge-base of `base` and HEAD. Never the working tree.
 pub fn trusted_config(root: &Path, base: &str) -> Result<KojoConfig, String> {
@@ -206,7 +206,7 @@ fn excluded(p: &str) -> bool {
     .is_match(p)
 }
 
-fn merge_base(root: &Path, base: &str) -> Result<String, String> {
+pub(crate) fn merge_base(root: &Path, base: &str) -> Result<String, String> {
     git(root, &["merge-base", base, "HEAD"]).map(|s| s.trim().to_string())
 }
 

@@ -2131,7 +2131,9 @@ fn changes_home(cmd: &str) -> bool {
 fn parallel_names_kojo(c: &shell::SimpleCmd) -> bool {
     let tool = shell::tool(c.name());
     let runs = matches!(tool.as_str(), "parallel" | "sem") || tool.starts_with("env_parallel");
-    runs && names(c).iter().any(|w| shell::is_kojo(w))
+    runs && names(c)
+        .iter()
+        .any(|w| w == "guard" || w == "sandbox" || shell::is_kojo(w))
 }
 
 /// kojo sandbox creates, fills and deletes the folder that --root and --run name, and exec and
@@ -5512,14 +5514,7 @@ mod tests {
     /// g\h keeps the raw text from naming gh, so only the unwrapped command can deny.
     #[test]
     fn the_kojo_binary_is_matched_in_any_case_and_with_exe() {
-        for bin in [
-            "kojo",
-            "kojo.exe",
-            "KOJO",
-            "KOJO.EXE",
-            "Kojo.Exe",
-            "/usr/local/bin/KOJO.exe",
-        ] {
+        for bin in "kojo kojo.exe KOJO KOJO.EXE Kojo.Exe /usr/local/bin/KOJO.exe".split(' ') {
             for args in [
                 r"sandbox exec --run g -- g\h pr merge 1",
                 r"sandbox start --run g -- g\h pr merge 1",
@@ -5528,14 +5523,11 @@ mod tests {
                 "guard reset",
                 "guard reset --repo .",
             ] {
-                let c = format!("{bin} {args}");
-                assert_eq!(permission(&c), Permission::Deny, "{c}");
+                assert_eq!(permission(&format!("{bin} {args}")), Permission::Deny);
             }
-            let init = format!("{bin} init");
-            assert_eq!(permission(&init), Permission::Ask, "{init}");
+            assert_eq!(permission(&format!("{bin} init")), Permission::Ask);
             for args in ["sandbox exec --run g -- cargo test", "guard --verify"] {
-                let c = format!("{bin} {args}");
-                assert_eq!(permission(&c), Permission::Allow, "{c}");
+                assert_eq!(permission(&format!("{bin} {args}")), Permission::Allow);
             }
         }
         // Only the exact name counts.
@@ -5600,19 +5592,19 @@ mod tests {
                 }
             }
         }
-        for c in [
-            "parallel 'kojo sandbox exec --run r -- {}' ::: 'true'",
-            "parallel ::: 'cd x;kojo sandbox gc'",
-            "xargs -I{} sh -c 'kojo sandbox exec --run r -- {}'",
-            "find . -exec kojo sandbox exec --run r -- {} \\;",
-            "FIND . -exec kojo sandbox exec --run r -- {} \\;",
-            "find . -maxdepth 1 -name kojo -exec '{}' guard reset --all ';'",
-            "find . -maxdepth 1 -name kojo -exec {} guard reset --all \\;",
-            "find . -name kojo -execdir ./{} sandbox gc \\;",
-            "find . -name kojo -ok env {} guard reset \\;",
-            "find . -name kojo -okdir sh -c '{} guard reset' \\;",
-            "ls | xargs -I% % guard reset",
-        ] {
+        let extra = "parallel 'kojo sandbox exec --run r -- {}' ::: 'true'~\
+            parallel ::: 'cd x;kojo sandbox gc'~echo kojo | parallel {} sandbox gc~\
+            echo kojo | sem {} sandbox gc~parallel --tty -a names {} guard reset --all~\
+            xargs -I{} sh -c 'kojo sandbox exec --run r -- {}'~\
+            find . -exec kojo sandbox exec --run r -- {} \\;~\
+            FIND . -exec kojo sandbox exec --run r -- {} \\;~\
+            find . -maxdepth 1 -name kojo -exec '{}' guard reset --all ';'~\
+            find . -maxdepth 1 -name kojo -exec {} guard reset --all \\;~\
+            find . -name kojo -execdir ./{} sandbox gc \\;~\
+            find . -name kojo -ok env {} guard reset \\;~\
+            find . -name kojo -okdir sh -c '{} guard reset' \\;~\
+            ls | xargs -I% % guard reset";
+        for c in extra.split('~') {
             assert_ne!(permission(c), Permission::Allow, "{c}");
         }
         for c in [

@@ -384,10 +384,8 @@ impl Sandbox {
                     break;
                 }
                 signal("KILL", &pids(&found));
-                #[cfg(unix)]
                 for g in found.iter().map(|p| p.group).collect::<HashSet<_>>() {
-                    // SAFETY: getpgrp only reads this process's group id.
-                    if g > 1 && g != unsafe { libc::getpgrp() as u32 } {
+                    if g > 1 {
                         signal_group(g, "KILL");
                     }
                 }
@@ -568,12 +566,16 @@ fn processes(
     while let Some(pid) = next.filter(|p| *p > 1 && family.insert(*p)) {
         next = find(pid).map(|p| p.parent);
     }
-    let own_group = find(me).map(|p| p.group);
+    let family_groups: HashSet<u32> = all
+        .iter()
+        .filter(|p| family.contains(&p.pid))
+        .map(|p| p.group)
+        .collect();
     let groups: HashSet<u32> = groups
         .iter()
         .filter(|(group, started)| {
             *group > 1
-                && Some(*group) != own_group
+                && !family_groups.contains(group)
                 && find(*group)
                     .is_some_and(|leader| started.as_ref().is_none_or(|s| &leader.started == s))
         })
@@ -596,6 +598,12 @@ fn processes(
         .into_iter()
         .filter(|p| !p.zombie && p.pid > 1 && !family.contains(&p.pid))
         .filter(|p| groups.contains(&p.group) || followed(p) || tagged(p.pid, &entry))
+        .map(|mut p| {
+            if family_groups.contains(&p.group) {
+                p.group = 0;
+            }
+            p
+        })
         .collect())
 }
 

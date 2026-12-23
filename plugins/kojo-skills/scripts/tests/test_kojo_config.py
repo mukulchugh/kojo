@@ -136,6 +136,23 @@ class Config(unittest.TestCase):
             self.assertIn("ERROR $.context", out)
             self.assertTrue(fix_after_every_error(out), out)
 
+    def test_context_tracks_paths(self):
+        cfg = load("starter.kojo.json")
+        cfg["schemaVersion"] = "1.1.0"
+
+        def check(tracks):
+            ctx = {"sources": [{"path": "docs/rules.md", "tracksPaths": tracks}]}
+            return run(["config", write(dict(cfg, context=ctx), self.d)])
+        for good in ([], ["src/**/*.{rs,ts}", "docs/", "a[bc]?.md"]):
+            code, out = check(good)
+            self.assertEqual(code, 0, out)
+        bad = [["src/**", g] for g in ("src/{a", "src/[a", "src/**x", "a//b", "!src", "/etc", "../x", "")]
+        for tracks in bad + ["src/**", [1]]:
+            code, out = check(tracks)
+            self.assertEqual(code, 1, tracks)
+            self.assertIn("ERROR $.context.sources[0].tracksPaths", out)
+            self.assertTrue(fix_after_every_error(out), out)
+
     def test_unreadable_json(self):
         p = os.path.join(self.d, "kojo.json")
         with open(p, "w") as f:

@@ -4,11 +4,14 @@
 //! rules that judge it. HEAD only makes the result stricter. Every read is a git object read: no
 //! listed file is opened on disk, so a committed link cannot reach outside the repo.
 //!
+//! Copies, links and one-line import stubs of one file are one row. Two warnings, stale and
+//! duplicated docs, never change the exit code.
+//!
 //! Exit codes: 0 pass, 1 missing pointer or dropped required doc, 3 unknown (never a pass).
 
 use crate::adapters::CONTEXT_FILES;
 use crate::config::{validate_value, KojoConfig};
-use crate::gates::{default_base, merge_base, NO_TRUSTED_BASE};
+use crate::gates::{changed, default_base, merge_base, NO_TRUSTED_BASE};
 use crate::git::git;
 use crate::glob::GlobSet;
 use crate::report::{Diag, Report};
@@ -16,7 +19,7 @@ use crate::CONFIG_NAME;
 use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 pub const EXIT_FINDING: i32 = 1;
@@ -40,6 +43,8 @@ const DOCS_FIELDS: [&str; 8] = [
 const MAX_LINK_HOPS: usize = 8;
 /// The key of the top folder in a [`Tree`].
 const TOP: &str = ".";
+/// Shortest paragraph, in characters, that counts as a duplicate.
+const MIN_SHARED: usize = 200;
 
 /// One row of the list.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -51,6 +56,28 @@ pub struct Source {
     pub origin: &'static str,
     pub scope: String,
     pub required: bool,
+    /// The other listed paths that lead to this same file.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
+}
+
+/// What a config says about one path.
+#[derive(Default)]
+struct Pointer {
+    origin: &'static str,
+    required: bool,
+    /// Globs of the code this doc describes.
+    tracks: Vec<String>,
+}
+
+/// The listed paths that lead to one file or folder, before they become one [`Source`].
+struct Group {
+    path: String,
+    sha: String,
+    origin: &'static str,
+    scopes: BTreeSet<String>,
+    required: bool,
+    members: Vec<String>,
 }
 
 /// What `kojo context compile` found. `merge_base` and `digest` are None when unknown.
@@ -130,19 +157,100 @@ impl<'a> Tree<'a> {
         matches!(self.entries.get(path), Some(e) if e.kind == Kind::Folder)
     }
 
-    /// The file or folder at `path`. A link is resolved inside this commit only; None when it is
-    /// absolute, climbs out, dangles, loops or ends at a folder.
-    fn target(&self, path: &str) -> Result<Option<&Entry>, String> {
+    /// The file or folder at `path`, and where it really is. A link is resolved inside this
+    /// commit only; None when it is absolute, climbs out, dangles, loops or ends at a folder.
+    fn target(&self, path: &str) -> Result<Option<(String, &Entry)>, String> {
         let mut at = path.to_string();
         for hop in 0..=MAX_LINK_HOPS {
             let e = self.entries.get(&at);
             match e.map(|e| &e.kind) {
                 Some(Kind::Link) => at = self.step(&at, &self.text(&self.entries[&at])?),
                 Some(Kind::Folder) if hop > 0 => return Ok(None),
-                _ => return Ok(e),
+                _ => return Ok(e.map(|e| (at, e))),
             }
         }
         Ok(None)
+    }
+
+    /// Where each import of the stub `e` at `at` ends, None for one that ends at no file here.
+    /// Empty when the file is not a stub: every line with text must be `@<path>`.
+    fn imports(&self, at: &str, e: &Entry) -> Result<Vec<Option<(String, &Entry)>>, String> {
+        let text = self.text(e)?;
+        let lines = text.trim_matches(blank).lines().map(str::trim);
+        let path = |l: &str| match l.strip_prefix('@') {
+            Some(p) if !p.is_empty() && !p.contains(char::is_whitespace) => Some(self.step(at, p)),
+            _ => None,
+        };
+        let paths: Option<Vec<String>> = lines.filter(|l| !l.is_empty()).map(path).collect();
+        let file = |p: String| Ok(self.target(&p)?.filter(|(_, e)| e.kind == Kind::File));
+        paths.unwrap_or_default().into_iter().map(file).collect()
+    }
+
+    /// Where `path` ends after links and one-line import stubs. The flag is true when only this
+    /// path may name it: a folder, or a stub that is not an alias, whose text means something
+    /// else in another folder.
+    fn original(&self, path: &str) -> Result<Option<(String, &Entry, bool)>, String> {
+        let Some(first) = self.target(path)? else {
+            return Ok(None);
+        };
+        let (mut at, mut e) = first.clone();
+        for _ in 0..=MAX_LINK_HOPS {
+            if e.kind == Kind::Folder {
+                return Ok(Some((at, e, true)));
+            }
+            match self.imports(&at, e)?.as_slice() {
+                [] => return Ok(Some((at, e, false))),
+                [Some(next)] => (at, e) = next.clone(),
+                _ => return Ok(Some((at, e, true))),
+            }
+        }
+        Ok(Some((first.0, first.1, true)))
+    }
+
+    /// Every source of this commit by path, one row per file, and the convention links that end
+    /// at no file.
+    fn sources(
+        &self,
+        pointers: &BTreeMap<String, Pointer>,
+    ) -> Result<(BTreeMap<String, Source>, Vec<String>), String> {
+        let conventions = GlobSet::new(CONTEXT_FILES.iter().copied());
+        let excluded = GlobSet::new([EXCLUDED]);
+        let listed = |(p, e): &(&String, &Entry)| {
+            e.kind != Kind::Folder && conventions.is_match(p) && !excluded.is_match(p)
+        };
+        let mut found = BTreeMap::new();
+        for (path, _) in self.entries.iter().filter(listed) {
+            found.insert(path, ("discovered", scope_of(path), false));
+        }
+        for (path, p) in pointers {
+            found.insert(path, (p.origin, "**".into(), p.required));
+        }
+        let mut lost = Vec::new();
+        let mut groups: BTreeMap<(bool, String), Group> = BTreeMap::new();
+        for (path, (origin, scope, required)) in found {
+            let Some((at, e, alone)) = self.original(path)? else {
+                let e = self.entries.get_key_value(path);
+                lost.extend(e.filter(listed).map(|(p, _)| p.clone()));
+                continue;
+            };
+            let key = if alone { at.clone() } else { e.sha.clone() };
+            let g = groups.entry((alone, key)).or_insert_with(|| Group {
+                path: at.clone(),
+                sha: e.sha.clone(),
+                origin,
+                scopes: BTreeSet::new(),
+                required,
+                members: Vec::new(),
+            });
+            g.path = at.min(std::mem::take(&mut g.path));
+            // `pointer` beats `docs` beats `discovered`, which is also their byte order.
+            g.origin = origin.max(g.origin);
+            g.scopes.insert(scope);
+            g.required |= required;
+            g.members.push(path.clone());
+        }
+        let rows = groups.into_values().map(|g| (g.path.clone(), g.into()));
+        Ok((rows.collect(), lost))
     }
 
     /// The repo path a link names. Empty (no such entry) when it leaves the repo or passes through
@@ -164,17 +272,23 @@ impl<'a> Tree<'a> {
 
     /// True when `path` is a file with some text, or a folder that holds one.
     fn has_content(&self, path: &str) -> Result<bool, String> {
-        let blank = |c: char| c.is_whitespace() || c == '\u{feff}';
-        let prefix = format!("{path}/");
-        let below = |p: &str| path == TOP || p.starts_with(&prefix);
-        for p in self.entries.keys().filter(|p| *p == path || below(p)) {
-            if let Some(e) = self.target(p)?.filter(|e| e.kind == Kind::File) {
+        for p in self.entries.keys().filter(|p| holds(path, p)) {
+            if let Some((_, e)) = self.target(p)?.filter(|(_, e)| e.kind == Kind::File) {
                 if !self.text(e)?.trim_matches(blank).is_empty() {
                     return Ok(true);
                 }
             }
         }
         Ok(false)
+    }
+
+    /// True when `path` is an import stub and no import ends at a file.
+    fn dangles(&self, path: &str) -> Result<bool, String> {
+        let Some((at, e)) = self.target(path)?.filter(|(_, e)| e.kind == Kind::File) else {
+            return Ok(false);
+        };
+        let imports = self.imports(&at, e)?;
+        Ok(!imports.is_empty() && imports.iter().all(Option::is_none))
     }
 
     /// The `kojo.json` of this commit, None when it has none. `label` names the commit.
@@ -197,21 +311,50 @@ impl<'a> Tree<'a> {
     }
 }
 
-/// Path to (origin, required), once for every path a config points at. A `context` entry wins
-/// over a `docs` field.
-fn pointers(cfg: Option<&KojoConfig>) -> BTreeMap<String, (&'static str, bool)> {
-    let mut out = BTreeMap::new();
+impl From<Group> for Source {
+    fn from(g: Group) -> Self {
+        let all = g.scopes.contains("**");
+        let scopes: Vec<String> = g.scopes.into_iter().collect();
+        let others = g.members.iter().filter(|m| **m != g.path);
+        Self {
+            aliases: others.map(|m| printable(m)).collect(),
+            path: printable(&g.path),
+            sha: g.sha,
+            origin: g.origin,
+            scope: if all { "**".into() } else { scopes.join(",") },
+            required: g.required,
+        }
+    }
+}
+
+fn blank(c: char) -> bool {
+    c.is_whitespace() || c == '\u{feff}'
+}
+
+/// True when `path` is `source`, or is under it when that is a folder.
+fn holds(source: &str, path: &str) -> bool {
+    let rest = path.strip_prefix(source);
+    source == TOP || rest.is_some_and(|r| r.is_empty() || r.starts_with('/'))
+}
+
+/// Once for every path a config points at. A `context` entry wins over a `docs` field.
+fn pointers(cfg: Option<&KojoConfig>) -> BTreeMap<String, Pointer> {
+    let mut out: BTreeMap<String, Pointer> = BTreeMap::new();
     let Some(cfg) = cfg else { return out };
     for field in DOCS_FIELDS {
         if let Some(p) = cfg.str(&format!("docs.{field}")) {
-            out.insert(tidy(p), ("docs", false));
+            out.entry(tidy(p)).or_default().origin = "docs";
         }
     }
     let listed = cfg.get("context.sources").and_then(Value::as_array);
     for s in listed.into_iter().flatten() {
         let path = tidy(s["path"].as_str().unwrap_or_default());
-        let required = s["required"] == true || out.get(&path).is_some_and(|(_, r)| *r);
-        out.insert(path, ("pointer", required));
+        let p = out.entry(path).or_default();
+        p.origin = "pointer";
+        p.required |= s["required"] == true;
+        let globs = s["tracksPaths"].as_array().into_iter().flatten();
+        p.tracks
+            .extend(globs.filter_map(Value::as_str).map(String::from));
     }
     out
 }
@@ -239,6 +382,68 @@ fn scope_of(path: &str) -> String {
     let above = folders.split('/').take_while(|s| !s.starts_with('.'));
     let above: Vec<&str> = above.filter(|s| !s.is_empty()).chain(["**"]).collect();
     printable(&above.join("/"))
+}
+
+/// Docs whose tracked code changed on this branch while the doc did not.
+fn stale(
+    trusted: &Tree,
+    old: &BTreeMap<String, Pointer>,
+    changed: &BTreeSet<String>,
+) -> Result<Vec<Diag>, String> {
+    let mut out = Vec::new();
+    for (path, p) in old {
+        let globs = GlobSet::new(p.tracks.iter().map(String::as_str));
+        let Some(code) = changed.iter().find(|c| globs.is_match(c)) else {
+            continue;
+        };
+        let (Some((link, _)), Some((end, ..))) = (trusted.target(path)?, trusted.original(path)?)
+        else {
+            continue;
+        };
+        let touched = |c: &String| holds(path, c) || *c == link || *c == end;
+        if !changed.iter().any(touched) {
+            out.push(Diag::warn(
+                format!("context-stale {}", printable(path)),
+                format!("{} changed on this branch, but this doc did not", printable(code)),
+                format!("update the doc if the change makes it wrong, or narrow its tracksPaths in {CONFIG_NAME}"),
+            ));
+        }
+    }
+    Ok(out)
+}
+
+/// Pairs of HEAD files that carry the same long paragraph. Names the files, never the text.
+fn duplicates(head: &Tree, new: &BTreeMap<String, Pointer>) -> Result<Vec<Diag>, String> {
+    let mut holders: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (path, _) in head.sources(new)?.0 {
+        let Some(e) = head.entries.get(&path).filter(|e| e.kind == Kind::File) else {
+            continue;
+        };
+        let text = head.text(e)?;
+        let lines: Vec<&str> = text.trim_matches(blank).lines().collect();
+        for block in lines.split(|l| l.trim().is_empty()) {
+            let words: Vec<&str> = block.iter().flat_map(|l| l.split_whitespace()).collect();
+            let paragraph = words.join(" ");
+            if paragraph.chars().count() >= MIN_SHARED {
+                holders.entry(paragraph).or_default().insert(path.clone());
+            }
+        }
+    }
+    let mut pairs = BTreeSet::new();
+    for files in holders.values() {
+        for a in files {
+            pairs.extend(files.range(a.clone()..).skip(1).map(|b| (a, b)));
+        }
+    }
+    let warn = |(a, b): (&String, &String)| {
+        let (a, b) = (printable(a), printable(b));
+        Diag::warn(
+            format!("context-dupes {a}"),
+            format!("shares a paragraph of {MIN_SHARED} or more characters with {b}"),
+            format!("keep the paragraph in one of {a} and {b}, and point to it from the other"),
+        )
+    };
+    Ok(pairs.into_iter().map(warn).collect())
 }
 
 /// The source list at the merge-base, and what HEAD breaks. Read-only.
@@ -278,37 +483,14 @@ fn try_compile(root: &Path, base: Option<&str>) -> Result<Compiled, Unknown> {
     let old = pointers(trusted_cfg.as_ref());
     let new = pointers(head.config("HEAD")?.as_ref());
 
+    let (rows, lost) = trusted.sources(&old)?;
     let mut findings = Vec::new();
-    let mut rows = BTreeMap::new();
-    let mut add = |path: &String, t: &Entry, origin, scope, required| {
-        let row = Source {
-            path: printable(path),
-            sha: t.sha.clone(),
-            origin,
-            scope,
-            required,
-        };
-        rows.insert(path.clone(), row);
-    };
-    let conventions = GlobSet::new(CONTEXT_FILES.iter().copied());
-    let excluded = GlobSet::new([EXCLUDED]);
-    for (path, e) in &trusted.entries {
-        if e.kind == Kind::Folder || !conventions.is_match(path) || excluded.is_match(path) {
-            continue;
-        }
-        match trusted.target(path)? {
-            Some(t) => add(path, t, "discovered", scope_of(path), false),
-            None => findings.push(Diag::warn(
-                format!("context-link {}", printable(path)),
-                "skipped: the link does not end at a file in this repo",
-                "point the link at a committed file with a relative path, or remove it",
-            )),
-        }
-    }
-    for (path, (origin, required)) in &old {
-        if let Some(t) = trusted.target(path)? {
-            add(path, t, origin, "**".into(), *required);
-        }
+    for path in &lost {
+        findings.push(Diag::warn(
+            format!("context-link {}", printable(path)),
+            "skipped: the link does not end at a file in this repo",
+            "point the link at a committed file with a relative path, or remove it",
+        ));
     }
     for path in new.keys() {
         if head.target(path)?.is_none() {
@@ -319,16 +501,20 @@ fn try_compile(root: &Path, base: Option<&str>) -> Result<Compiled, Unknown> {
             ));
         }
     }
-    for (path, _) in old.iter().filter(|(_, p)| p.1) {
-        let kept = new.get(path).is_some_and(|p| p.1) && head.has_content(path)?;
-        if !kept {
+    for (path, _) in old.iter().filter(|(_, p)| p.required) {
+        let listed = new.get(path).is_some_and(|p| p.required);
+        if !listed || !head.has_content(path)? || head.dangles(path)? {
             findings.push(Diag::error(
                 format!("context-required {}", printable(path)),
-                "required at the merge-base, but HEAD deletes it, blanks it or no longer requires it",
+                "required at the merge-base, but HEAD deletes it, blanks it, no longer requires it, or leaves only imports that end at no file",
                 format!("restore it with its text, and keep it in {CONFIG_NAME} context.sources with \"required\": true"),
             ));
         }
     }
+
+    let paths = changed(root, &mb)?.into_iter().map(|(p, _)| p).collect();
+    findings.extend(stale(&trusted, &old, &paths)?);
+    findings.extend(duplicates(&head, &new)?);
 
     let sources: Vec<Source> = rows.into_values().collect();
     let mut hash = Sha256::new();
@@ -337,13 +523,19 @@ fn try_compile(root: &Path, base: Option<&str>) -> Result<Compiled, Unknown> {
         let (path, sha, origin, scope) = (&s.path, &s.sha, s.origin, &s.scope);
         let required = if s.required { "yes" } else { "no" };
         hash.update(format!("{path} {sha}\n"));
+        let aliases = match s.aliases.is_empty() {
+            true => String::new(),
+            false => format!(" aliases={}", s.aliases.join(",")),
+        };
         r.out(format!(
-            "SOURCE {path} {sha} {origin} scope={scope} required={required}"
+            "SOURCE {path} {sha} {origin} scope={scope} required={required}{aliases}"
         ));
     }
     let digest = format!("sha256:{}", hex::encode(hash.finalize()));
     r.out(format!("DIGEST {digest}"));
-    if sources.iter().any(|s| s.origin == "docs") {
+    let docs = old.iter().filter(|(_, p)| p.origin == "docs");
+    let docs: Result<Vec<_>, _> = docs.map(|(path, _)| trusted.target(path)).collect();
+    if docs?.iter().any(Option::is_some) {
         r.out(format!("DEPRECATED docs: list these paths in {CONFIG_NAME} context.sources instead. docs still works for now."));
     }
     for d in &findings {

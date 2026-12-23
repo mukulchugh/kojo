@@ -84,6 +84,13 @@ export const REDIS_URL = "https://redis.test.invalid";
 export const QSTASH_URL = "https://qstash.test.invalid";
 export const LINEAR_URL = "https://api.linear.app/graphql";
 
+/** The decoded destination of a publish call: a URL group name, or the URL in direct mode. */
+export function destinationOf(c: Call): string {
+  const prefix = QSTASH_URL + "/v2/publish/";
+  if (!c.url.startsWith(prefix)) throw new Error("not a QStash publish: " + c.url);
+  return decodeURIComponent(c.url.slice(prefix.length));
+}
+
 /** Routes Redis calls to a FakeRedis and QStash publishes into a list. */
 export function upstash(redis: FakeRedis = new FakeRedis()) {
   const published: { topic: string; body: unknown; headers: Record<string, string> }[] = [];

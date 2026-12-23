@@ -61,7 +61,20 @@ fn a_server_started_by_a_step_lives_until_teardown() {
     let pid = std::fs::read_to_string(&pid_file).unwrap();
     assert!(alive(&pid), "the server outlives the step");
 
-    let out = kojo(&root, &["teardown", "--run", "r", "--reason", "post-merge"]);
+    // The test machine's own disk use must not decide the outcome.
+    let cfg = config(t.path(), serde_json::json!({"maxDiskPercent": 100}));
+    let out = kojo(
+        &root,
+        &[
+            "teardown",
+            "--run",
+            "r",
+            "--config",
+            &cfg,
+            "--reason",
+            "post-merge",
+        ],
+    );
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     assert_eq!(json(&out)["ok"], true);
     assert_eq!(json(&out)["remaining"]["processes"], 0);

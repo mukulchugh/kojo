@@ -576,7 +576,7 @@ fn doctor_json_on_a_fresh_repo() {
             .iter()
             .filter(|c| c["id"] == "adapter")
             .count(),
-        6
+        7
     );
 }
 

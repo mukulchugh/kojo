@@ -8,21 +8,24 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { inspectElf } from "../src/elf.ts";
+import { KojoBin } from "../src/kojo-bin.ts";
+import { QStashQueue } from "../src/qstash.ts";
 import { LocalQueue } from "../src/queue.ts";
 import { handleWebhook, MemoryDedup, signEvent } from "../src/relay.ts";
 import { DEFAULT_KINDS, type AdaptersConfig } from "../src/types.ts";
 import { BUNDLED_FILES, bundledCandidates, createVercelApp, deliveryStatus, deliveryUrl, ensureExecutable, firstExisting, PKG_DIR, publicBaseUrl, scrubPaths, secretSet, vercelApp } from "../src/vercel.ts";
-import { qstashJwt, QSTASH_URL, REDIS_URL, upstash } from "./fakes.ts";
+import { destinationOf, qstashJwt, QSTASH_URL, REDIS_URL, upstash } from "./fakes.ts";
 import { kojoRepo, realKojo, StubKojo, testSecret, tmp } from "./helpers.ts";
 
 const pkgDir = fileURLToPath(new URL("..", import.meta.url));
 const BASE = "https://edge.test.invalid";
 
-function adapters(): AdaptersConfig {
-  return { ...(Object.fromEntries(Object.entries(DEFAULT_KINDS).map(([k, v]) => [k, { kind: v }])) as AdaptersConfig), queue: { kind: "upstash" }, tracker: { kind: "linear" } };
+function adapters(queueOptions?: Record<string, unknown>): AdaptersConfig {
+  const queue = { kind: "upstash", ...(queueOptions ? { options: queueOptions } : {}) };
+  return { ...(Object.fromEntries(Object.entries(DEFAULT_KINDS).map(([k, v]) => [k, { kind: v }])) as AdaptersConfig), queue, tracker: { kind: "linear" } };
 }
 
-function setup(extra: NodeJS.ProcessEnv = {}) {
+function setup(extra: NodeJS.ProcessEnv = {}, queueOptions?: Record<string, unknown>) {
   const u = upstash();
   const env: NodeJS.ProcessEnv = {
     QSTASH_URL,
@@ -38,7 +41,7 @@ function setup(extra: NodeJS.ProcessEnv = {}) {
     ...extra,
   };
   const kojo = new StubKojo();
-  const app = createVercelApp({ env, cwd: pkgDir, fetch: u.fetch, kojo, adapters: adapters() });
+  const app = createVercelApp({ env, cwd: pkgDir, fetch: u.fetch, kojo, adapters: adapters(queueOptions) });
   return { u, env, kojo, app };
 }
 
@@ -134,7 +137,7 @@ test("POST /api/queue fails closed: unsigned, wrong key, wrong URL, missing keys
   assert.equal((await noKeys.app.fetch(delivery(noKeys.env, "kojo.jobs", body))).status, 503);
   const noBase = setup({ KOJO_EDGE_PUBLIC_URL: "" });
   assert.equal((await noBase.app.fetch(delivery(setup().env, "kojo.jobs", body))).status, 503);
-  assert.equal((await app.fetch(new Request(BASE + "/api/queue", { method: "POST", body }))).status, 400);
+  assert.equal((await app.fetch(new Request(BASE + "/api/queue", { method: "POST", body }))).status, 401);
   assert.equal((await app.fetch(delivery(env, "factory.dlq", body))).status, 400, "unknown topic");
 });
 
@@ -371,7 +374,11 @@ test(TAG + "C13: /api/queue passes the governance loaded from kojo.json to the w
   const app = createVercelApp({ env, cwd: pkg, fetch: u.fetch });
   const res = await app.fetch(delivery(env, "kojo.jobs", JSON.stringify(JOB)));
   assert.deepEqual(await res.json(), { ok: true, result: { kind: "escalated", reason: "delegation-not-from-interface", to: "foreman" } });
-  assert.deepEqual(u.published.map((p) => p.topic), ["kojo.jobs"]);
+  const jobsUrl = deliveryUrl(BASE, "kojo.jobs");
+  assert.deepEqual(u.published.map((p) => p.topic), [jobsUrl], "direct mode: back to this edge");
+  const back = await app.fetch(delivery(env, "kojo.jobs", JSON.stringify(u.published[0]!.body)));
+  assert.equal(((await back.json()) as { result: { kind: string } }).result.kind, "dispatched");
+  assert.equal(u.published.filter((p) => p.topic === jobsUrl).length, 1, "never escalated again");
 });
 
 test(TAG + "C13: kojo-edge worker passes the governance loaded from kojo.json", async () => {
@@ -387,4 +394,189 @@ test(TAG + "C13: kojo-edge worker passes the governance loaded from kojo.json", 
     return true;
   });
   await assert.rejects(readFile(join(q.dir, "topics", "kojo.manual.jsonl")), /ENOENT/, "0 runtime dispatches");
+});
+
+const MODES = [{ publishMode: "direct" }, { publishMode: "grouped" }];
+
+/** A queue POST with a raw query string, so a missing or repeated ?topic= can be sent. */
+function queuePost(query: string, body: string, signature?: string, origin = BASE): Request {
+  return new Request(origin + "/api/queue" + query, { method: "POST", body, ...(signature === undefined ? {} : { headers: { "upstash-signature": signature } }) });
+}
+
+/** The URL a valid signature covers for this query: built from the first ?topic= value, "" when absent. */
+function signedUrl(query: string, base = BASE): string {
+  return deliveryUrl(base, new URLSearchParams(query).get("topic") ?? "");
+}
+
+const BAD_TOPIC_QUERIES = ["", "?topic=", "?topic=kojo%2F..%2Fx", "?topic=kojo+jobs", "?topic=factory.dlq", "?topic=kojo.nope"];
+
+test("KJO-48 C6: deploy/kojo.json publishes direct and the real kojo binary accepts the publish options", async () => {
+  type Deploy = { adapters: { queue: { kind: string; options: Record<string, unknown> } } };
+  const committed = JSON.parse(await readFile(join(pkgDir, "deploy", "kojo.json"), "utf8")) as Deploy;
+  assert.equal(committed.adapters.queue.options["publishMode"], "direct");
+  const kojo = new KojoBin({ bin: realKojo() });
+  const config = async (options?: Record<string, unknown>) => {
+    const dir = await tmp("kojo-edge-cfg-");
+    await cp(join(pkgDir, "deploy"), dir, { recursive: true });
+    if (options) {
+      const variant = structuredClone(committed);
+      variant.adapters.queue.options = options;
+      await write(join(dir, "kojo.json"), JSON.stringify(variant));
+    }
+    const r = await kojo.config(dir);
+    return { code: r.code, out: r.stdout + r.stderr + (r.error ?? "") };
+  };
+  const asShipped = await config();
+  assert.equal(asShipped.code, 0, asShipped.out);
+  const { publishMode: _, ...rest } = committed.adapters.queue.options;
+  const grouped = await config({ ...rest, publishMode: "grouped", "stationTopic.maker": "kojo.jobs.maker" });
+  assert.equal(grouped.code, 0, grouped.out);
+  const nested = await config({ ...rest, publishMode: "grouped", stationTopics: { maker: "x" } });
+  assert.ok(typeof nested.code === "number" && nested.code !== 0, "a nested stationTopics object is refused: " + nested.out);
+  assert.match(nested.out, /stationTopics/);
+});
+
+test("KJO-48 C7: /api/queue checks the signature before it judges the topic, in both modes", async () => {
+  const body = JSON.stringify(JOB);
+  const queries = ["?topic=kojo.jobs", "?topic=kojo.verdicts", "?topic=kojo.jobs&topic=kojo.verdicts", ...BAD_TOPIC_QUERIES];
+  const wrong: string[] = [];
+  for (const mode of MODES) {
+    const { app, env, u, kojo } = setup({}, mode);
+    const key = env["QSTASH_CURRENT_SIGNING_KEY"]!;
+    const expired = Math.floor(Date.now() / 1000) - 10;
+    for (const query of queries) {
+      const url = signedUrl(query);
+      const signatures: Record<string, string | undefined> = {
+        unsigned: undefined,
+        malformed: "a.b.c",
+        "wrong key": qstashJwt(testSecret(), body, url),
+        "other host": qstashJwt(key, body, signedUrl(query, "https://other.test.invalid")),
+        "other body": qstashJwt(key, body + " ", url),
+        expired: qstashJwt(key, body, url, { exp: expired }),
+      };
+      for (const [why, signature] of Object.entries(signatures)) {
+        const r = await app.fetch(queuePost(query, body, signature));
+        if (r.status !== 401) wrong.push([mode.publishMode, query, why, r.status].join(" "));
+      }
+    }
+    assert.equal(kojo.calls.length, 0, "nothing ran");
+    assert.equal(u.published.length, 0, "nothing published");
+
+    const unconfigured: NodeJS.ProcessEnv[] = [{ QSTASH_CURRENT_SIGNING_KEY: "" }, { QSTASH_NEXT_SIGNING_KEY: "" }, { KOJO_EDGE_PUBLIC_URL: "" }];
+    for (const extra of unconfigured) {
+      const s = setup(extra, mode);
+      for (const query of queries) {
+        for (const signature of [undefined, qstashJwt(key, body, signedUrl(query))]) {
+          const r = await s.app.fetch(queuePost(query, body, signature));
+          if (r.status !== 503) wrong.push([mode.publishMode, query, JSON.stringify(extra), signature ? "signed" : "unsigned", r.status].join(" "));
+        }
+      }
+      assert.equal(s.kojo.calls.length, 0, "nothing ran");
+      assert.equal(s.u.published.length, 0, "nothing published");
+    }
+  }
+  assert.deepEqual(wrong, []);
+});
+
+test("KJO-48 C8: the signature binds the one topic value; a signed bad topic or mismatched body topic is 400", async () => {
+  const job = JSON.stringify(JOB);
+  const refused: [string, string][] = [
+    ...BAD_TOPIC_QUERIES.map((q): [string, string] => [q, job]),
+    ["?topic=factory.dlq", "not json"],
+    ["?topic=kojo.jobs&topic=kojo.jobs", job],
+    ["?topic=kojo.jobs&topic=kojo.verdicts", job],
+    ["?topic=kojo.verdicts&topic=kojo.jobs", job],
+    ["?topic=kojo.jobs&topic=", job],
+    ["?topic=kojo.jobs&topic=kojo.jobs", "not json"],
+    ["?topic=kojo.jobs", JSON.stringify({ ...JOB, topic: "kojo.verdicts" })],
+    ["?topic=kojo.jobs", JSON.stringify({ topic: "kojo.tracker.issue", payload: JOB })],
+    ["?topic=kojo.verdicts", JSON.stringify({ topic: "kojo.jobs" })],
+    ["?topic=kojo.tracker.issue", JSON.stringify({ topic: "kojo.tracker.comment" })],
+    ["?topic=kojo.dead", JSON.stringify({ topic: "" })],
+  ];
+  const wrong: string[] = [];
+  for (const mode of MODES) {
+    for (const [query, body] of refused) {
+      const { app, env, u, kojo } = setup({}, mode);
+      const r = await app.fetch(queuePost(query, body, qstashJwt(env["QSTASH_CURRENT_SIGNING_KEY"]!, body, signedUrl(query))));
+      const reply = (await r.json()) as { acked?: boolean };
+      const label = [mode.publishMode, query, body.slice(0, 60)].join(" ");
+      if (r.status !== 400) wrong.push(label + ": " + String(r.status));
+      if (reply.acked) wrong.push(label + ": acked");
+      if (kojo.calls.length !== 0) wrong.push(label + ": worker step ran");
+      if (u.published.length !== 0) wrong.push(label + ": published to " + u.published[0]!.topic);
+    }
+  }
+  assert.deepEqual(wrong, []);
+
+  const { app, env, u, kojo } = setup();
+  const key = env["QSTASH_CURRENT_SIGNING_KEY"]!;
+  const otherTopic = await app.fetch(queuePost("?topic=kojo.jobs", job, qstashJwt(key, job, deliveryUrl(BASE, "kojo.verdicts"))));
+  assert.equal(otherTopic.status, 401, "signed for another topic");
+  const host = "https://other.test.invalid";
+  const otherHost = await app.fetch(queuePost("?topic=kojo.jobs", job, qstashJwt(key, job, deliveryUrl(host, "kojo.jobs")), host));
+  assert.equal(otherHost.status, 401, "signed for the request's host, not the configured base");
+  assert.equal(kojo.calls.length, 0);
+  assert.equal(u.published.length, 0);
+
+  for (const mode of MODES) {
+    const relay = setup({}, mode);
+    const event = JSON.stringify({ action: "create", type: "Issue", data: { id: "x" }, webhookTimestamp: Date.now() });
+    const sig = createHmac("sha256", relay.env["LINEAR_WEBHOOK_SECRET"]!).update(event).digest("hex");
+    assert.equal((await relay.app.fetch(new Request(BASE + "/api/linear", { method: "POST", body: event, headers: { "linear-signature": sig } }))).status, 202);
+    const envelope = relay.u.calls.find((c) => c.url.startsWith(QSTASH_URL + "/v2/publish/"))!.body;
+    assert.equal((JSON.parse(envelope) as { topic: string }).topic, "kojo.tracker.issue");
+    const r = await relay.app.fetch(delivery(relay.env, "kojo.tracker.issue", envelope));
+    assert.equal(r.status, 200, mode.publishMode);
+    assert.equal(((await r.json()) as { acked: boolean }).acked, true, mode.publishMode);
+    assert.equal(relay.kojo.calls.length, 0);
+  }
+});
+
+test("KJO-48 C9: a kojo.jobs delivery runs one worker step, published direct or through a URL group", async () => {
+  const jobsUrl = BASE + "/api/queue?topic=kojo.jobs";
+  const cases: { options: Record<string, unknown>; destination: string }[] = [
+    { options: { publishMode: "direct" }, destination: jobsUrl },
+    { options: { publishMode: "grouped" }, destination: "kojo.jobs" },
+    { options: { publishMode: "grouped", "stationTopic.maker": "kojo.jobs.maker" }, destination: "kojo.jobs.maker" },
+  ];
+  for (const { options, destination } of cases) {
+    const label = JSON.stringify(options);
+    const { app, env, u, kojo } = setup({}, options);
+    const sent = upstash();
+    await new QStashQueue({ kind: "upstash", options }, { env, fetch: sent.fetch }).publish("kojo.jobs", JOB);
+    assert.equal(sent.calls.length, 1, label);
+    assert.equal(destinationOf(sent.calls[0]!), destination, label);
+    const body = sent.calls[0]!.body;
+    // A URL group's endpoint is configured in QStash; in direct mode the destination is the endpoint.
+    const endpoint = options["publishMode"] === "direct" ? destinationOf(sent.calls[0]!) : jobsUrl;
+    const key = env["QSTASH_CURRENT_SIGNING_KEY"]!;
+    const r = await app.fetch(new Request(endpoint, { method: "POST", body, headers: { "upstash-signature": qstashJwt(key, body, endpoint) } }));
+    assert.equal(r.status, 200, label);
+    assert.equal(((await r.json()) as { result: { kind: string } }).result.kind, "dispatched", label);
+    assert.deepEqual(kojo.calls.map((c) => c[0] + " " + c[1]), ["check branch-name"], label);
+
+    const others = ["kojo.verdicts", "kojo.manual", "kojo.dispatched", "kojo.dead", "kojo.vcs.pull_request"].map((t) => ({ url: deliveryUrl(BASE, t), body: "{}" }));
+    if (options["publishMode"] === "direct") {
+      // The step's own records come back to this edge: deliver each to the destination it was published to.
+      const followUps = u.calls.filter((c) => c.url.startsWith(QSTASH_URL + "/v2/publish/")).map((c) => ({ url: destinationOf(c), body: c.body }));
+      assert.deepEqual(followUps.map((f) => f.url), ["kojo.verdicts", "kojo.manual", "kojo.dispatched"].map((t) => BASE + "/api/queue?topic=" + t), label);
+      others.push(...followUps);
+    }
+    for (const other of others) {
+      const ack = await app.fetch(new Request(other.url, { method: "POST", body: other.body, headers: { "upstash-signature": qstashJwt(key, other.body, other.url) } }));
+      assert.equal(ack.status, 200, label + " " + other.url);
+      assert.equal(((await ack.json()) as { acked: boolean }).acked, true, label + " " + other.url);
+    }
+    assert.equal(kojo.calls.length, 1, "acked topics run no step: " + label);
+  }
+});
+
+test("KJO-48 C9: the dead-letter record for a non-JSON body is acked when it is delivered back", async () => {
+  const { app, env, u } = setup({}, { publishMode: "direct" });
+  await app.fetch(delivery(env, "kojo.jobs", "not json"));
+  const dead = u.calls.find((c) => c.url.startsWith(QSTASH_URL + "/v2/publish/"))!;
+  assert.equal(destinationOf(dead), deliveryUrl(BASE, "kojo.dead"));
+  const r = await app.fetch(delivery(env, "kojo.dead", dead.body));
+  assert.equal(r.status, 200);
 });

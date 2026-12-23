@@ -24,16 +24,18 @@ pub enum Slot {
     Preview,
     Queue,
     Signals,
+    Environment,
 }
 
 impl Slot {
-    pub const ALL: [Slot; 6] = [
+    pub const ALL: [Slot; 7] = [
         Slot::Runtime,
         Slot::Vcs,
         Slot::Tracker,
         Slot::Preview,
         Slot::Queue,
         Slot::Signals,
+        Slot::Environment,
     ];
     pub fn name(self) -> &'static str {
         match self {
@@ -43,6 +45,7 @@ impl Slot {
             Slot::Preview => "preview",
             Slot::Queue => "queue",
             Slot::Signals => "signals",
+            Slot::Environment => "environment",
         }
     }
     pub fn parse(s: &str) -> Option<Slot> {
@@ -57,6 +60,7 @@ impl Slot {
             Slot::Preview => "gives a URL per PR or SHA for blind proof",
             Slot::Queue => "durable events, branch leases, WIP caps, stop switch",
             Slot::Signals => "read-only production signals for proactive cards",
+            Slot::Environment => "gives each repo a sandbox and cleans it up after every run",
         }
     }
     /// Zero-infra default used when a config does not name an adapter.
@@ -68,6 +72,7 @@ impl Slot {
             Slot::Preview => "none",
             Slot::Queue => "local",
             Slot::Signals => "none",
+            Slot::Environment => "none",
         }
     }
 }
@@ -183,6 +188,9 @@ pub const CATALOG: &[AdapterSpec] = &[
     spec!(Signals, "webhook", "Generic webhook", needs_endpoint: true),
     spec!(Signals, "none", "None"),
     spec!(Signals, "custom", "Custom signals", needs_endpoint: true),
+    // environment
+    spec!(Environment, "none", "None"),
+    spec!(Environment, "custom", "Custom sandbox provider (command or webhook)", needs_endpoint: true),
 ];
 
 /// Catalog rows for one slot.
@@ -270,7 +278,7 @@ impl AdapterRef {
     }
 }
 
-/// The six slots as configured (or derived for 1.x files).
+/// The seven slots as configured (or derived for 1.x files).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AdaptersConfig {
     pub runtime: AdapterRef,
@@ -279,6 +287,7 @@ pub struct AdaptersConfig {
     pub preview: AdapterRef,
     pub queue: AdapterRef,
     pub signals: AdapterRef,
+    pub environment: AdapterRef,
 }
 
 impl Default for AdaptersConfig {
@@ -290,6 +299,7 @@ impl Default for AdaptersConfig {
             preview: AdapterRef::kind(Slot::Preview.default_kind()),
             queue: AdapterRef::kind(Slot::Queue.default_kind()),
             signals: AdapterRef::kind(Slot::Signals.default_kind()),
+            environment: AdapterRef::kind(Slot::Environment.default_kind()),
         }
     }
 }
@@ -303,6 +313,7 @@ impl AdaptersConfig {
             Slot::Preview => &self.preview,
             Slot::Queue => &self.queue,
             Slot::Signals => &self.signals,
+            Slot::Environment => &self.environment,
         }
     }
     pub fn get_mut(&mut self, slot: Slot) -> &mut AdapterRef {
@@ -313,6 +324,7 @@ impl AdaptersConfig {
             Slot::Preview => &mut self.preview,
             Slot::Queue => &mut self.queue,
             Slot::Signals => &mut self.signals,
+            Slot::Environment => &mut self.environment,
         }
     }
 
@@ -969,7 +981,7 @@ mod tests {
     fn derives_from_legacy() {
         let (a, derived) = AdaptersConfig::from_config(&json!({"preview":{"provider":"netlify"}}));
         assert_eq!(a.preview.kind, "netlify");
-        assert_eq!(derived.len(), 6);
+        assert_eq!(derived.len(), Slot::ALL.len());
     }
 
     #[test]

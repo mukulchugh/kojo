@@ -229,6 +229,16 @@ Skills research over about 3,000 public skills added these on top of G1 to G12. 
 - **Evals:** 20 trigger queries per skill with near-misses and a held-out split, behavioral recipes scored pass^k, retired after 30 days unused.
 - **Stuck lease lock:** if a lock fails closed with "stale breaker links", the Owner clears it by hand: confirm no kojo process is running, then delete the files named `<lock>.breaker.*` next to the lock (and the lock file itself if its holder is dead), then rerun.
 
+## Environment hygiene
+
+Every run that uses `adapters.environment` leaves the sandbox clean. The contract is in `crates/kojo-core/src/environment.rs`.
+
+- **Teardown always runs:** on step completion, step failure, idle timeout, after review, after merge and on disk pressure.
+- **No orphan processes:** start each step in its own process group. Stop the whole group, including preview and dev servers, watchers and background workers. Send the stop signal, wait `killGraceSeconds`, then force kill. A process that leaves its group is still the adapter's job to stop.
+- **No leftovers:** delete per-run scratch checkouts (review, proof and docs cleanrooms), stale build outputs and temp files.
+- **Disk budget:** `idleTtlMinutes`, `maxDiskPercent` and `maxScratchDirs` in `adapters.environment.options` have defaults, so no repo runs without limits.
+- **Proof:** a teardown reply reports the processes, scratch dirs and disk use that remain. Core refuses a reply that is missing them or is over the limits.
+
 ## Not verified
 
 - G7 to G12 numbers (1,000 lines, WIP cap of 5, monthly scorecard) come from vendor demos and talks in the ctxr corpus, not Kojo runs. Recorder tunes them after 20 cards.

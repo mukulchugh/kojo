@@ -23,13 +23,15 @@ import { governanceFrom, type Governance } from "./authority.ts";
 import { loadEdgeConfig } from "./config.ts";
 import { KojoBin, type KojoLike } from "./kojo-bin.ts";
 import { verifyLinearWebhook } from "./linear.ts";
-import { DeliveredQueue, RedisDedup, UpstashRedis, verifyQStashSignature } from "./qstash.ts";
+import { DeliveredQueue, deliveryUrl, publicBaseUrl, RedisDedup, UpstashRedis, verifyQStashSignature } from "./qstash.ts";
 import { assertTopic, createQueue, type QueueClient } from "./queue.ts";
 import { dedupKey, handleWebhook, normalize, protectMsFor, type DedupStore, type Headers, type RelayConfig } from "./relay.ts";
 import { status } from "./server.ts";
 import { isKnownTopic, TOPICS } from "./topics.ts";
 import type { AdaptersConfig } from "./types.ts";
 import { createRuntime, runOnce, workerHolder, type RunOnceResult, type RuntimeClient } from "./worker.ts";
+
+export { deliveryUrl, publicBaseUrl };
 
 export const RELAY_SECRET_ENV = "KOJO_RELAY_SECRET";
 
@@ -111,23 +113,6 @@ interface Ctx {
 
 function json(status: number, body: unknown): Response {
   return new Response(scrubPaths(JSON.stringify(body)), { status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
-}
-
-/**
- * The public base URL QStash delivers to (the JWT sub claim starts with it): KOJO_EDGE_PUBLIC_URL,
- * else https:// plus VERCEL_PROJECT_PRODUCTION_URL (set by Vercel). Undefined means refuse.
- */
-export function publicBaseUrl(env: NodeJS.ProcessEnv): string | undefined {
-  const set = env["KOJO_EDGE_PUBLIC_URL"];
-  if (set && /^https:\/\/[^/\s]+/.test(set)) return set.replace(/\/+$/, "");
-  const prod = env["VERCEL_PROJECT_PRODUCTION_URL"];
-  if (prod && /^[A-Za-z0-9.-]+$/.test(prod)) return "https://" + prod;
-  return undefined;
-}
-
-/** The URL a QStash URL group endpoint for topic must use. */
-export function deliveryUrl(base: string, topic: string): string {
-  return base + "/api/queue?topic=" + encodeURIComponent(topic);
 }
 
 /**
@@ -236,13 +221,8 @@ export function createVercelApp(o: VercelAppOptions = {}): EdgeApp {
   }
 
   async function queueRoute(req: Request, url: URL, body: string): Promise<Response> {
-    const topic = url.searchParams.get("topic") ?? "";
-    try {
-      assertTopic(topic);
-    } catch {
-      return json(400, { ok: false, error: "bad or missing ?topic=" });
-    }
-    if (!isKnownTopic(topic)) return json(400, { ok: false, error: "unknown topic " + topic });
+    const topics = url.searchParams.getAll("topic");
+    const topic = topics[0] ?? "";
     const base = publicBaseUrl(env);
     if (!base) return json(503, { ok: false, error: "set KOJO_EDGE_PUBLIC_URL (or deploy to production) so the QStash signature URL can be checked (fail closed)" });
     const nowSec = Math.floor((o.now ? o.now() : new Date()).getTime() / 1000);
@@ -255,13 +235,27 @@ export function createVercelApp(o: VercelAppOptions = {}): EdgeApp {
       nowSec,
     });
     if (!check.ok) return json(check.status, { ok: false, error: check.error });
-    if (topic !== TOPICS.jobs) return json(200, { ok: true, topic, acked: true });
-    const c = await ctx();
+    if (topics.length > 1) return json(400, { ok: false, error: "more than one ?topic=" });
+    try {
+      assertTopic(topic);
+    } catch {
+      return json(400, { ok: false, error: "bad or missing ?topic=" });
+    }
+    if (!isKnownTopic(topic)) return json(400, { ok: false, error: "unknown topic " + topic });
     let message: unknown;
+    let isJson = true;
     try {
       message = JSON.parse(body);
     } catch {
-      await c.queue.publish(TOPICS.dead, { reason: "QStash delivery body is not JSON", topic }).catch(() => undefined);
+      isJson = false;
+    }
+    const claimed = (message as { topic?: unknown } | null | undefined)?.topic;
+    if (typeof claimed === "string" && claimed !== topic) return json(400, { ok: false, error: "body topic does not match ?topic=" });
+    if (topic !== TOPICS.jobs) return json(200, { ok: true, topic, acked: true });
+    const c = await ctx();
+    if (!isJson) {
+      // Not "topic": this record is itself delivered to ?topic=kojo.dead, where a different body topic is refused.
+      await c.queue.publish(TOPICS.dead, { reason: "QStash delivery body is not JSON", sourceTopic: topic }).catch(() => undefined);
       return json(200, { ok: true, result: { kind: "invalid", error: "body is not JSON" } });
     }
     const r = await runOnce({

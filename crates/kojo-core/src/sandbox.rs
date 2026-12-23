@@ -10,7 +10,7 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io::{IsTerminal, Write};
+use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -397,14 +397,25 @@ fn marked(dir: &Path) -> bool {
     real(dir) && real(&dir.join(RUN_MARKER))
 }
 
-/// The pids and start times in the run's `<prefix><pid>` marker files.
+/// The pids and start times in the run's `<prefix><pid>` marker files. A step can write there, so
+/// a link or a pipe is skipped, and opening one never waits.
 fn saved(dir: &Path, prefix: &str) -> Vec<(u32, String)> {
     let entries = fs::read_dir(dir.join(RUN_MARKER)).into_iter().flatten();
     entries
         .filter_map(|e| {
             let e = e.ok()?;
             let pid = e.file_name().to_str()?.strip_prefix(prefix)?.parse();
-            Some((pid.ok()?, fs::read_to_string(e.path()).ok()?))
+            let mut open = fs::File::options();
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::custom_flags(
+                &mut open,
+                libc::O_NOFOLLOW | libc::O_NONBLOCK,
+            );
+            let file = open.read(true).open(e.path()).ok()?;
+            let regular = file.metadata().is_ok_and(|m| m.is_file());
+            let mut started = String::new();
+            file.take(256).read_to_string(&mut started).ok()?;
+            regular.then_some((pid.ok()?, started))
         })
         .collect()
 }
@@ -1100,6 +1111,19 @@ mod tests {
         assert_eq!(fs::read_to_string(&victim).unwrap(), "keep");
         s.teardown("r", Reason::PostMerge).unwrap();
         assert!(!s.root.join("r").exists() && victim.is_file());
+    }
+
+    /// A planted pipe would block a plain read for ever, and a link would read another file.
+    #[test]
+    fn pipes_and_links_among_the_records_are_skipped() {
+        let t = tempfile::tempdir().unwrap();
+        let s = sandbox(t.path(), policy());
+        let plant = "cd $KOJO_RUN_DIR/.kojo-run; mkfifo member-7 group-7; ln -s heartbeat member-8";
+        let step = format!("{plant}; sleep 9");
+        let step = s.exec("r", &sh(&step), Duration::from_secs(2)).unwrap();
+        assert!(step.timed_out);
+        assert!(saved(&s.root.join("r"), "member-").iter().all(|m| m.0 > 8));
+        s.teardown("r", Reason::StepComplete).unwrap();
     }
 
     #[test]

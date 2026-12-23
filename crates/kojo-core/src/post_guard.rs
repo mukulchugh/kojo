@@ -340,30 +340,36 @@ pub fn state_root() -> PathBuf {
     home.join(".local").join("state").join("kojo").join("guard")
 }
 
-/// The home folder in the OS user database, which no environment variable can move.
+/// This account's home in the OS user database, which no environment variable can move. Root can
+/// delete any user's files, so for root every account's home follows, sudo's caller included.
 #[cfg(unix)]
-pub fn account_home() -> Option<PathBuf> {
+pub fn account_homes(root: bool) -> Vec<PathBuf> {
     use std::os::unix::ffi::OsStrExt;
-    let mut buf = vec![0; 16 * 1024];
-    let mut found = std::ptr::null_mut();
-    // SAFETY: passwd is plain data that zeroes are valid for. getpwuid_r writes only to the three
-    // buffers, which outlive the call, and pw_dir points into buf when the entry was found.
-    let dir = unsafe {
-        let mut entry: libc::passwd = std::mem::zeroed();
-        let (uid, len) = (libc::getuid(), buf.len());
-        libc::getpwuid_r(uid, &mut entry, buf.as_mut_ptr(), len, &mut found);
-        if found.is_null() || entry.pw_dir.is_null() {
-            return None;
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one_at_a_time = LOCK.lock();
+    let mut homes = Vec::new();
+    // SAFETY: each entry is copied before the next call reuses its buffer, and only this
+    // function, under the lock, makes these calls.
+    unsafe {
+        let mut add = |entry: *const libc::passwd| {
+            if let Some(dir) = entry.as_ref().map(|e| e.pw_dir).filter(|d| !d.is_null()) {
+                let dir = std::ffi::CStr::from_ptr(dir).to_bytes();
+                homes.push(PathBuf::from(std::ffi::OsStr::from_bytes(dir)));
+            }
+            !entry.is_null()
+        };
+        add(libc::getpwuid(libc::getuid()));
+        if root {
+            // A directory service may answer for one user and not list them all.
+            let caller = std::env::var("SUDO_UID").ok().and_then(|u| u.parse().ok());
+            caller.map(|uid| add(libc::getpwuid(uid)));
+            libc::setpwent();
+            while add(libc::getpwent()) {}
+            libc::endpwent();
         }
-        std::ffi::CStr::from_ptr(entry.pw_dir)
-    };
-    let dir = PathBuf::from(std::ffi::OsStr::from_bytes(dir.to_bytes()));
-    Some(dir).filter(|d| d.is_absolute())
-}
-
-#[cfg(not(unix))]
-pub fn account_home() -> Option<PathBuf> {
-    None
+    }
+    homes.retain(|d| d.is_absolute());
+    homes
 }
 
 /// p is, holds or sits in a folder with guard state: the resolved one, or a default one the
@@ -373,12 +379,11 @@ pub fn overlaps_state(p: &Path) -> bool {
     let dir = |var: &str| std::env::var_os(var).filter(|d| !d.is_empty());
     let mut states = vec![state_root()];
     states.extend(dir("XDG_STATE_HOME").map(|d| PathBuf::from(d).join("kojo/guard")));
-    let homes = dir("HOME").map(PathBuf::from).into_iter();
-    states.extend(
-        homes
-            .chain(account_home())
-            .map(|d| d.join(".local/state/kojo")),
-    );
+    let mut homes: Vec<PathBuf> = dir("HOME").map(PathBuf::from).into_iter().collect();
+    // SAFETY: geteuid only reads.
+    #[cfg(unix)]
+    homes.extend(account_homes(unsafe { libc::geteuid() } == 0));
+    states.extend(homes.iter().map(|d| d.join(".local/state/kojo")));
     // Word by word, as the system reads it: .. after a link leaves the link's target, and ..
     // after a folder that does not exist yet still goes up.
     let real = |p: &Path| {

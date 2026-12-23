@@ -242,8 +242,9 @@ fn a_root_that_overlaps_the_guard_state_is_refused() {
         refused(&["gc", "--root", &dir]);
     }
     // HOME is moved here, but the account's own state folder stays off limits.
-    let account = kojo_core::post_guard::account_home().unwrap();
-    let state = account.join(".local/state/kojo/no-such-root");
+    let homes = kojo_core::post_guard::account_homes;
+    assert!(homes(true).len() > homes(false).len(), "root covers others");
+    let state = homes(false)[0].join(".local/state/kojo/no-such-root");
     refused(&["gc", "--root", &root(&state)]);
     assert!(!state.exists());
 

@@ -398,7 +398,9 @@ fn decide_inner(raw: &str, repo_root: Option<&Path>, tamper: Tamper) -> Decision
         .filter(|c| !c.trim().is_empty())
         .flat_map(|c| shell::parse(c))
         .collect();
-    if simple.iter().any(is_kojo_sandbox) && cmds.iter().any(|c| changes_home(c)) {
+    if simple.iter().any(is_kojo_sandbox)
+        && (cmds.iter().any(|c| changes_home(c)) || simple.iter().any(resets_home))
+    {
         v.add(Some((Permission::Ask, "HOME is changed next to kojo sandbox, and it moves the folders it uses. Run it without changing HOME.".into())));
     }
     if simple.iter().any(removes_guard_state_parent) {
@@ -2089,8 +2091,23 @@ fn runs_kojo_guard(c: &shell::SimpleCmd) -> bool {
     sub == Some(&"guard") && rest != ["guard", "--verify"]
 }
 
+/// The names in a command's words, also inside a quoted script.
+fn names(c: &shell::SimpleCmd) -> Vec<String> {
+    let text = c.argv.join(" ").replace(['\'', '"', '\\'], "");
+    let part = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_');
+    text.split(|c| !part(c)).map(str::to_string).collect()
+}
+
 fn is_kojo_sandbox(c: &shell::SimpleCmd) -> bool {
-    shell::is_kojo(c.name()) && c.argv.iter().any(|w| w == "sandbox")
+    let names = names(c);
+    let mut rest = names.iter().skip_while(|w| !shell::is_kojo(w));
+    rest.any(|w| w == "sandbox")
+}
+
+/// Runs a command without HOME, or as a user with another one.
+fn resets_home(c: &shell::SimpleCmd) -> bool {
+    const USERS: [&str; 6] = ["sudo", "doas", "su", "runuser", "pkexec", "setpriv"];
+    c.new_env || USERS.contains(&shell::tool(c.name()).as_str())
 }
 
 /// The text names HOME other than to read it as $HOME or ${HOME}: an assignment, or a word that
@@ -2112,12 +2129,9 @@ fn changes_home(cmd: &str) -> bool {
 
 /// A command line for parallel or sem that names kojo, in a word of its own or in a quoted one.
 fn parallel_names_kojo(c: &shell::SimpleCmd) -> bool {
-    let runs = matches!(c.name(), "parallel" | "sem") || c.name().starts_with("env_parallel");
-    let word = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_');
-    runs && c.argv[1..]
-        .iter()
-        .flat_map(|w| w.split(|c| !word(c)))
-        .any(shell::is_kojo)
+    let tool = shell::tool(c.name());
+    let runs = matches!(tool.as_str(), "parallel" | "sem") || tool.starts_with("env_parallel");
+    runs && names(c).iter().any(|w| shell::is_kojo(w))
 }
 
 /// kojo sandbox creates, fills and deletes the folder that --root and --run name, and exec and
@@ -2125,8 +2139,12 @@ fn parallel_names_kojo(c: &shell::SimpleCmd) -> bool {
 fn kojo_sandbox_problems(c: &shell::SimpleCmd, paths: &Paths) -> Vec<(Permission, String)> {
     let mut out = Vec::new();
     let is_kojo = shell::is_kojo(c.name());
-    if (is_kojo && c.fed) || parallel_names_kojo(c) {
-        out.push((Permission::Ask, "kojo gets words from xargs, parallel or find when it runs, so the guard cannot see the command. Write each kojo command out.".into()));
+    // Fed words can also be the kojo in front of a guard or sandbox that the text shows.
+    let kojo_word =
+        |w: &String| w == "guard" || w == "sandbox" || shell::is_kojo(shell::basename(w));
+    let fed = c.fed && c.argv.iter().any(kojo_word);
+    if fed || c.name().contains("{}") || parallel_names_kojo(c) {
+        out.push((Permission::Ask, "xargs, parallel or find adds words when this runs, so the guard cannot see the command, which can be kojo. Write each command out.".into()));
     }
     if !is_kojo {
         return out;
@@ -3948,7 +3966,7 @@ fn structured(cmd: &str, paths: &Paths, v: &mut Verdicts) {
             )));
         }
         let fed_by_xargs = std::mem::take(&mut after_xargs);
-        if name == "xargs" && c.argv.len() == 1 {
+        if shell::tool(&name) == "xargs" && c.argv.len() == 1 {
             after_xargs = true;
         }
         if c.argv.is_empty() {
@@ -5565,35 +5583,18 @@ mod tests {
     /// KJO-52: xargs, parallel and find add words when they run, so the command is not visible.
     #[test]
     fn kojo_fed_by_xargs_or_parallel_is_never_allowed() {
-        let xargs = [
-            "cat f | xargs",
-            "xargs -a f",
-            "cat f | /usr/bin/xargs",
-            "cat f | xargs -0",
-            "cat f | xargs -d ,",
-            "cat f | xargs -d '\\n' -n 9",
-            "cat f | xargs -I{}",
-            "cat f | xargs -0I %",
-            "cat f | xargs --max-args 9",
-            "cat f | xargs env A=1",
-            "cat f | env xargs",
-            "cat f | parallel",
-            "parallel -a f -j 4",
-            "cat f | sem --fg",
-        ];
-        for x in xargs {
+        let xargs = "cat f | xargs;xargs -a f;cat f | /usr/bin/xargs;cat f | xargs -0;\
+            cat f | xargs -d ,;cat f | xargs -d '\\n' -n 9;cat f | xargs -I{};\
+            cat f | xargs -0I %;cat f | xargs --max-args 9;cat f | xargs env A=1;\
+            cat f | env xargs;cat f | parallel;parallel -a f -j 4;cat f | sem --fg;\
+            cat f | XARGS -n 9;cat f | xargs.exe;cat f | PARALLEL;cat f | Sem.EXE";
+        for x in xargs.split(';') {
             for k in ["kojo", "KOJO.EXE", "/usr/local/bin/kojo"] {
-                for rest in [
-                    "",
-                    " sandbox",
-                    " sandbox exec --run r --",
-                    " sandbox start --run r --",
-                    " sandbox exec --run r -- sh -c",
-                    " sandbox exec --run r -- bash",
-                    " sandbox exec --run r -- env",
-                    " sandbox exec --run r -- timeout 5",
-                    " sandbox exec --run r -- %",
-                ] {
+                let runs = "; sandbox; sandbox exec --run r --; sandbox start --run r --\
+                    ; sandbox exec --run r -- sh -c; sandbox exec --run r -- bash\
+                    ; sandbox exec --run r -- env; sandbox exec --run r -- timeout 5\
+                    ; sandbox exec --run r -- %";
+                for rest in runs.split(';') {
                     let c = format!("{x} {k}{rest}");
                     assert_ne!(permission(&c), Permission::Allow, "{c}");
                 }
@@ -5604,11 +5605,18 @@ mod tests {
             "parallel ::: 'cd x;kojo sandbox gc'",
             "xargs -I{} sh -c 'kojo sandbox exec --run r -- {}'",
             "find . -exec kojo sandbox exec --run r -- {} \\;",
+            "FIND . -exec kojo sandbox exec --run r -- {} \\;",
+            "find . -maxdepth 1 -name kojo -exec '{}' guard reset --all ';'",
+            "find . -maxdepth 1 -name kojo -exec {} guard reset --all \\;",
+            "find . -name kojo -execdir ./{} sandbox gc \\;",
+            "find . -name kojo -ok env {} guard reset \\;",
+            "find . -name kojo -okdir sh -c '{} guard reset' \\;",
+            "ls | xargs -I% % guard reset",
         ] {
             assert_ne!(permission(c), Permission::Allow, "{c}");
         }
         for c in [
-            "git ls-files | xargs grep -n kojo",
+            "git ls-files | xargs grep -n kojo_home",
             "find . -name SKILL.md -exec kojo lint {} \\;",
             "parallel cargo test ::: a b",
             "kojo sandbox exec --run r -- xargs -a f echo",
@@ -5622,30 +5630,28 @@ mod tests {
     #[test]
     fn a_changed_home_next_to_kojo_sandbox_is_never_allowed() {
         let gc = "kojo sandbox gc --root ~/x/.local/state";
-        for c in [
-            format!("HOME=/h {gc}"),
-            format!("env HOME=/h {gc}"),
-            format!("HOME=/h sh -c '{gc}'"),
-            format!("HOME=/h eval '{gc}'"),
-            format!("env HOME=/h bash -c '{gc}'"),
-            format!("for HOME in /h; do {gc}; done"),
-            format!("read HOME <<< /h; {gc}"),
-            format!("printf -v HOME /h; {gc}"),
-            format!("printf -vHOME /h; {gc}"),
-            format!("read -r 'HO'ME < f; {gc}"),
-            format!("HOME+=/h; {gc}"),
-            format!("export HOME=/h; {gc}"),
-            format!("unset HOME; {gc}"),
-            format!("env -u HOME {gc}"),
-            format!("declare -n x=HOME; x=/h; {gc}"),
-            format!(": ${{HOME:=/h}}; {gc}"),
-        ] {
+        let sets = "HOME=/h GC|env HOME=/h GC|HOME=/h sh -c 'GC'|HOME=/h eval 'GC'|\
+            env HOME=/h bash -c 'GC'|for HOME in /h; do GC; done|read HOME <<< /h; GC|\
+            printf -v HOME /h; GC|printf -vHOME /h; GC|read -r 'HO'ME < f; GC|HOME+=/h; GC|\
+            export HOME=/h; GC|unset HOME; GC|env -u HOME GC|declare -n x=HOME; x=/h; GC|\
+            : ${HOME:=/h}; GC";
+        for c in sets.split('|').map(|c| c.replace("GC", gc)) {
             assert_ne!(permission(&c), Permission::Allow, "{c}");
+        }
+        let wraps = "env -i;env -;env --ignore-environment;env -iu X;env -u X -i A=1;\
+            env -S '-i A=1';exec -c;exec -cl;sudo;sudo -nu root;doas;runuser -u root --;\
+            pkexec;su -c";
+        for wrap in wraps.split(';') {
+            for c in [format!("{wrap} {gc}"), format!("{wrap} bash -c '{gc}'")] {
+                assert_ne!(permission(&c), Permission::Allow, "{c}");
+            }
         }
         for c in [
             "ls $HOME \"${HOME}/x\"; kojo sandbox gc --root /tmp/s",
             "XDG_HOME=/h HOME_DIR=/h kojo sandbox gc",
             "HOME=/h ls",
+            "env -i ls",
+            "env -u X A=1 kojo sandbox gc",
         ] {
             assert_eq!(permission(c), Permission::Allow, "{c}");
         }

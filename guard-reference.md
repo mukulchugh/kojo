@@ -324,4 +324,12 @@ These are the detailed notes for each review round. A later round can replace an
 - **Step denies drop such a boundary.** When a flagged commit sits at or below the suggested boundary, the step-deny flags leave `--accept-through` out (and never carry the flagged sha), so pasting them refuses and lists the commit first.
 - **Lows.** The no-start `--accept-through` refusal and the "differs from the reviewed base" refusal list a flagged staging tip in full before naming it, and the latter puts no flag in the deny for it.
 
+### Round 47
+
+- **Sandbox steps in any spelling (KJO-52).** `KOJO` and `kojo.exe` are read as `kojo`, so the command after `kojo sandbox exec|start ... --` is checked, and `guard` and `init` rules apply.
+- **Computed words ask.** A variable, substitution, glob or brace list in kojo's subcommand, or anywhere before `--` in `kojo sandbox`, asks. So does `exec` or `start` without a plain `--`. The wrapped command is still checked and can deny.
+- **Sandbox roots stay off guard state.** `--root` that is, holds or sits in the guard's state folder is denied here and refused by `kojo sandbox` itself, links and letter case included. A protected path follows the write rules. A relative `--root` asks. The state folder in the account's own home (the OS user database) is covered too, whatever `HOME` says. For root, so is the one in every account's home.
+- **Changing `HOME` next to `kojo sandbox` asks.** That covers an assignment, `env`, `for`, `read`, `printf -v`, `unset` and the like, also in front of `sh -c` or `eval`. So do `env -i`, `exec -c` and a user switch (`sudo`, `doas`, `su`, `runuser`, `pkexec`). Reading `$HOME` is fine.
+- **Words added at run time ask.** `xargs` or `parallel` in front of any `kojo` command asks, since it can add the whole command after `--`. So does any command they feed that has the word `kojo`, `guard` or `sandbox`, and `find -exec` with `{}` as the command or after the `--`. Feeder names match in any letter case and with `.exe`.
+
 </details>

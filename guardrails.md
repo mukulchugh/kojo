@@ -267,13 +267,16 @@ kojo sandbox gc                                       # idle and over-budget fol
 ```
 
 - Clone and build inside the folder `open` prints. Steps also get it as `KOJO_RUN_DIR`, and `TMPDIR` points inside it.
+- `--root` must not be, hold or sit in the guard's state folder. `kojo sandbox` refuses it, and so does the guard.
+- In an agent step, write the words before `--` out in full, with an absolute `--root`. The guard asks the owner about a variable there (`--run "$ID"`).
 - A run is idle after `idleTtlMinutes` with no `open`, `start` or `exec`. A running `exec` counts as activity.
 - `exec` stops what its step leaves. A step over `--timeout-seconds` stops every process of the run.
 - A teardown with `step-failed` keeps the folder, without temp files, until `maxScratchDirs`, the disk budget or the idle TTL removes it.
 - `gc` runs only when called. Schedule it to catch runs that never reached teardown.
 - `gc` exits 1 and names each folder it could not delete, after collecting the rest.
-- Only Linux finds a process that left its group (`setsid`), or one whose `start` command has exited. Elsewhere, keep servers in the foreground of `start`.
-- A process that leaves its group and also clears its environment is not found. Use a VM or container for untrusted code.
+- Each `open`, `start` and running `exec` records the run's live processes, so teardown also stops one whose `start` command has exited. `start` watches a new server for half a second.
+- Outside Linux, a process that starts after the last record and outlives its `start` command is not found. Neither is one that leaves its group (`setsid`). Keep servers in the foreground of `start`.
+- On Linux too, a process that clears its environment is not found if it leaves its group, or if it starts after the last record and its `start` command exits. Use a VM or container for untrusted code.
 
 ## Not verified
 

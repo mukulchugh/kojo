@@ -27,6 +27,10 @@ pub struct SimpleCmd {
     pub assigns: Vec<String>,
     pub argv: Vec<String>,
     pub redirects: Vec<Redirect>,
+    /// xargs or find adds words the text does not show, up to a whole command.
+    pub fed: bool,
+    /// env -i or exec -c: what it runs starts without HOME.
+    pub new_env: bool,
 }
 
 impl SimpleCmd {
@@ -45,6 +49,24 @@ impl SimpleCmd {
 /// Last path component of a word (so /usr/bin/gh is gh).
 pub fn basename(w: &str) -> &str {
     w.rsplit('/').next().unwrap_or(w)
+}
+
+/// A basename that runs the kojo binary: any letter case (case-insensitive filesystems), with or
+/// without .exe.
+pub fn is_kojo(name: &str) -> bool {
+    name.eq_ignore_ascii_case("kojo") || name.eq_ignore_ascii_case("kojo.exe")
+}
+
+/// The tool a command word runs, in any letter case and with or without .exe.
+pub fn tool(w: &str) -> String {
+    let name = basename(w).to_ascii_lowercase();
+    name.trim_end_matches(".exe").to_string()
+}
+
+/// A word the shell builds at run time: a variable, a substitution, a glob or a brace list. It
+/// can become any word, or several.
+pub fn is_computed(w: &str) -> bool {
+    w.contains(['$', '`', '*', '?', '[', '{'])
 }
 
 /// Deepest nesting the splitter follows. Deeper input becomes a "<too-deep>" command.
@@ -407,17 +429,22 @@ fn is_assign(w: &str) -> bool {
 
 /// Number of words after a wrapper's name that belong to the wrapper (flags and values).
 fn wrapper_skip(name: &str, rest: &[String]) -> Option<usize> {
-    if name == "kojo" {
+    if is_kojo(name) {
         // kojo sandbox exec|start <flags> -- <command>: the command after -- is what runs.
-        let runs = matches!(rest, [s, v, ..] if s == "sandbox" && (v == "exec" || v == "start"));
-        return runs
-            .then(|| rest.iter().position(|w| w == "--"))
-            .flatten()
-            .map(|i| i + 1);
+        // A computed subcommand or verb can be exec or start, so it is unwrapped too.
+        let is = |w: &String, names: &[&str]| is_computed(w) || names.contains(&w.as_str());
+        let end = rest.iter().position(|w| w == "--")?;
+        let runs = match &rest[..end] {
+            [s] => is_computed(s),
+            [s, v, ..] => is(s, &["sandbox"]) && (is_computed(s) || is(v, &["exec", "start"])),
+            [] => false,
+        };
+        return runs.then_some(end + 1);
     }
     let takes_value: &[&str] = match name {
         "sudo" | "doas" => &["-u", "-g", "-C", "-h", "-p", "-U", "-r", "-t", "-D", "-R"],
-        "env" => &["-u", "-C", "--unset", "--chdir"],
+        "env" => &["-u", "-C", "-P", "-a", "--unset", "--chdir", "--argv0"],
+        "pkexec" => &["--user"],
         "nice" => &["-n", "--adjustment"],
         "timeout" => &["-s", "-k", "--signal", "--kill-after"],
         "xargs" => &[
@@ -429,8 +456,15 @@ fn wrapper_skip(name: &str, rest: &[String]) -> Option<usize> {
             "-E",
             "-s",
             "-a",
+            "-J",
+            "-R",
+            "-S",
             "--arg-file",
             "--delimiter",
+            "--max-args",
+            "--max-chars",
+            "--max-procs",
+            "--process-slot-var",
         ],
         "stdbuf" => &["-i", "-o", "-e"],
         "ionice" => &["-c", "-n", "-p"],
@@ -451,10 +485,17 @@ fn wrapper_skip(name: &str, rest: &[String]) -> Option<usize> {
             i += 1;
             break;
         }
-        if !w.starts_with('-') || w == "-" {
+        if !w.starts_with('-') || (w == "-" && name != "env") {
             break;
         }
-        if takes_value.contains(&w.as_str()) {
+        // xargs -0I {} is -0 -I {}: the first letter that takes a value ends the bundle.
+        let bundle = || {
+            let glued = |l| name == "xargs" && matches!(l, 'i' | 'e' | 'l');
+            let value = |l| takes_value.contains(&format!("-{l}").as_str());
+            let at = w[1..].find(|l| glued(l) || value(l));
+            at.is_some_and(|at| at + 2 == w.len()) && !w.ends_with(glued)
+        };
+        if takes_value.contains(&w.as_str()) || (!w.starts_with("--") && bundle()) {
             i += 2;
         } else {
             i += 1;
@@ -466,7 +507,14 @@ fn wrapper_skip(name: &str, rest: &[String]) -> Option<usize> {
     Some(i)
 }
 
+/// A flag word of one dash with this letter in it.
+fn short(w: &str, letter: char) -> bool {
+    w.starts_with('-') && !w.starts_with("--") && w.contains(letter)
+}
+
 fn expand(mut c: SimpleCmd, depth: usize, out: &mut Vec<SimpleCmd>) {
+    // Everything pushed from here on gets words at run time.
+    let mut fed_from = c.fed.then_some(out.len());
     loop {
         while c.argv.first().is_some_and(|w| is_assign(w)) {
             let w = c.argv.remove(0);
@@ -475,28 +523,39 @@ fn expand(mut c: SimpleCmd, depth: usize, out: &mut Vec<SimpleCmd>) {
         let Some(first) = c.argv.first().cloned() else {
             break;
         };
-        let name = basename(&first).to_string();
+        let name = tool(&first);
         if RESERVED.contains(&name.as_str()) {
             c.argv.remove(0);
             continue;
         }
         if name == "env" {
             for (pos, w) in c.argv.iter().enumerate() {
-                let s = if w == "-S" || w == "--split-string" {
+                let s = if w == "--split-string" {
                     c.argv.get(pos + 1).cloned()
                 } else if let Some(v) = w.strip_prefix("--split-string=") {
                     Some(v.to_string())
-                } else if w.starts_with("-S") && w.len() > 2 {
-                    Some(w[2..].to_string())
+                } else if let Some((_, v)) = w.split_once('S').filter(|_| short(w, 'S')) {
+                    // -iS 'words' too: a bundle that ends in S.
+                    let next = || c.argv.get(pos + 1).cloned();
+                    Some(v.to_string()).filter(|v| !v.is_empty()).or_else(next)
                 } else {
                     None
                 };
                 if let Some(s) = s {
-                    parse_into(&s, depth + 1, out);
+                    // The string can start with env's own flags.
+                    parse_into(&format!("env {s}"), depth + 1, out);
                 }
             }
         }
+        if name == "xargs" {
+            fed_from.get_or_insert(out.len());
+        }
         if let Some(n) = wrapper_skip(&name, &c.argv[1..]) {
+            let new_env = c.argv[1..].iter().take(n).any(|w| match name.as_str() {
+                "env" => w == "-" || w.starts_with("--i") || short(w, 'i'),
+                "exec" => short(w, 'c'),
+                _ => false,
+            });
             if name == "env" {
                 // env NAME=value cmd: the assignments belong to cmd.
                 let moved: Vec<String> = c.argv[1..=n.min(c.argv.len() - 1)]
@@ -507,6 +566,10 @@ fn expand(mut c: SimpleCmd, depth: usize, out: &mut Vec<SimpleCmd>) {
                 c.assigns.extend(moved);
             }
             let mut stub = vec![first.clone()];
+            if is_kojo(&name) {
+                // The guard checks kojo's own words (--root, --run) on the stub.
+                stub.extend_from_slice(&c.argv[1..=n.min(c.argv.len() - 1)]);
+            }
             if name == "env" {
                 // Round 29 (N109): env -C <dir> is kept on the stub, so a check can follow it.
                 let words = &c.argv[1..=n.min(c.argv.len() - 1)];
@@ -524,14 +587,15 @@ fn expand(mut c: SimpleCmd, depth: usize, out: &mut Vec<SimpleCmd>) {
             out.push(SimpleCmd {
                 assigns: c.assigns.clone(),
                 argv: stub,
-                redirects: Vec::new(),
+                new_env,
+                ..SimpleCmd::default()
             });
             c.argv.drain(..=n.min(c.argv.len() - 1));
             continue;
         }
         break;
     }
-    let name = c.name().to_string();
+    let name = tool(c.name());
     if SHELLS.contains(&name.as_str()) {
         let mut it = c.argv.iter().skip(1);
         while let Some(w) = it.next() {
@@ -549,6 +613,9 @@ fn expand(mut c: SimpleCmd, depth: usize, out: &mut Vec<SimpleCmd>) {
     }
     if !c.argv.is_empty() || !c.redirects.is_empty() || !c.assigns.is_empty() {
         out.push(c);
+    }
+    for inner in fed_from.map_or(&mut [][..], |from| &mut out[from..]) {
+        inner.fed = true;
     }
 }
 
@@ -646,7 +713,7 @@ pub fn has_brace_expansion(cmd: &str) -> bool {
 /// --exec, git bisect run and git submodule foreach. Each is checked like a top-level command.
 fn nested_commands(c: &SimpleCmd, depth: usize, out: &mut Vec<SimpleCmd>) {
     let rest: &[String] = c.argv.get(1..).unwrap_or(&[]);
-    match c.name() {
+    match tool(c.name()).as_str() {
         "ssh" => {
             let takes = [
                 "-p", "-i", "-l", "-o", "-F", "-J", "-L", "-R", "-D", "-b", "-c", "-e", "-m", "-O",
@@ -679,6 +746,12 @@ fn nested_commands(c: &SimpleCmd, depth: usize, out: &mut Vec<SimpleCmd>) {
                         out.push(marker("<too-deep>"));
                     } else if !words.is_empty() {
                         let inner = SimpleCmd {
+                            // {} is the command itself, or the one kojo sandbox runs after --.
+                            fed: words[0].contains("{}")
+                                || words
+                                    .iter()
+                                    .skip_while(|w| *w != "--")
+                                    .any(|w| w.contains("{}")),
                             argv: words,
                             ..SimpleCmd::default()
                         };

@@ -317,6 +317,7 @@ version = "2.2.0"
 dependencies = [
  "chrono",
  "hex",
+ "libc",
  "regex",
  "serde",
  "serde_json",

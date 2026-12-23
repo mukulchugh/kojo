@@ -398,6 +398,11 @@ fn decide_inner(raw: &str, repo_root: Option<&Path>, tamper: Tamper) -> Decision
         .filter(|c| !c.trim().is_empty())
         .flat_map(|c| shell::parse(c))
         .collect();
+    if simple.iter().any(is_kojo_sandbox)
+        && (cmds.iter().any(|c| changes_home(c)) || simple.iter().any(resets_home))
+    {
+        v.add(Some((Permission::Ask, "HOME is changed next to kojo sandbox, and it moves the folders it uses. Run it without changing HOME.".into())));
+    }
     if simple.iter().any(removes_guard_state_parent) {
         v.add(Some((Permission::Deny, "the command deletes, moves or changes a folder that holds the guard's state dir. Only the guard touches it.".into())));
     }
@@ -2078,13 +2083,125 @@ fn wget_recursive(c: &shell::SimpleCmd) -> bool {
 
 /// kojo guard (any flags except a lone --verify), by any path to the binary.
 fn runs_kojo_guard(c: &shell::SimpleCmd) -> bool {
-    let name = c.name().trim_end_matches(".exe");
-    if name != "kojo" {
+    if !shell::is_kojo(c.name()) {
         return false;
     }
     let rest: Vec<&str> = c.argv.iter().skip(1).map(String::as_str).collect();
     let sub = rest.iter().find(|w| !w.starts_with('-'));
     sub == Some(&"guard") && rest != ["guard", "--verify"]
+}
+
+/// The names in a command's words, also inside a quoted script.
+fn names(c: &shell::SimpleCmd) -> Vec<String> {
+    let text = c.argv.join(" ").replace(['\'', '"', '\\'], "");
+    let part = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_');
+    text.split(|c| !part(c)).map(str::to_string).collect()
+}
+
+fn is_kojo_sandbox(c: &shell::SimpleCmd) -> bool {
+    let names = names(c);
+    let mut rest = names.iter().skip_while(|w| !shell::is_kojo(w));
+    rest.any(|w| w == "sandbox")
+}
+
+/// Runs a command without HOME, or as a user with another one.
+fn resets_home(c: &shell::SimpleCmd) -> bool {
+    const USERS: [&str; 6] = ["sudo", "doas", "su", "runuser", "pkexec", "setpriv"];
+    c.new_env || USERS.contains(&shell::tool(c.name()).as_str())
+}
+
+/// The text names HOME other than to read it as $HOME or ${HOME}: an assignment, or a word that
+/// for, read, printf -v, unset, env -u and the like take as a variable. Read as text, since a
+/// script passed to sh -c or eval inherits the change.
+fn changes_home(cmd: &str) -> bool {
+    let text = cmd.replace("\\\n", "").replace(['\'', '"', '\\'], "");
+    let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    text.match_indices("HOME").any(|(at, word)| {
+        let (before, after) = (&text[..at], &text[at + word.len()..]);
+        // The letters of -uHOME and -vHOME are a flag.
+        let name = before.trim_end_matches(ident);
+        let whole = name.len() == before.len() || name.ends_with('-');
+        let set = after.starts_with('=') || after.starts_with(":=");
+        let read = before.ends_with('$') || (before.ends_with("${") && !set);
+        whole && !after.starts_with(ident) && !read
+    })
+}
+
+/// A command line for parallel or sem that names kojo, in a word of its own or in a quoted one.
+fn parallel_names_kojo(c: &shell::SimpleCmd) -> bool {
+    let tool = shell::tool(c.name());
+    let runs = matches!(tool.as_str(), "parallel" | "sem") || tool.starts_with("env_parallel");
+    runs && names(c)
+        .iter()
+        .any(|w| w == "guard" || w == "sandbox" || shell::is_kojo(w))
+}
+
+/// kojo sandbox creates, fills and deletes the folder that --root and --run name, and exec and
+/// start run the words after --. The words before -- must show which folder and which command.
+fn kojo_sandbox_problems(c: &shell::SimpleCmd, paths: &Paths) -> Vec<(Permission, String)> {
+    let mut out = Vec::new();
+    let is_kojo = shell::is_kojo(c.name());
+    // Fed words can also be the kojo in front of a guard or sandbox that the text shows.
+    let kojo_word =
+        |w: &String| w == "guard" || w == "sandbox" || shell::is_kojo(shell::basename(w));
+    let fed = c.fed && c.argv.iter().any(kojo_word);
+    if fed || c.name().contains("{}") || parallel_names_kojo(c) {
+        out.push((Permission::Ask, "xargs, parallel or find adds words when this runs, so the guard cannot see the command, which can be kojo. Write each command out.".into()));
+    }
+    if !is_kojo {
+        return out;
+    }
+    let end = c.argv.iter().position(|w| w == "--");
+    let words = &c.argv[1..end.unwrap_or(c.argv.len())];
+    let sub = words.iter().position(|w| !w.starts_with('-'));
+    let head = &words[..sub.map_or(words.len(), |i| i + 1)];
+    let sandbox = sub.is_some_and(|i| words[i] == "sandbox");
+    let seen = if sandbox { words } else { head };
+    let computed = seen.iter().find(|w| shell::is_computed(w));
+    if let Some(w) = computed {
+        out.push((Permission::Ask, format!("kojo with a computed word ({w}), so the guard cannot see what runs or which folder it deletes. Write it out.")));
+    }
+    if !sandbox && computed.is_none() {
+        return out;
+    }
+    let runs = words.iter().any(|w| w == "exec" || w == "start");
+    let help = words.iter().any(|w| w == "--help" || w == "-h");
+    if runs && end.is_none() && !help {
+        out.push((Permission::Ask, "kojo sandbox exec or start without a plain --, so the guard cannot see the command it runs. Write -- before it.".into()));
+    }
+    let values = |flag: &str| -> Vec<String> {
+        let joined = format!("{flag}=");
+        let next = |i: usize| words.get(i + 1).cloned();
+        let value = |(i, w): (usize, &String)| match w.strip_prefix(&joined) {
+            Some(v) => Some(v.to_string()),
+            None => (w == flag).then(|| next(i)).flatten(),
+        };
+        words.iter().enumerate().filter_map(value).collect()
+    };
+    for root in values("--root") {
+        let dir = PathBuf::from(expand_home(&root));
+        if !dir.is_absolute() {
+            out.push((Permission::Ask, format!("kojo sandbox --root {root} is not an absolute path, so the guard cannot tell which folder it uses. Give the full path.")));
+        }
+        if crate::post_guard::overlaps_state(&dir) {
+            out.push((Permission::Deny, format!("kojo sandbox --root {root} is, holds or sits in the guard's state dir. Only the guard touches it.")));
+        }
+        let runs = values("--run").into_iter().map(|run| dir.join(run));
+        for d in std::iter::once(dir.clone()).chain(runs) {
+            let rel = paths.resolve("", &d.to_string_lossy());
+            let hit = paths.classify(&rel, true);
+            out.extend(hit.map(|(p, why)| {
+                (
+                    p,
+                    format!(
+                        "kojo sandbox uses a protected path: {why} ({})",
+                        d.display()
+                    ),
+                )
+            }));
+        }
+    }
+    out
 }
 
 /// rm, mv, chmod and friends aimed at a folder that holds the state dir (rm -rf ~/.local/state).
@@ -2968,9 +3085,8 @@ fn round13_problems(simple: &[shell::SimpleCmd]) -> Vec<(Permission, String)> {
 
 /// kojo init that writes (not --dry-run or --json).
 fn runs_kojo_init(c: &shell::SimpleCmd) -> bool {
-    let name = c.name().trim_end_matches(".exe");
     let rest: Vec<&str> = c.argv.iter().skip(1).map(String::as_str).collect();
-    name == "kojo"
+    shell::is_kojo(c.name())
         && rest.iter().find(|w| !w.starts_with('-')) == Some(&"init")
         && !rest
             .iter()
@@ -3852,7 +3968,7 @@ fn structured(cmd: &str, paths: &Paths, v: &mut Verdicts) {
             )));
         }
         let fed_by_xargs = std::mem::take(&mut after_xargs);
-        if name == "xargs" && c.argv.len() == 1 {
+        if shell::tool(&name) == "xargs" && c.argv.len() == 1 {
             after_xargs = true;
         }
         if c.argv.is_empty() {
@@ -4193,6 +4309,9 @@ fn structured(cmd: &str, paths: &Paths, v: &mut Verdicts) {
         }
         if let Some(why) = computed_verb(&c) {
             v.add(Some((Permission::Ask, why)));
+        }
+        for problem in kojo_sandbox_problems(&c, paths) {
+            v.add(Some(problem));
         }
         if let Some(why) = shell::merge_problem(&c) {
             v.add(Some((
@@ -5389,6 +5508,188 @@ mod tests {
             permission("kojo sandbox exec --run r -- cargo test"),
             Permission::Allow
         );
+    }
+
+    /// KJO-52 (S1): a case-insensitive filesystem runs KOJO, and Windows runs kojo.exe, as kojo.
+    /// g\h keeps the raw text from naming gh, so only the unwrapped command can deny.
+    #[test]
+    fn the_kojo_binary_is_matched_in_any_case_and_with_exe() {
+        for bin in "kojo kojo.exe KOJO KOJO.EXE Kojo.Exe /usr/local/bin/KOJO.exe".split(' ') {
+            for args in [
+                r"sandbox exec --run g -- g\h pr merge 1",
+                r"sandbox start --run g -- g\h pr merge 1",
+                "sandbox start --run g -- kojo guard reset",
+                "sandbox exec --run g -- KOJO.EXE guard reset",
+                "guard reset",
+                "guard reset --repo .",
+            ] {
+                assert_eq!(permission(&format!("{bin} {args}")), Permission::Deny);
+            }
+            assert_eq!(permission(&format!("{bin} init")), Permission::Ask);
+            for args in ["sandbox exec --run g -- cargo test", "guard --verify"] {
+                assert_eq!(permission(&format!("{bin} {args}")), Permission::Allow);
+            }
+        }
+        // Only the exact name counts.
+        for c in ["kojo2 guard reset", "mykojo.exe guard reset"] {
+            assert_eq!(permission(c), Permission::Allow, "{c}");
+        }
+    }
+
+    /// KJO-52 (B1): a computed word before the wrapped command hides the verb or the --.
+    #[test]
+    fn a_computed_word_in_kojo_sandbox_is_never_allowed() {
+        for c in [
+            "V=exec; kojo sandbox $V --run r -- sh -c 'gh api -X PUT repos/o/r/pulls/1/merge'",
+            "D=--; kojo sandbox exec --run r $D sh -c 'gh api -X PUT repos/o/r/pulls/1/merge'",
+            "V=exec; kojo sandbox $V --run r -- rm -rf .github",
+            "V=exec; KOJO.EXE sandbox $V --run r -- true",
+            r#"X="r -- g\h pr merge 1"; kojo sandbox exec --run $X -- true"#,
+            "kojo sandbox $(echo exec) --run r -- true",
+            "kojo sandbox `echo exec` --run r -- true",
+            "kojo sandbox exe[c] --run r -- true",
+            "kojo sandbox {exec,--run=r} -- true",
+            "S=sandbox; kojo $S exec --run r -- true",
+            "V='sandbox exec --run r -- x'; kojo $V",
+            "V=guard; kojo $V reset",
+            "xargs -a f kojo sandbox exec --run r",
+        ] {
+            assert_ne!(permission(c), Permission::Allow, "{c}");
+        }
+        // The wrapped command is still read, so it denies as it would alone.
+        for c in [
+            r"V=exec; kojo sandbox $V --run r -- g\h pr merge 1",
+            r"S=sandbox; kojo $S exec --run r -- g\h pr merge 1",
+        ] {
+            assert_eq!(permission(c), Permission::Deny, "{c}");
+        }
+        for c in [
+            "kojo sandbox exec --run r -- cargo test $FILTER",
+            "kojo sandbox exec --help",
+            "kojo check ready --json",
+        ] {
+            assert_eq!(permission(c), Permission::Allow, "{c}");
+        }
+    }
+
+    /// KJO-52: xargs, parallel and find add words when they run, so the command is not visible.
+    #[test]
+    fn kojo_fed_by_xargs_or_parallel_is_never_allowed() {
+        let xargs = "cat f | xargs;xargs -a f;cat f | /usr/bin/xargs;cat f | xargs -0;\
+            cat f | xargs -d ,;cat f | xargs -d '\\n' -n 9;cat f | xargs -I{};\
+            cat f | xargs -0I %;cat f | xargs --max-args 9;cat f | xargs env A=1;\
+            cat f | env xargs;cat f | parallel;parallel -a f -j 4;cat f | sem --fg;\
+            cat f | XARGS -n 9;cat f | xargs.exe;cat f | PARALLEL;cat f | Sem.EXE";
+        for x in xargs.split(';') {
+            for k in ["kojo", "KOJO.EXE", "/usr/local/bin/kojo"] {
+                let runs = "; sandbox; sandbox exec --run r --; sandbox start --run r --\
+                    ; sandbox exec --run r -- sh -c; sandbox exec --run r -- bash\
+                    ; sandbox exec --run r -- env; sandbox exec --run r -- timeout 5\
+                    ; sandbox exec --run r -- %";
+                for rest in runs.split(';') {
+                    let c = format!("{x} {k}{rest}");
+                    assert_ne!(permission(&c), Permission::Allow, "{c}");
+                }
+            }
+        }
+        let extra = "parallel 'kojo sandbox exec --run r -- {}' ::: 'true'~\
+            parallel ::: 'cd x;kojo sandbox gc'~echo kojo | parallel {} sandbox gc~\
+            echo kojo | sem {} sandbox gc~parallel --tty -a names {} guard reset --all~\
+            xargs -I{} sh -c 'kojo sandbox exec --run r -- {}'~\
+            find . -exec kojo sandbox exec --run r -- {} \\;~\
+            FIND . -exec kojo sandbox exec --run r -- {} \\;~\
+            find . -maxdepth 1 -name kojo -exec '{}' guard reset --all ';'~\
+            find . -maxdepth 1 -name kojo -exec {} guard reset --all \\;~\
+            find . -name kojo -execdir ./{} sandbox gc \\;~\
+            find . -name kojo -ok env {} guard reset \\;~\
+            find . -name kojo -okdir sh -c '{} guard reset' \\;~\
+            ls | xargs -I% % guard reset";
+        for c in extra.split('~') {
+            assert_ne!(permission(c), Permission::Allow, "{c}");
+        }
+        for c in [
+            "git ls-files | xargs grep -n kojo_home",
+            "find . -name SKILL.md -exec kojo lint {} \\;",
+            "parallel cargo test ::: a b",
+            "kojo sandbox exec --run r -- xargs -a f echo",
+            "ls | xargs -n 1 echo; kojo sandbox exec --run r -- cargo test",
+        ] {
+            assert_eq!(permission(c), Permission::Allow, "{c}");
+        }
+    }
+
+    /// KJO-52: with HOME changed, ~ and $HOME name another folder than the guard checked.
+    #[test]
+    fn a_changed_home_next_to_kojo_sandbox_is_never_allowed() {
+        let gc = "kojo sandbox gc --root ~/x/.local/state";
+        let sets = "HOME=/h GC|env HOME=/h GC|HOME=/h sh -c 'GC'|HOME=/h eval 'GC'|\
+            env HOME=/h bash -c 'GC'|for HOME in /h; do GC; done|read HOME <<< /h; GC|\
+            printf -v HOME /h; GC|printf -vHOME /h; GC|read -r 'HO'ME < f; GC|HOME+=/h; GC|\
+            export HOME=/h; GC|unset HOME; GC|env -u HOME GC|declare -n x=HOME; x=/h; GC|\
+            : ${HOME:=/h}; GC";
+        for c in sets.split('|').map(|c| c.replace("GC", gc)) {
+            assert_ne!(permission(&c), Permission::Allow, "{c}");
+        }
+        let wraps = "env -i;env -;env --ignore-environment;env -iu X;env -u X -i A=1;\
+            env -S '-i A=1';exec -c;exec -cl;sudo;sudo -nu root;doas;runuser -u root --;\
+            pkexec;su -c";
+        for wrap in wraps.split(';') {
+            for c in [format!("{wrap} {gc}"), format!("{wrap} bash -c '{gc}'")] {
+                assert_ne!(permission(&c), Permission::Allow, "{c}");
+            }
+        }
+        for c in [
+            "ls $HOME \"${HOME}/x\"; kojo sandbox gc --root /tmp/s",
+            "XDG_HOME=/h HOME_DIR=/h kojo sandbox gc",
+            "HOME=/h ls",
+            "env -i ls",
+            "env -u X A=1 kojo sandbox gc",
+        ] {
+            assert_eq!(permission(c), Permission::Allow, "{c}");
+        }
+    }
+
+    /// KJO-52 (B2): teardown and gc delete folders, so --root never reaches the guard's state.
+    #[test]
+    fn kojo_sandbox_never_reaches_the_guard_state_or_protected_paths() {
+        let home = std::env::var("HOME").unwrap();
+        let state = crate::post_guard::state_root();
+        let up = state.parent().unwrap().parent().unwrap().display();
+        for c in [
+            "kojo sandbox teardown --root ~/.local --run state --reason post-merge".to_string(),
+            "kojo sandbox teardown --root=$HOME/.local --run=state --reason post-merge".into(),
+            format!(
+                "KOJO.EXE sandbox teardown --reason post-merge --run state --root {home}/.local"
+            ),
+            format!("kojo sandbox teardown --root {up} --run kojo --reason post-merge"),
+            format!("kojo sandbox gc --root {up}"),
+            format!("kojo sandbox gc --root {}", state.display()),
+            format!("kojo sandbox gc --root {}/sub", state.display()),
+            format!("kojo sandbox gc --root {home}/x/../.local/state"),
+            "kojo sandbox gc --root ~/.LOCAL/state".into(),
+            "kojo sandbox gc --root /".into(),
+            "V=gc; kojo sandbox $V --root ~/.local/state".into(),
+            "kojo sandbox exec --root ~/.local/state --run r -- true".into(),
+            "sh -c 'kojo sandbox gc --root ~/.local/state'".into(),
+        ] {
+            assert_eq!(permission(&c), Permission::Deny, "{c}");
+        }
+        for c in [
+            "R=$PWD; kojo sandbox gc --root $R",
+            "kojo sandbox teardown --root /tmp/s --run $R --reason post-merge",
+            "cd ~ && kojo sandbox teardown --root .local --run state --reason post-merge",
+            "kojo sandbox gc --root ~root/.local",
+        ] {
+            assert_ne!(permission(c), Permission::Allow, "{c}");
+        }
+        for c in [
+            "kojo sandbox gc",
+            "kojo sandbox gc --root /tmp/scratch",
+            "kojo sandbox teardown --run KJO-1-critic --reason post-merge",
+            "kojo sandbox teardown --root ~/.cache/kojo/sandbox --run r --reason post-merge",
+        ] {
+            assert_eq!(permission(c), Permission::Allow, "{c}");
+        }
     }
 
     #[test]

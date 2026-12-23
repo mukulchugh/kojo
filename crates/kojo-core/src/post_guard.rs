@@ -340,6 +340,75 @@ pub fn state_root() -> PathBuf {
     home.join(".local").join("state").join("kojo").join("guard")
 }
 
+/// This account's home in the OS user database, which no environment variable can move. Root can
+/// delete any user's files, so for root every account's home follows, sudo's caller included.
+#[cfg(unix)]
+pub fn account_homes(root: bool) -> Vec<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one_at_a_time = LOCK.lock();
+    let mut homes = Vec::new();
+    // SAFETY: each entry is copied before the next call reuses its buffer, and only this
+    // function, under the lock, makes these calls.
+    unsafe {
+        let mut add = |entry: *const libc::passwd| {
+            if let Some(dir) = entry.as_ref().map(|e| e.pw_dir).filter(|d| !d.is_null()) {
+                let dir = std::ffi::CStr::from_ptr(dir).to_bytes();
+                homes.push(PathBuf::from(std::ffi::OsStr::from_bytes(dir)));
+            }
+            !entry.is_null()
+        };
+        add(libc::getpwuid(libc::getuid()));
+        if root {
+            // A directory service may answer for one user and not list them all.
+            let caller = std::env::var("SUDO_UID").ok().and_then(|u| u.parse().ok());
+            caller.map(|uid| add(libc::getpwuid(uid)));
+            libc::setpwent();
+            while add(libc::getpwent()) {}
+            libc::endpwent();
+        }
+    }
+    homes.retain(|d| d.is_absolute());
+    homes
+}
+
+/// p is, holds or sits in a folder with guard state: the resolved one, or a default one the
+/// environment moved it from, also when HOME itself was moved. Links are followed, and letter
+/// case is ignored.
+pub fn overlaps_state(p: &Path) -> bool {
+    let dir = |var: &str| std::env::var_os(var).filter(|d| !d.is_empty());
+    let mut states = vec![state_root()];
+    states.extend(dir("XDG_STATE_HOME").map(|d| PathBuf::from(d).join("kojo/guard")));
+    let mut homes: Vec<PathBuf> = dir("HOME").map(PathBuf::from).into_iter().collect();
+    // SAFETY: geteuid only reads.
+    #[cfg(unix)]
+    homes.extend(account_homes(unsafe { libc::geteuid() } == 0));
+    states.extend(homes.iter().map(|d| d.join(".local/state/kojo")));
+    // Word by word, as the system reads it: .. after a link leaves the link's target, and ..
+    // after a folder that does not exist yet still goes up.
+    let real = |p: &Path| {
+        let mut out = PathBuf::new();
+        for part in std::env::current_dir()
+            .unwrap_or_default()
+            .join(p)
+            .components()
+        {
+            if part == std::path::Component::ParentDir {
+                out.pop();
+            } else {
+                out.push(part);
+                out = std::fs::canonicalize(&out).unwrap_or(out);
+            }
+        }
+        PathBuf::from(out.to_string_lossy().to_lowercase())
+    };
+    let p = real(p);
+    states
+        .iter()
+        .map(|s| real(s))
+        .any(|s| s.starts_with(&p) || p.starts_with(&s))
+}
+
 fn mkdir_private(d: &Path) -> Result<(), String> {
     std::fs::create_dir_all(d).map_err(|e| format!("cannot create {}: {e}", d.display()))?;
     #[cfg(unix)]

@@ -77,11 +77,14 @@ fn access(profile: &Value) -> Option<Vec<(&str, &str)>> {
     }
 }
 
-/// A code-writing station (any run of it), or any profile with a `vcs` branch write.
-fn writes_code(cfg: &Value, profile: &str, access: &[(&str, &str)]) -> bool {
+/// A code-writing station (any run of it), or any profile with a `vcs` branch write or a
+/// `tracker` card write.
+fn writes_code_or_cards(cfg: &Value, profile: &str, access: &[(&str, &str)]) -> bool {
     CODE_STATIONS.contains(&profile.split('.').next().unwrap_or(profile))
         || access.iter().any(|(name, mode)| {
-            *mode == "branch_write" && slot_of(cfg, name).is_none_or(|s| s == "vcs")
+            let writes = |slot: &str| slot_of(cfg, name).is_none_or(|s| s == slot);
+            (*mode == "branch_write" && writes("vcs"))
+                || (*mode == "card_write" && writes("tracker"))
         })
 }
 
@@ -96,6 +99,29 @@ fn writes_outside(entry: Option<&Value>) -> bool {
 fn grant<'a>(access: &[(&str, &'a str)], name: &str, slot: &str) -> Option<&'a str> {
     let find = |key: &str| access.iter().find(|a| a.0 == key).map(|a| a.1);
     find(name).or_else(|| find(slot))
+}
+
+/// An egress allow entry that opens more than the hosts of one domain. The only wildcard that
+/// does not is a leading `*.` before a domain of two or more labels, as in `*.example.com`.
+fn opens_egress(entry: &str) -> bool {
+    let entry = entry.trim();
+    let address = entry.split_once("://").map_or(entry, |(_, rest)| rest);
+    let host = address.split(['/', ':']).next().unwrap_or(address);
+    let host = host.trim_end_matches('.');
+    let one_domain = |rest: &str| {
+        let labels: Vec<&str> = rest.split('.').collect();
+        labels.len() > 1 && labels.iter().all(|l| !l.is_empty() && !l.contains('*'))
+    };
+    // 0.0.0.0/0 and ::/0 are every address. A URL path that ends in /0 is not a range.
+    let every_address = address.strip_suffix("/0").is_some_and(|ip| {
+        ip.split('.').all(|n| n.parse::<u8>().is_ok())
+            || ip
+                .trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .is_ok()
+            || ip.parse::<std::net::SocketAddr>().is_ok()
+    });
+    every_address || (host.contains('*') && !host.strip_prefix("*.").is_some_and(one_domain))
 }
 
 /// One sandbox serves several repos.
@@ -124,7 +150,7 @@ pub fn bind_problem(cfg: &Value, profile: &str, connectors: &[String]) -> Option
         ));
     }
     let acc = entry.and_then(access).unwrap_or_default();
-    let mut writes = writes_code(cfg, profile, &acc) || writes_outside(entry);
+    let mut writes = writes_code_or_cards(cfg, profile, &acc) || writes_outside(entry);
     let mut held = Vec::new();
     for name in connectors {
         let what = shown(name);
@@ -140,8 +166,9 @@ pub fn bind_problem(cfg: &Value, profile: &str, connectors: &[String]) -> Option
             Some(_) => grant(&acc, name, slot),
             None => c.get("mode").and_then(Value::as_str),
         };
-        writes |=
-            writes_outside(connector) || (slot == "vcs" && !matches!(mode, Some("read" | "none")));
+        writes |= writes_outside(connector)
+            || (slot == "vcs" && !matches!(mode, Some("read" | "none")))
+            || (slot == "tracker" && mode == Some("card_write"));
         held.push((what, slot, mode));
     }
     let raw = held.iter().find(|h| RAW_SLOTS.contains(&h.1));
@@ -351,7 +378,7 @@ fn check_profile(cfg: &Value, key: &str, profile: &Value, errs: &mut Vec<Diag>) 
         let mode = slot_of(cfg, name).and_then(|slot| grant(&acc, name, slot));
         writes_outside(Some(c)) && mode.is_some_and(|m| m != "none")
     });
-    if !raw.is_empty() && (outside || writes_code(cfg, key, &acc)) {
+    if !raw.is_empty() && (outside || writes_code_or_cards(cfg, key, &acc)) {
         let names = raw.join(", ");
         errs.push(Diag::error(
             &path,
@@ -367,6 +394,19 @@ fn check_profile(cfg: &Value, key: &str, profile: &Value, errs: &mut Vec<Diag>) 
             format!("{path}.egress"),
             format!("open egress with private data ({names})"),
             format!("split the web run from the private run: {who} gets open egress or {names}, not both"),
+        ));
+    }
+    let allow = profile.pointer("/egress/allow").and_then(Value::as_array);
+    let mut allow = allow.into_iter().flatten().filter_map(Value::as_str);
+    if let Some(entry) = allow
+        .find(|e| opens_egress(e))
+        .filter(|_| !private.is_empty())
+    {
+        let (entry, names) = (shown(entry), private.join(", "));
+        errs.push(Diag::error(
+            format!("{path}.egress.allow"),
+            format!("\"{entry}\" opens egress with private data ({names})"),
+            format!("name the hosts {who} needs in {path}.egress.allow (*.example.com is fine)"),
         ));
     }
     !raw.is_empty()
@@ -463,6 +503,14 @@ mod tests {
                 json!({"access": {"observability": "read"}, "externalWrite": ["reply"]}),
             ),
             (
+                "watch",
+                json!({"access": {"chat": "read", "board": "card_write"}}),
+            ),
+            (
+                "inquiry",
+                json!({"access": {"email_readonly": "read", "tracker": "card_write"}}),
+            ),
+            (
                 "desk.send",
                 json!({"access": {"chat": "read", "board": "read"}}),
             ),
@@ -486,6 +534,7 @@ mod tests {
             json!({"sentinel": {"access": {"code": "read", "chat": "read"}, "externalWrite": []}}),
             json!({"maker": {"access": {"code": "branch_write", "chat": "none", "host": "read"}}}),
             json!({"desk": {"access": {"board": "card_write"}, "externalWrite": ["reply"]}}),
+            json!({"desk": {"access": {"board": "read", "chat": "read"}}}),
         ] {
             assert_eq!(paths(&config(allowed)), Vec::<String>::new());
         }
@@ -524,6 +573,55 @@ mod tests {
         for name in ["code", "board"] {
             assert!(errors(&run(name, "read", "open")).is_empty(), "{name}");
         }
+    }
+
+    #[test]
+    fn r4_a_wildcard_allow_list_is_open_egress() {
+        let run = |name: &str, egress: Value| {
+            errors(&config(
+                json!({"inquiry": {"access": {name: "read"}, "egress": egress}}),
+            ))
+        };
+        for host in [
+            "*",
+            "**",
+            "*.*",
+            ".*",
+            " * ",
+            "*.com",
+            "*.com.",
+            "*..com",
+            "*:443",
+            "https://*",
+            "https://*/v1",
+            "*://*/*",
+            "*example.com",
+            "api.*.com",
+            "0.0.0.0/0",
+            "::/0",
+            "[::]/0",
+            "https://0.0.0.0/0",
+        ] {
+            for egress in [
+                json!({"default": "deny", "allow": ["api.example.com", host]}),
+                json!({"allow": [host]}),
+            ] {
+                let errs = run("chat", egress);
+                assert_eq!(errs.len(), 1, "{host}: {errs:?}");
+                assert_eq!(errs[0].path, "$.stationProfiles.inquiry.egress.allow");
+            }
+            assert!(run("code", json!({"allow": [host]})).is_empty(), "{host}");
+        }
+        let named = json!([
+            "api.example.com",
+            "*.example.com",
+            "https://*.example.com:443/v1/*",
+            "https://example.com/*",
+            "10.0.0.0/8",
+            "https://api.example.com/v/0",
+            "api.example.com/0"
+        ]);
+        assert!(run("chat", json!({"default": "deny", "allow": named})).is_empty());
     }
 
     #[test]

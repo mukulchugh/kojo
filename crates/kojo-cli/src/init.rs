@@ -650,7 +650,7 @@ pub fn run(a: InitArgs) -> i32 {
             s.name(),
             proposed["adapters"][s.name()]["kind"]
                 .as_str()
-                .unwrap_or("?")
+                .unwrap_or(s.default_kind())
         ));
     }
     if let Some(n) = proposed["notes"].as_array() {

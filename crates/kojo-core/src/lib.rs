@@ -3,7 +3,7 @@
 //! Core owns the protocol (work items, specs, leases, verdicts, proofs, merge packets),
 //! the one repo config (`kojo.json`), deterministic gates, the tamper-proof guard and the
 //! hash-pinned skill installer. Every peripheral (agent runtime, VCS host, tracker,
-//! preview host, queue, signal source) sits behind one of six adapter slots.
+//! preview host, queue, signal source) sits behind one of seven adapter slots.
 //! Core logic never branches on a vendor name; vendor knowledge lives only as data in
 //! [`adapters::CATALOG`].
 
@@ -13,6 +13,7 @@ pub mod cmux;
 pub mod config;
 pub mod detect;
 pub mod diff;
+pub mod environment;
 pub mod gates;
 pub mod git;
 pub mod glob;

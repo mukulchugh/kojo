@@ -16,9 +16,17 @@ No tokens, keys, or URLs are stored in this repository.
 
 ---
 
-## 2. Topics (QStash URL groups)
+## 2. Topics
 
-Each topic is a QStash URL group with the same name. The edge (`packages/kojo-edge`) publishes and consumes exactly these names; a test keeps this table and the code in step.
+The edge (`packages/kojo-edge`) publishes and consumes exactly these names; a test keeps this table and the code in step. `adapters.queue.options.publishMode` sets how they are published:
+
+- `direct` (set in the bundled template) publishes straight to `https://<edge>/api/queue?topic=<topic>`. It needs no URL groups, so it works on QStash Free. It needs `KOJO_EDGE_PUBLIC_URL` (a clean `https://host`, no path) or `VERCEL_PROJECT_PRODUCTION_URL`. A bad `KOJO_EDGE_PUBLIC_URL` refuses the publish, with no fallback.
+- In `direct` mode the edge receives every topic itself. Only `kojo.jobs` runs a worker step. Every other topic (`kojo.verdicts`, `kojo.manual`, `kojo.dispatched`, `kojo.dead`, relay topics) is only acknowledged, so no other consumer sees it. Use `grouped` if someone else must receive those, including the consumers in the "Delivers to" column.
+- `grouped` (also the meaning of an unset `publishMode`) publishes to a QStash URL group named after the topic. It needs Pay-as-you-go, because Free allows only 1 URL group. It supports per-station isolation.
+- Station isolation (`grouped` only): add flat keys to `adapters.queue.options`, `"stationTopic.<station>": "<group name>"`, not a nested object. Stations: desk, spec, maker, critic, sentinel, witness, inquiry, watch, recorder, foreman, scribe. A publish whose payload has `job.station` (else `station`) goes to that group. Anything else goes to the topic's own group. `direct` mode refuses these keys.
+- A station group that should run jobs must point at `https://<edge>/api/queue?topic=kojo.jobs`. The signature is bound to that URL, and the group name is not a topic.
+- `kojo.manual` and `kojo.dispatched` records for a station also carry `job.station`, so with a map they go to the station group too. At a `?topic=kojo.jobs` endpoint they are not run, because they are not job messages. They are dead-lettered to `kojo.dead`.
+- `/api/queue` checks the `Upstash-Signature` before it looks at the topic. Bad config is refused with a `FIX:` line and nothing is sent.
 
 | Topic | Published by | Delivers to | Payload (no secrets) |
 |---|---|---|---|
@@ -41,7 +49,7 @@ Each topic is a QStash URL group with the same name. The edge (`packages/kojo-ed
 - **Cloud agent status webhook** (signed): notifies Conveyor when Maker or Witness completes a run.
 
 **Outbound from QStash:**
-- One delivery endpoint per station (bot webhook routine or Conveyor launch). Each routine requires Owner approval before activation.
+- One delivery endpoint per station (bot webhook routine or Conveyor launch). This needs `grouped` mode with `stationTopic` keys (section 2). Each routine requires Owner approval before activation.
 
 ---
 

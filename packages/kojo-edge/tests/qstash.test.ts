@@ -259,7 +259,7 @@ test("KJO-48 C1: direct mode publishes to the edge delivery URL with unchanged h
     assert.equal(u.calls.length, 2, label);
     const c = u.calls[0]!;
     assert.equal(c.method, "POST", label);
-    assert.equal(c.url, PUBLISH + encodeURIComponent(EDGE + "/api/queue?topic=kojo.jobs"), label);
+    assert.equal(c.url, PUBLISH + EDGE + "/api/queue?topic=kojo.jobs", label + ": unencoded, QStash refuses an encoded URL");
     assert.equal(destinationOf(c), EDGE + "/api/queue?topic=kojo.jobs", label);
     assert.equal(c.headers["authorization"], "Bearer " + token, label);
     assert.equal(c.headers["content-type"], "application/json", label);
@@ -269,15 +269,6 @@ test("KJO-48 C1: direct mode publishes to the edge delivery URL with unchanged h
     assert.equal(destinationOf(u.calls[1]!), EDGE + "/api/queue?topic=kojo.verdicts", label);
     assert.equal(u.calls[1]!.headers["upstash-deduplication-id"], undefined, label);
   }
-});
-
-test("KJO-48 C1: a relay envelope id with a colon gets a dedup header QStash accepts, distinct per id", async () => {
-  const { u, make } = publisher({ publishMode: "direct" }, { KOJO_EDGE_PUBLIC_URL: EDGE });
-  const q = make();
-  await q.publish("kojo.tracker.issue", { id: "sha256:ab12" });
-  await q.publish("kojo.tracker.issue", { id: "sha256-ab12" });
-  assert.deepEqual(u.calls.map((c) => c.headers["upstash-deduplication-id"]), ["kojo.tracker.issue.sha256~ab12", "kojo.tracker.issue.sha256-ab12"]);
-  assert.equal(u.published.length, 2, "both accepted");
 });
 
 test("KJO-48 C2: direct mode without a clean https base URL throws with a FIX and sends nothing", async () => {
@@ -383,6 +374,15 @@ test("KJO-48 C4: only kojo.jobs is routed by station; every other topic keeps it
     await q.publish(topic, { job: { station: "maker" }, station: "maker" });
     assert.equal(destinationOf(u.calls.at(-1)!), topic);
   }
+});
+
+test("KJO-48 C1: a relay envelope id with a colon gets a dedup header QStash accepts, distinct per id", async () => {
+  const { u, make } = publisher({ publishMode: "direct" }, { KOJO_EDGE_PUBLIC_URL: EDGE });
+  const q = make();
+  await q.publish("kojo.tracker.issue", { id: "sha256:ab12" });
+  await q.publish("kojo.tracker.issue", { id: "sha256-ab12" });
+  assert.deepEqual(u.calls.map((c) => c.headers["upstash-deduplication-id"]), ["kojo.tracker.issue.sha256~ab12", "kojo.tracker.issue.sha256-ab12"]);
+  assert.equal(u.published.length, 2, "both accepted");
 });
 
 test("KJO-48 C5: a bad publishMode or stationTopic option throws with a FIX at construction", () => {

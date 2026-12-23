@@ -4,7 +4,7 @@
  * - publish: POST {QSTASH_URL}/v2/publish/{destination} with "Authorization: Bearer {QSTASH_TOKEN}".
  *   options.publishMode picks the destination: "grouped" (default) is the QStash URL group named
  *   after the topic (kojo.jobs may use a stationTopic.<station> group); "direct" is this edge's own
- *   /api/queue?topic=<topic> URL, which needs no URL group.
+ *   /api/queue?topic=<topic> URL, which needs no URL group and goes into the path unencoded.
  * - delivery: QStash pushes each message to an HTTPS endpoint (the Vercel route /api/queue).
  *   The edge checks the Upstash-Signature JWT with verifyQStashSignature before it reads the
  *   message, and the worker gets that one message through DeliveredQueue. next() never polls.
@@ -202,11 +202,14 @@ export class QStashQueue implements QueueClient {
     this.redis = UpstashRedis.fromEnv(opts);
   }
 
+  /** The part of the publish URL after /v2/publish/. */
   private destination(topic: string, payload: unknown): string {
+    // QStash answers 400 "invalid scheme" to a percent-encoded URL destination.
     if (this.publishMode === "direct") return deliveryUrl(directBase(envOf(this.#opts)), topic);
     // Only jobs are routed: kojo.manual and kojo.dispatched records carry job.station too.
     const station = topic === TOPICS.jobs ? stationOf(payload) : undefined;
-    return (typeof station === "string" ? this.stationTopics.get(station) : undefined) ?? topic;
+    const group = typeof station === "string" ? this.stationTopics.get(station) : undefined;
+    return encodeURIComponent(group ?? topic);
   }
 
   private store(): UpstashRedis {
@@ -233,7 +236,7 @@ export class QStashQueue implements QueueClient {
       // QStash refuses ":" (relay ids are "sha256:<hex>"). "~" cannot occur in an id, so ids stay distinct.
       headers["upstash-deduplication-id"] = (topic + "." + id).replaceAll(":", "~");
     }
-    const url = this.baseUrl + "/v2/publish/" + encodeURIComponent(this.destination(topic, payload));
+    const url = this.baseUrl + "/v2/publish/" + this.destination(topic, payload);
     let res: Response;
     try {
       res = await fetchOf(this.#opts)(url, {

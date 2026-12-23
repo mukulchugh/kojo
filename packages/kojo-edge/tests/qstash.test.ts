@@ -2,13 +2,14 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { BUILTIN_SECRET_ENV, protectedEnvOf, runCommand } from "../src/adapter.ts";
+import { AdapterError, BUILTIN_SECRET_ENV, protectedEnvOf, runCommand } from "../src/adapter.ts";
 import { KojoBin } from "../src/kojo-bin.ts";
 import { DEFAULT_QSTASH_URL, DeliveredQueue, QStashQueue, RedisDedup, UpstashRedis, verifyQStashSignature } from "../src/qstash.ts";
 import { createQueue, EndpointQueue } from "../src/queue.ts";
 import { isKnownTopic, RELAY_TOPIC, TOPICS } from "../src/topics.ts";
+import { STATIONS } from "../src/types.ts";
 import { ManualRuntime, runOnce } from "../src/worker.ts";
-import { fakeFetch, FakeRedis, QSTASH_URL, qstashJwt, REDIS_URL, upstash } from "./fakes.ts";
+import { destinationOf, fakeFetch, FakeRedis, QSTASH_URL, qstashJwt, REDIS_URL, upstash } from "./fakes.ts";
 import { repoTop, StubKojo, testSecret } from "./helpers.ts";
 
 const URL_ = "https://edge.test.invalid/api/queue?topic=kojo.jobs";
@@ -225,4 +226,192 @@ test("topics: the edge and upstash-plan.md use the same kojo.* names", async () 
   assert.ok(!/factory\.[a-z]/.test(plan), "no old factory.* topic names left");
   assert.ok(RELAY_TOPIC.test("kojo.tracker.issue"));
   assert.ok(!isKnownTopic("factory.card.intake"));
+});
+
+const EDGE = "https://edge.test.invalid";
+const PUBLISH = QSTASH_URL + "/v2/publish/";
+
+function publisher(options: Record<string, unknown> | undefined, env: NodeJS.ProcessEnv = {}) {
+  const u = upstash();
+  const ref = { kind: "upstash", ...(options ? { options } : {}) };
+  const make = () => new QStashQueue(ref, { env: { QSTASH_URL, QSTASH_TOKEN: testSecret(), ...env }, fetch: u.fetch });
+  return { u, make };
+}
+
+function isFixError(e: unknown): e is AdapterError {
+  return e instanceof AdapterError && e.message.includes("FIX:");
+}
+
+test("KJO-48 C1: direct mode publishes to the edge delivery URL with unchanged headers", async () => {
+  const token = testSecret();
+  const sources: NodeJS.ProcessEnv[] = [
+    { KOJO_EDGE_PUBLIC_URL: EDGE },
+    { KOJO_EDGE_PUBLIC_URL: EDGE + "/" },
+    { VERCEL_PROJECT_PRODUCTION_URL: "edge.test.invalid" },
+    { KOJO_EDGE_PUBLIC_URL: EDGE, VERCEL_PROJECT_PRODUCTION_URL: "other.vercel.app" },
+  ];
+  for (const source of sources) {
+    const label = JSON.stringify(source);
+    const { u, make } = publisher({ publishMode: "direct", retries: 3 }, { ...source, QSTASH_TOKEN: token });
+    const q = make();
+    await q.publish("kojo.jobs", { id: "evt-1", job: { station: "maker" } });
+    await q.publish("kojo.verdicts", { y: 2 });
+    assert.equal(u.calls.length, 2, label);
+    const c = u.calls[0]!;
+    assert.equal(c.method, "POST", label);
+    assert.equal(c.url, PUBLISH + EDGE + "/api/queue?topic=kojo.jobs", label + ": unencoded, QStash refuses an encoded URL");
+    assert.equal(destinationOf(c), EDGE + "/api/queue?topic=kojo.jobs", label);
+    assert.equal(c.headers["authorization"], "Bearer " + token, label);
+    assert.equal(c.headers["content-type"], "application/json", label);
+    assert.equal(c.headers["upstash-retries"], "3", label);
+    assert.equal(c.headers["upstash-deduplication-id"], "kojo.jobs.evt-1", label);
+    assert.deepEqual(JSON.parse(c.body), { id: "evt-1", job: { station: "maker" } }, label);
+    assert.equal(destinationOf(u.calls[1]!), EDGE + "/api/queue?topic=kojo.verdicts", label);
+    assert.equal(u.calls[1]!.headers["upstash-deduplication-id"], undefined, label);
+  }
+});
+
+test("KJO-48 C2: direct mode without a clean https base URL throws with a FIX and sends nothing", async () => {
+  const secret = testSecret();
+  const badPublicUrls = [
+    "http://edge.test.invalid",
+    "http://user:" + secret + "@edge.test.invalid",
+    "edge.test.invalid",
+    "ftp://edge.test.invalid",
+    "https://",
+    EDGE + "/base",
+    EDGE + "/base/",
+    EDGE + "?x=" + secret,
+    EDGE + "/?x=1",
+    EDGE + "?",
+    EDGE + "#" + secret,
+    EDGE + "#",
+    "https://user:" + secret + "@edge.test.invalid",
+    "https://" + secret + "@edge.test.invalid",
+    EDGE + " ",
+    " " + EDGE,
+    "https://edge .test.invalid",
+  ];
+  const envs: NodeJS.ProcessEnv[] = [
+    {},
+    { VERCEL_PROJECT_PRODUCTION_URL: "" },
+    { VERCEL_PROJECT_PRODUCTION_URL: "edge.test.invalid/path" },
+    { VERCEL_PROJECT_PRODUCTION_URL: "http://edge.test.invalid" },
+    ...badPublicUrls.map((url) => ({ KOJO_EDGE_PUBLIC_URL: url, VERCEL_PROJECT_PRODUCTION_URL: "fallback.test.invalid" })),
+  ];
+  const wrong: string[] = [];
+  for (const env of envs) {
+    const label = JSON.stringify(env);
+    const { u, make } = publisher({ publishMode: "direct" }, env);
+    try {
+      await make().publish("kojo.jobs", { id: "evt-1" });
+      wrong.push(label + ": accepted");
+    } catch (e) {
+      if (!isFixError(e)) wrong.push(label + ": not an AdapterError with FIX: " + String(e));
+      if (String(e).includes(secret)) wrong.push(label + ": credential echoed");
+    }
+    if (u.calls.length !== 0) wrong.push(label + ": sent " + u.calls[0]!.url);
+  }
+  assert.deepEqual(wrong, []);
+  const slash = publisher({ publishMode: "direct" }, { KOJO_EDGE_PUBLIC_URL: EDGE + "/" });
+  await slash.make().publish("kojo.jobs", {});
+  assert.equal(destinationOf(slash.u.calls[0]!), EDGE + "/api/queue?topic=kojo.jobs", "a trailing slash is fine");
+});
+
+test("KJO-48 C3: grouped or unset publishMode publishes to the topic URL group and needs no base URL", async () => {
+  const modes = [undefined, {}, { publishMode: "grouped" }];
+  const envs: NodeJS.ProcessEnv[] = [{}, { KOJO_EDGE_PUBLIC_URL: "http://not-used.test.invalid/x" }, { KOJO_EDGE_PUBLIC_URL: EDGE }];
+  for (const options of modes) {
+    for (const env of envs) {
+      const label = JSON.stringify([options, env]);
+      const { u, make } = publisher(options, env);
+      const q = make();
+      await q.publish("kojo.jobs", { id: "evt-1", job: { station: "maker" } });
+      await q.publish("kojo.tracker.issue", { id: "evt-2" });
+      assert.deepEqual(u.calls.map((c) => c.method + " " + c.url), ["POST " + PUBLISH + "kojo.jobs", "POST " + PUBLISH + "kojo.tracker.issue"], label);
+      assert.equal(u.calls[0]!.headers["upstash-deduplication-id"], "kojo.jobs.evt-1", label);
+    }
+  }
+});
+
+test("KJO-48 C4: grouped mode routes by payload.job.station, else payload.station, to the station's URL group", async () => {
+  const keys = { "stationTopic.maker": "kojo.jobs.maker", "stationTopic.critic": "kojo.jobs_critic-2" };
+  const cases: [unknown, string][] = [
+    [{ job: { station: "maker" } }, "kojo.jobs.maker"],
+    [{ station: "critic" }, "kojo.jobs_critic-2"],
+    [{ job: { station: "maker" }, station: "critic" }, "kojo.jobs.maker"],
+    [{ job: {}, station: "critic" }, "kojo.jobs_critic-2"],
+    [{ job: { station: "witness" } }, "kojo.jobs"],
+    [{ station: "witness" }, "kojo.jobs"],
+    [{ station: "constructor" }, "kojo.jobs"],
+    [{ id: "evt-1" }, "kojo.jobs"],
+    [{}, "kojo.jobs"],
+    [null, "kojo.jobs"],
+    ["maker", "kojo.jobs"],
+  ];
+  for (const mode of [{}, { publishMode: "grouped" }]) {
+    const { u, make } = publisher({ ...mode, ...keys });
+    const q = make();
+    for (const [payload, group] of cases) {
+      await q.publish("kojo.jobs", payload);
+      const c = u.calls.at(-1)!;
+      assert.equal(c.url, PUBLISH + group, JSON.stringify([mode, payload]));
+      assert.deepEqual(JSON.parse(c.body), payload, "the body is not rewritten");
+    }
+    assert.equal(u.calls.length, cases.length, "one publish per call");
+  }
+  const all = publisher(Object.fromEntries(STATIONS.map((s) => ["stationTopic." + s, "group." + s])));
+  const q = all.make();
+  for (const s of STATIONS) await q.publish("kojo.jobs", { job: { station: s } });
+  assert.deepEqual(all.u.calls.map(destinationOf), STATIONS.map((s) => "group." + s), "every station name is a valid key");
+});
+
+test("KJO-48 C4: only kojo.jobs is routed by station; every other topic keeps its own group", async () => {
+  const { u, make } = publisher({ "stationTopic.maker": "kojo.jobs.maker" });
+  const q = make();
+  const others = Object.values(TOPICS).filter((t) => t !== TOPICS.jobs);
+  for (const topic of [...others, "kojo.tracker.issue"]) {
+    await q.publish(topic, { job: { station: "maker" }, station: "maker" });
+    assert.equal(destinationOf(u.calls.at(-1)!), topic);
+  }
+});
+
+test("KJO-48 C1: a relay envelope id with a colon gets a dedup header QStash accepts, distinct per id", async () => {
+  const { u, make } = publisher({ publishMode: "direct" }, { KOJO_EDGE_PUBLIC_URL: EDGE });
+  const q = make();
+  await q.publish("kojo.tracker.issue", { id: "sha256:ab12" });
+  await q.publish("kojo.tracker.issue", { id: "sha256-ab12" });
+  assert.deepEqual(u.calls.map((c) => c.headers["upstash-deduplication-id"]), ["kojo.tracker.issue.sha256~ab12", "kojo.tracker.issue.sha256-ab12"]);
+  assert.equal(u.published.length, 2, "both accepted");
+});
+
+test("KJO-48 C5: a bad publishMode or stationTopic option throws with a FIX at construction", () => {
+  const badModes: unknown[] = ["drect", "", "Direct", "GROUPED", "grouped ", 1, true, null];
+  const badKeys = ["stationTopic.makr", "stationTopic.Maker", "stationTopic.", "stationTopic.constructor"];
+  const badValues: unknown[] = [1, true, null, {}, ["kojo.jobs.maker"], "", ".", "..", "a..b", "a/b", "/", "a b", " ", "a?b", "a%2Fb", "%"];
+  const bad: Record<string, unknown>[] = [
+    ...badModes.map((publishMode) => ({ publishMode })),
+    ...badKeys.map((k) => ({ [k]: "kojo.jobs.maker" })),
+    ...badValues.flatMap((v) => [{ "stationTopic.maker": v }, { publishMode: "grouped", "stationTopic.maker": v }]),
+    { publishMode: "direct", "stationTopic.maker": "kojo.jobs.maker" },
+    { publishMode: "direct", "stationTopic.critic": "" },
+    { publishMode: "direct", "stationTopic.nobody": "kojo.jobs.maker" },
+  ];
+  const wrong: string[] = [];
+  let sent = 0;
+  for (const options of bad) {
+    const { u, make } = publisher(options, { KOJO_EDGE_PUBLIC_URL: EDGE });
+    try {
+      make();
+      wrong.push(JSON.stringify(options) + ": accepted");
+    } catch (e) {
+      if (!isFixError(e)) wrong.push(JSON.stringify(options) + ": not an AdapterError with FIX: " + String(e));
+    }
+    sent += u.calls.length;
+  }
+  assert.deepEqual(wrong, []);
+  assert.equal(sent, 0, "nothing published");
+  for (const options of [{ publishMode: "direct" }, { publishMode: "grouped", "stationTopic.maker": "kojo.jobs.maker" }]) {
+    assert.doesNotThrow(publisher(options, { KOJO_EDGE_PUBLIC_URL: EDGE }).make, JSON.stringify(options));
+  }
 });

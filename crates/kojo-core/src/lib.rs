@@ -24,11 +24,14 @@ pub mod install;
 pub mod lint;
 pub mod post_guard;
 pub mod preflight;
+pub mod profiles;
 pub mod protocol;
 pub mod report;
 pub mod routines;
+pub mod sandbox;
 pub mod schema;
 pub mod shell;
+pub mod station_models;
 pub mod stations;
 pub mod try_run;
 

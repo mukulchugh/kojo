@@ -5,6 +5,8 @@
 //!
 //! Hygiene every adapter owes:
 //! - Every request carries the effective [`CleanupPolicy`].
+//! - `bindConnectors` carries a run's whole connector set and replaces the one before. With
+//!   `stationProfiles`, give each connector the profile's mode, not the connector's own.
 //! - `teardown` ends every run (see [`Reason`]). The adapter stops every process the run
 //!   started, removes per-run scratch checkouts, temp files and stale build outputs, and
 //!   reports what [`Remaining`]. It never deletes the saved environment the id points at.
@@ -18,6 +20,8 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::profiles;
 
 /// Shape of a saved environment id. The schema holds the same pattern.
 pub const ENVIRONMENT_ID_PATTERN: &str = "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$";
@@ -135,22 +139,42 @@ impl Request {
         if self.reason.is_some() != (self.op == Op::Teardown) {
             return Some("teardown needs a reason, and only teardown takes one".into());
         }
-        if !self.connectors.is_empty() {
-            // Fail closed: kojo.json cannot declare connectors yet, so none can be checked.
-            return Some("no connector is declared, so none can be bound".into());
+        if self.op != Op::BindConnectors && !self.connectors.is_empty() {
+            return Some("only bindConnectors may carry connectors".into());
         }
         None
     }
 }
 
 /// What a teardown leaves behind.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Remaining {
     /// Processes started by the run that are still alive.
     pub processes: u64,
     pub scratch_dirs: u64,
     pub disk_percent: u64,
+}
+
+impl Remaining {
+    /// Which limit of `max` this breaks, if any.
+    pub fn over(&self, max: &CleanupPolicy) -> Option<String> {
+        if self.processes > 0 {
+            return Some(format!("teardown left {} processes", self.processes));
+        }
+        if self.scratch_dirs > max.max_scratch_dirs {
+            return Some(format!(
+                "teardown left {} scratch dirs (max {})",
+                self.scratch_dirs, max.max_scratch_dirs
+            ));
+        }
+        (self.disk_percent > max.max_disk_percent).then(|| {
+            format!(
+                "teardown left disk at {}% (max {}%)",
+                self.disk_percent, max.max_disk_percent
+            )
+        })
+    }
 }
 
 /// One adapter reply.
@@ -186,21 +210,8 @@ pub fn parse_reply(req: &Request, stdout: &str) -> Result<Reply, String> {
         let left = reply
             .remaining
             .ok_or("teardown reply does not report what remains")?;
-        let max = req.cleanup;
-        if left.processes > 0 {
-            return Err(format!("teardown left {} processes", left.processes));
-        }
-        if left.scratch_dirs > max.max_scratch_dirs {
-            return Err(format!(
-                "teardown left {} scratch dirs (max {})",
-                left.scratch_dirs, max.max_scratch_dirs
-            ));
-        }
-        if left.disk_percent > max.max_disk_percent {
-            return Err(format!(
-                "teardown left disk at {}% (max {}%)",
-                left.disk_percent, max.max_disk_percent
-            ));
+        if let Some(why) = left.over(&req.cleanup) {
+            return Err(why);
         }
     }
     Ok(reply)
@@ -210,6 +221,11 @@ pub fn parse_reply(req: &Request, stdout: &str) -> Result<Reply, String> {
 pub fn call(cfg: &Value, req: &Request, timeout: Duration) -> Result<Reply, String> {
     if let Some(p) = req.problem() {
         return Err(p);
+    }
+    if req.op == Op::BindConnectors {
+        if let Some(p) = profiles::bind_problem(cfg, &req.profile, &req.connectors) {
+            return Err(p);
+        }
     }
     let command = cfg
         .pointer("/adapters/environment/command")
@@ -293,7 +309,7 @@ fn reap(child: &mut Child, grace: Duration) {
 }
 
 /// Signal every process in a group. False when the group is already empty.
-fn signal_group(pgid: u32, signal: &str) -> bool {
+pub(crate) fn signal_group(pgid: u32, signal: &str) -> bool {
     Command::new("kill")
         .args([&format!("-{signal}"), "--", &format!("-{pgid}")])
         .stdout(Stdio::null())

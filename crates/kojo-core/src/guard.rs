@@ -2078,8 +2078,7 @@ fn wget_recursive(c: &shell::SimpleCmd) -> bool {
 
 /// kojo guard (any flags except a lone --verify), by any path to the binary.
 fn runs_kojo_guard(c: &shell::SimpleCmd) -> bool {
-    let name = c.name().trim_end_matches(".exe");
-    if name != "kojo" {
+    if !shell::is_kojo(c.name()) {
         return false;
     }
     let rest: Vec<&str> = c.argv.iter().skip(1).map(String::as_str).collect();
@@ -2968,9 +2967,8 @@ fn round13_problems(simple: &[shell::SimpleCmd]) -> Vec<(Permission, String)> {
 
 /// kojo init that writes (not --dry-run or --json).
 fn runs_kojo_init(c: &shell::SimpleCmd) -> bool {
-    let name = c.name().trim_end_matches(".exe");
     let rest: Vec<&str> = c.argv.iter().skip(1).map(String::as_str).collect();
-    name == "kojo"
+    shell::is_kojo(c.name())
         && rest.iter().find(|w| !w.starts_with('-')) == Some(&"init")
         && !rest
             .iter()
@@ -5389,6 +5387,42 @@ mod tests {
             permission("kojo sandbox exec --run r -- cargo test"),
             Permission::Allow
         );
+    }
+
+    /// KJO-52 (S1): a case-insensitive filesystem runs KOJO, and Windows runs kojo.exe, as kojo.
+    /// g\h keeps the raw text from naming gh, so only the unwrapped command can deny.
+    #[test]
+    fn the_kojo_binary_is_matched_in_any_case_and_with_exe() {
+        for bin in [
+            "kojo",
+            "kojo.exe",
+            "KOJO",
+            "KOJO.EXE",
+            "Kojo.Exe",
+            "/usr/local/bin/KOJO.exe",
+        ] {
+            for args in [
+                r"sandbox exec --run g -- g\h pr merge 1",
+                r"sandbox start --run g -- g\h pr merge 1",
+                "sandbox start --run g -- kojo guard reset",
+                "sandbox exec --run g -- KOJO.EXE guard reset",
+                "guard reset",
+                "guard reset --repo .",
+            ] {
+                let c = format!("{bin} {args}");
+                assert_eq!(permission(&c), Permission::Deny, "{c}");
+            }
+            let init = format!("{bin} init");
+            assert_eq!(permission(&init), Permission::Ask, "{init}");
+            for args in ["sandbox exec --run g -- cargo test", "guard --verify"] {
+                let c = format!("{bin} {args}");
+                assert_eq!(permission(&c), Permission::Allow, "{c}");
+            }
+        }
+        // Only the exact name counts.
+        for c in ["kojo2 guard reset", "mykojo.exe guard reset"] {
+            assert_eq!(permission(c), Permission::Allow, "{c}");
+        }
     }
 
     #[test]

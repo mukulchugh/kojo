@@ -47,6 +47,12 @@ pub fn basename(w: &str) -> &str {
     w.rsplit('/').next().unwrap_or(w)
 }
 
+/// A basename that runs the kojo binary: any letter case (case-insensitive filesystems), with or
+/// without .exe.
+pub fn is_kojo(name: &str) -> bool {
+    name.eq_ignore_ascii_case("kojo") || name.eq_ignore_ascii_case("kojo.exe")
+}
+
 /// Deepest nesting the splitter follows. Deeper input becomes a "<too-deep>" command.
 pub const MAX_DEPTH: usize = 8;
 /// Longest input the splitter reads (bytes). Longer input becomes a "<too-long>" command.
@@ -407,7 +413,7 @@ fn is_assign(w: &str) -> bool {
 
 /// Number of words after a wrapper's name that belong to the wrapper (flags and values).
 fn wrapper_skip(name: &str, rest: &[String]) -> Option<usize> {
-    if name == "kojo" {
+    if is_kojo(name) {
         // kojo sandbox exec|start <flags> -- <command>: the command after -- is what runs.
         let runs = matches!(rest, [s, v, ..] if s == "sandbox" && (v == "exec" || v == "start"));
         return runs

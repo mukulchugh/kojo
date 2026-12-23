@@ -1,6 +1,6 @@
 # Kojo guardrails (from open-source factories)
 
-**What:** 13 rules. G1 to G5 come from open-source factory code, G6 from the Owner, G7 to G12 from a corpus of factory talks and demos, G13 from the Owner (card KJO-51).
+**What:** 14 rules. G1 to G5 come from open-source factory code, G6 and G14 from the Owner, G7 to G12 from a corpus of factory talks and demos, G13 from the Owner (card KJO-51).
 **Why:** each one closes a gap that caused loops, double work or false "ready" claims elsewhere.
 **Sources:** [examples/sample-app/research/oss-software-factories.md](examples/sample-app/research/oss-software-factories.md) (commit-pinned links); [examples/sample-app/research/ctxr-software-factories.md](examples/sample-app/research/ctxr-software-factories.md) (timestamped video frames).
 **Status:** part of the generic core. Sample adopted G1 to G12 as D-024 to D-035 ([examples/sample-app/decisions.md](examples/sample-app/decisions.md)).
@@ -196,6 +196,19 @@
 
 ---
 
+## G14. The interface station is the sole permission authority
+
+**Stations:** all stations.
+
+- **One authority.** The configured interface station (`governance.interfaceStation`, default `desk`) is the sole permission authority for agent-to-agent delegation, routing and every approval that is not merge, release, migration, architecture or security.
+- **No downstream station waits on a human in its own chat.** That covers spec, maker, critic, witness, sentinel, scribe, foreman, inquiry, watch and recorder.
+- **Any escalation goes to the interface station.**
+- **The human owner alone** merges, releases, runs migrations and approves architecture or security changes.
+- **Everything else reaches the human owner through the interface station** as a short summary.
+- **Enforced at dispatch:** `kojo-edge` does not dispatch a job that breaks this rule; it sends an escalation to the interface station. The sender named on a job is a routing claim, not an identity proof.
+
+---
+
 ## Where each rule lives
 
 | Rule | Files |
@@ -213,6 +226,7 @@
 | G11 | stations/critic.md, scribe.md, maker.md; kojo-review, kojo-design-system, kojo-ui-craft, kojo-design-review skills; KOJO-RULES.md Writing section |
 | G12 | stations/recorder.md, foreman.md, watch.md, desk.md; kojo-lessons skill |
 | G13 | guardrails.md; crates/kojo-core/schema/kojo.schema.json (planning); packages/kojo-edge/src/evidence.ts |
+| G14 | guardrails.md; crates/kojo-core/schema/kojo.schema.json (governance); packages/kojo-edge/src/authority.ts |
 
 ## v2.0.0 additions
 

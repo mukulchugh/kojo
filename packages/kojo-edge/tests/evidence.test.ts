@@ -20,6 +20,7 @@ const msg = (station: string, over: Record<string, unknown> = {}) => ({
   job: { station, workItemId: "ABC-1", sha: null, freshContext: false },
   branch: "kojo/ABC-1-thing",
   baseSha: "b".repeat(40),
+  requestedBy: "desk",
   ...over,
 });
 

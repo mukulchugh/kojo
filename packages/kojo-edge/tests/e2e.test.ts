@@ -163,7 +163,7 @@ test("full edge flow: signed webhook -> local queue -> worker -> real kojo gates
       body,
     });
   const job = (id: string, branch: string) =>
-    JSON.stringify({ id, job: { station: "maker", workItemId: "ABC-7", sha: SHA, freshContext: false }, branch, baseSha: SHA, evidence: [{ kind: "bug-repro", link: "x" }] });
+    JSON.stringify({ id, job: { station: "maker", workItemId: "ABC-7", sha: SHA, freshContext: false }, branch, baseSha: SHA, evidence: [{ kind: "bug-repro", link: "x" }], requestedBy: "desk" });
 
   const good = job("evt-good", "kojo/ABC-7-edge-e2e");
   assert.equal((await post(good)).status, 401, "unsigned is refused");
@@ -206,7 +206,7 @@ test("full edge flow: signed webhook -> local queue -> worker -> real kojo gates
 test("CLI: worker --once with the default manual runtime, and check-ready", async () => {
   const r = await kojoRepo(bin);
   const q = new LocalQueue(join(r, ".kojo", "queue"));
-  await q.publish("kojo.jobs", { job: { station: "maker", workItemId: "ABC-9", freshContext: true }, branch: "kojo/ABC-9-cli", baseSha: SHA, evidence: [{ kind: "bug-repro", link: "x" }] });
+  await q.publish("kojo.jobs", { job: { station: "maker", workItemId: "ABC-9", freshContext: true }, branch: "kojo/ABC-9-cli", baseSha: SHA, evidence: [{ kind: "bug-repro", link: "x" }], requestedBy: "desk" });
   const env = { ...process.env, KOJO_BIN: pinned };
   const idx = join(here, "..", "src", "index.ts");
   const w = await run(process.execPath, [idx, "worker", "--once", "--repo-root", r], { env });

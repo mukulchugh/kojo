@@ -19,6 +19,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { assertSlotsSafe, protectedEnvOf, type CallOptions } from "./adapter.ts";
+import { governanceFrom, type Governance } from "./authority.ts";
 import { loadEdgeConfig } from "./config.ts";
 import { planningFrom, type PlanningPolicy } from "./evidence.ts";
 import { KojoBin, type KojoLike } from "./kojo-bin.ts";
@@ -107,6 +108,7 @@ interface Ctx {
   kojo: KojoLike;
   runtime: RuntimeClient;
   planning: PlanningPolicy;
+  governance: Governance;
   /** Undefined when Upstash Redis is not configured: webhook routes then refuse (fail closed). */
   dedup: DedupStore | undefined;
 }
@@ -179,8 +181,8 @@ export function createVercelApp(o: VercelAppOptions = {}): EdgeApp {
       bin = await ensureExecutable(found);
       return bin;
     };
-    const { adapters, planning } = o.adapters
-      ? { adapters: o.adapters, planning: planningFrom({ adapters: o.adapters }) }
+    const { adapters, planning, governance } = o.adapters
+      ? { adapters: o.adapters, planning: planningFrom({ adapters: o.adapters }), governance: governanceFrom({}) }
       : await loadEdgeConfig(repoRoot, new KojoBin({ bin: await binPath(), cwd: repoRoot, env: childEnv, protectedEnv: protectedEnvOf({}, RELAY_SECRET_ENV) }));
     const protectedEnv = protectedEnvOf(adapters, RELAY_SECRET_ENV);
     assertSlotsSafe(adapters, protectedEnv);
@@ -192,7 +194,7 @@ export function createVercelApp(o: VercelAppOptions = {}): EdgeApp {
     const queue = createQueue(adapters.queue, repoRoot, callOpts);
     const redis = UpstashRedis.fromEnv(callOpts);
     const dedup = redis ? new RedisDedup(redis, protectMsFor(300)) : undefined;
-    return { repoRoot, adapters, queue, kojo, runtime: createRuntime(adapters.runtime, queue, callOpts), planning, dedup };
+    return { repoRoot, adapters, queue, kojo, runtime: createRuntime(adapters.runtime, queue, callOpts), planning, governance, dedup };
   }
 
   function ctx(): Promise<Ctx> {
@@ -265,6 +267,7 @@ export function createVercelApp(o: VercelAppOptions = {}): EdgeApp {
       topic,
       requirePinnedGuard: env["KOJO_EDGE_REQUIRE_PINNED_GUARD"] === "1",
       planning: () => c.planning,
+      governance: c.governance,
       ...(o.now ? { now: () => Math.floor(o.now!().getTime() / 1000) } : {}),
     });
     return json(deliveryStatus(r), { ok: r.kind !== "stopped", result: r });

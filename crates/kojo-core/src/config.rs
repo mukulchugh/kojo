@@ -13,6 +13,8 @@ use std::path::{Path, PathBuf};
 /// Hard limits no config can loosen.
 pub const MAX_WIP_PRS: u64 = 5;
 pub const MAX_SLICE_LINES: u64 = 1000;
+/// Actions the human owner alone approves (guardrail G14).
+pub const OWNER_ONLY: [&str; 5] = ["merge", "release", "migration", "architecture", "security"];
 
 /// A loaded `kojo.json` with typed accessors over the raw value.
 #[derive(Debug, Clone)]
@@ -164,6 +166,31 @@ pub fn invariants(cfg: &Value) -> Vec<Diag> {
             "$.repo.allowAutoMerge",
             "INVARIANT violated: must be false. Kojo never merges.",
             "set $.repo.allowAutoMerge to false",
+        ));
+    }
+    // Plain `get`, not `cget`: a key set to null is present and wrong.
+    let governance = cfg.get("governance");
+    if governance
+        .and_then(|g| g.get("downstreamMayWaitOnHuman"))
+        .is_some_and(|v| v != &Value::Bool(false))
+    {
+        e.push(Diag::error(
+            "$.governance.downstreamMayWaitOnHuman",
+            "INVARIANT violated: must be false. Escalations go to the interface station.",
+            "set $.governance.downstreamMayWaitOnHuman to false",
+        ));
+    }
+    if governance
+        .and_then(|g| g.get("ownerOnly"))
+        .is_some_and(|v| v != &serde_json::json!(OWNER_ONLY))
+    {
+        e.push(Diag::error(
+            "$.governance.ownerOnly",
+            "INVARIANT violated: the human owner's actions cannot change.",
+            format!(
+                "set $.governance.ownerOnly to {}",
+                serde_json::json!(OWNER_ONLY)
+            ),
         ));
     }
     let kinds = [
@@ -575,6 +602,41 @@ mod tests {
             c["planning"] = planning;
             let errs = validate_value(&c);
             assert!(errs.is_empty(), "{c}: {errs:?}");
+        }
+    }
+
+    #[test]
+    fn governance_invariant_accepts_absent_empty_and_fixed_values() {
+        for g in [
+            json!({}),
+            json!({"downstreamMayWaitOnHuman": false, "ownerOnly": OWNER_ONLY}),
+        ] {
+            let mut c = starter();
+            assert!(invariants(&c).is_empty());
+            c["governance"] = g;
+            assert!(invariants(&c).is_empty(), "{c}");
+            assert!(validate_value(&c).is_empty(), "{c}");
+        }
+    }
+
+    #[test]
+    fn governance_invariant_holds_without_the_schema_check() {
+        for (key, bad) in [
+            ("downstreamMayWaitOnHuman", json!(true)),
+            ("downstreamMayWaitOnHuman", Value::Null),
+            ("ownerOnly", json!(["merge"])),
+            (
+                "ownerOnly",
+                json!(["release", "merge", "migration", "architecture", "security"]),
+            ),
+            ("ownerOnly", Value::Null),
+        ] {
+            let mut c = starter();
+            c["governance"] = json!({ key: bad.clone() });
+            let errs = invariants(&c);
+            assert_eq!(errs.len(), 1, "{key}={bad}: {errs:?}");
+            assert_eq!(errs[0].path, format!("$.governance.{key}"));
+            assert!(errs[0].msg.contains("INVARIANT") && !errs[0].fix.is_empty());
         }
     }
 

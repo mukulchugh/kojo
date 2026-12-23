@@ -11,6 +11,7 @@ const msg = (over: Record<string, unknown> = {}) => ({
   job: { station: "maker", workItemId: "ABC-1", sha: null, freshContext: false },
   branch: "kojo/ABC-1-thing",
   baseSha: "b".repeat(40),
+  requestedBy: "desk",
   evidence: [{ kind: "telemetry", link: "https://example.invalid/trace/1" }],
   ...over,
 });

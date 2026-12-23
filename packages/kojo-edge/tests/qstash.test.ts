@@ -375,6 +375,16 @@ test("KJO-48 C4: grouped mode routes by payload.job.station, else payload.statio
   assert.deepEqual(all.u.calls.map(destinationOf), STATIONS.map((s) => "group." + s), "every station name is a valid key");
 });
 
+test("KJO-48 C4: only kojo.jobs is routed by station; every other topic keeps its own group", async () => {
+  const { u, make } = publisher({ "stationTopic.maker": "kojo.jobs.maker" });
+  const q = make();
+  const others = Object.values(TOPICS).filter((t) => t !== TOPICS.jobs);
+  for (const topic of [...others, "kojo.tracker.issue"]) {
+    await q.publish(topic, { job: { station: "maker" }, station: "maker" });
+    assert.equal(destinationOf(u.calls.at(-1)!), topic);
+  }
+});
+
 test("KJO-48 C5: a bad publishMode or stationTopic option throws with a FIX at construction", () => {
   const badModes: unknown[] = ["drect", "", "Direct", "GROUPED", "grouped ", 1, true, null];
   const badKeys = ["stationTopic.makr", "stationTopic.Maker", "stationTopic.", "stationTopic.constructor"];

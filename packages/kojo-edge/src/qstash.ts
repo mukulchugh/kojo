@@ -3,7 +3,7 @@
  *
  * - publish: POST {QSTASH_URL}/v2/publish/{destination} with "Authorization: Bearer {QSTASH_TOKEN}".
  *   options.publishMode picks the destination: "grouped" (default) is the QStash URL group named
- *   after the topic, or the stationTopic.<station> group; "direct" is this edge's own
+ *   after the topic (kojo.jobs may use a stationTopic.<station> group); "direct" is this edge's own
  *   /api/queue?topic=<topic> URL, which needs no URL group.
  * - delivery: QStash pushes each message to an HTTPS endpoint (the Vercel route /api/queue).
  *   The edge checks the Upstash-Signature JWT with verifyQStashSignature before it reads the
@@ -16,6 +16,7 @@ import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { AdapterError, webhookAllowed, type CallOptions } from "./adapter.ts";
 import { assertTopic, leaseFileName, type QueueClient } from "./queue.ts";
 import type { DedupStore } from "./relay.ts";
+import { TOPICS } from "./topics.ts";
 import { isStation, STATIONS, type AdapterSlot, type BranchLease } from "./types.ts";
 
 /** Upstash's global QStash endpoint. Set QSTASH_URL to the regional URL the console shows. */
@@ -203,7 +204,8 @@ export class QStashQueue implements QueueClient {
 
   private destination(topic: string, payload: unknown): string {
     if (this.publishMode === "direct") return deliveryUrl(directBase(envOf(this.#opts)), topic);
-    const station = stationOf(payload);
+    // Only jobs are routed: kojo.manual and kojo.dispatched records carry job.station too.
+    const station = topic === TOPICS.jobs ? stationOf(payload) : undefined;
     return (typeof station === "string" ? this.stationTopics.get(station) : undefined) ?? topic;
   }
 

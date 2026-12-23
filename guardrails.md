@@ -238,6 +238,28 @@ Every run that uses `adapters.environment` leaves the sandbox clean. The contrac
 - **No leftovers:** delete per-run scratch checkouts (review, proof and docs cleanrooms), stale build outputs and temp files.
 - **Disk budget:** `idleTtlMinutes`, `maxDiskPercent` and `maxScratchDirs` in `adapters.environment.options` have defaults, so no repo runs without limits.
 - **Proof:** a teardown reply reports the processes, scratch dirs and disk use that remain. Core refuses a reply that is missing them or is over the limits.
+- **Connectors:** teardown also removes every connector bound for the run.
+
+### Local runs
+
+`kojo sandbox` does the cleanup above for steps that run on this machine. An adapter that runs steps elsewhere owes the same.
+
+```bash
+kojo sandbox open --run KJO-1-critic                  # prints the run's scratch folder
+kojo sandbox start --run KJO-1-critic -- npm run dev  # lives until teardown or gc
+kojo sandbox exec --run KJO-1-critic -- npm test      # leaves no processes behind
+kojo sandbox teardown --run KJO-1-critic --reason post-review
+kojo sandbox gc                                       # idle and over-budget folders
+```
+
+- Clone and build inside the folder `open` prints. Steps also get it as `KOJO_RUN_DIR`, and `TMPDIR` points inside it.
+- A run is idle after `idleTtlMinutes` with no `open`, `start` or `exec`. A running `exec` counts as activity.
+- `exec` stops what its step leaves. A step over `--timeout-seconds` stops every process of the run.
+- A teardown with `step-failed` keeps the folder, without temp files, until `maxScratchDirs`, the disk budget or the idle TTL removes it.
+- `gc` runs only when called. Schedule it to catch runs that never reached teardown.
+- `gc` exits 1 and names each folder it could not delete, after collecting the rest.
+- Only Linux finds a process that left its group (`setsid`), or one whose `start` command has exited. Elsewhere, keep servers in the foreground of `start`.
+- A process that leaves its group and also clears its environment is not found. Use a VM or container for untrusted code.
 
 ## Not verified
 

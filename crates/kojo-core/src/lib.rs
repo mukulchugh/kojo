@@ -28,6 +28,7 @@ pub mod profiles;
 pub mod protocol;
 pub mod report;
 pub mod routines;
+pub mod sandbox;
 pub mod schema;
 pub mod shell;
 pub mod station_models;

@@ -147,13 +147,34 @@ impl Request {
 }
 
 /// What a teardown leaves behind.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Remaining {
     /// Processes started by the run that are still alive.
     pub processes: u64,
     pub scratch_dirs: u64,
     pub disk_percent: u64,
+}
+
+impl Remaining {
+    /// Which limit of `max` this breaks, if any.
+    pub fn over(&self, max: &CleanupPolicy) -> Option<String> {
+        if self.processes > 0 {
+            return Some(format!("teardown left {} processes", self.processes));
+        }
+        if self.scratch_dirs > max.max_scratch_dirs {
+            return Some(format!(
+                "teardown left {} scratch dirs (max {})",
+                self.scratch_dirs, max.max_scratch_dirs
+            ));
+        }
+        (self.disk_percent > max.max_disk_percent).then(|| {
+            format!(
+                "teardown left disk at {}% (max {}%)",
+                self.disk_percent, max.max_disk_percent
+            )
+        })
+    }
 }
 
 /// One adapter reply.
@@ -189,21 +210,8 @@ pub fn parse_reply(req: &Request, stdout: &str) -> Result<Reply, String> {
         let left = reply
             .remaining
             .ok_or("teardown reply does not report what remains")?;
-        let max = req.cleanup;
-        if left.processes > 0 {
-            return Err(format!("teardown left {} processes", left.processes));
-        }
-        if left.scratch_dirs > max.max_scratch_dirs {
-            return Err(format!(
-                "teardown left {} scratch dirs (max {})",
-                left.scratch_dirs, max.max_scratch_dirs
-            ));
-        }
-        if left.disk_percent > max.max_disk_percent {
-            return Err(format!(
-                "teardown left disk at {}% (max {}%)",
-                left.disk_percent, max.max_disk_percent
-            ));
+        if let Some(why) = left.over(&req.cleanup) {
+            return Err(why);
         }
     }
     Ok(reply)
@@ -301,7 +309,7 @@ fn reap(child: &mut Child, grace: Duration) {
 }
 
 /// Signal every process in a group. False when the group is already empty.
-fn signal_group(pgid: u32, signal: &str) -> bool {
+pub(crate) fn signal_group(pgid: u32, signal: &str) -> bool {
     Command::new("kill")
         .args([&format!("-{signal}"), "--", &format!("-{pgid}")])
         .stdout(Stdio::null())

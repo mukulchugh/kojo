@@ -5,6 +5,7 @@ mod doctor;
 mod gh;
 mod init;
 mod mcp;
+mod sandbox;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use kojo_core::gates::{self, Ctx};
@@ -155,6 +156,11 @@ enum Cmd {
         /// Print the plan (session, profile, policy, worktree, command, prompt); start nothing.
         #[arg(long)]
         dry_run: bool,
+    },
+    /// Per-run scratch folders on this machine: run steps in them, then reap their processes and delete them.
+    Sandbox {
+        #[command(subcommand)]
+        what: sandbox::SandboxWhat,
     },
     /// Install hash-pinned skills for a runtime.
     Install {
@@ -1155,6 +1161,7 @@ fn main() {
             dry_run,
         } => run_try(&resolve_root(repo_root.as_deref()), json, keep, dry_run),
         Cmd::CmuxRuntime { repo_root, dry_run } => run_cmux_runtime(repo_root.as_deref(), dry_run),
+        Cmd::Sandbox { what } => sandbox::run(what),
         Cmd::Install {
             harness,
             target,

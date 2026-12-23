@@ -2,12 +2,13 @@
 //!
 //! A run keeps its checkouts, artifacts and temp files under `<root>/<run id>`. Every process
 //! it starts gets its own process group, recorded in that folder, so a later call can stop it.
-//! On Linux a process that left its group is still found by the run tag in its environment.
+//! A group is signalled only while its recorded leader exists. Otherwise, and for processes that
+//! left their group, only the run tag in the environment counts, which only Linux can read.
 //! Core deletes only folders it marked, under a root it marked.
 
 use std::collections::HashSet;
 use std::fs;
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -35,15 +36,19 @@ pub struct Step {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Collected {
     pub removed: Vec<String>,
+    /// Folders that could not be deleted.
+    pub errors: Vec<String>,
     pub remaining: Remaining,
 }
 
 type DiskProbe = Box<dyn Fn(&Path) -> Option<u64>>;
+type Remover = Box<dyn Fn(&Path) -> Result<(), String>>;
 
 pub struct Sandbox {
     root: PathBuf,
     policy: CleanupPolicy,
     disk: DiskProbe,
+    remove: Remover,
 }
 
 /// `~/.cache/kojo/sandbox`, or a folder in the temp dir when there is no home.
@@ -81,6 +86,7 @@ impl Sandbox {
             root: fs::canonicalize(root).map_err(fail)?,
             policy,
             disk: Box::new(df_percent),
+            remove: Box::new(remove_tree),
         })
     }
 
@@ -143,20 +149,24 @@ impl Sandbox {
         record(&dir, &mut child)?;
         let started = Instant::now();
         let mut beat = Instant::now();
-        let status = loop {
-            match child.try_wait() {
-                Ok(None) if started.elapsed() < timeout => std::thread::sleep(POLL),
-                other => break other,
+        // The child is reaped only after the cleanup: until then no other process can take its
+        // group id, so every member of the group belongs to the step.
+        let timed_out = loop {
+            if exited(group) {
+                break false;
             }
+            if started.elapsed() >= timeout {
+                break true;
+            }
+            std::thread::sleep(POLL);
             if beat.elapsed() >= Duration::from_secs(1) {
                 // The step may have been torn down meanwhile; the wait above then ends it.
                 let _ = touch(&dir);
                 beat = Instant::now();
             }
         };
-        let timed_out = matches!(status, Ok(None));
         let left = if timed_out {
-            self.stop(|| self.run_processes(&dir))?
+            self.stop(|| self.run_processes(&dir, Some(group)))?
         } else {
             self.stop(|| processes(&[(group, None)], STEP_TAG, &token))?
         };
@@ -180,18 +190,18 @@ impl Sandbox {
         if exists && !marked(&dir) {
             return Err(format!("{} is not a run folder", dir.display()));
         }
-        let left = self.stop(|| self.run_processes(&dir))?;
+        let left = self.stop(|| self.run_processes(&dir, None))?;
         if exists {
             remove_tree(&dir.join("tmp"))?;
             // With a survivor the folder stays, so a later call still has its record.
             if left == 0 && reason == Reason::StepFailed {
-                let retained = dir.join(RUN_MARKER).join("retained");
-                fs::write(retained, "failed step\n").map_err(|e| e.to_string())?;
+                write_marker(&dir, "retained", "failed step\n").map_err(|e| e.to_string())?;
                 touch(&dir).map_err(|e| e.to_string())?;
             } else if left == 0 {
-                remove_tree(&dir)?;
+                self.delete(&dir)?;
             }
         }
+        // Another run's folder that will not go is not this teardown's failure; gc reports it.
         self.trim()?;
         self.remaining(left)
     }
@@ -200,21 +210,28 @@ impl Sandbox {
     /// budget. A run with a fresh heartbeat that was not torn down is never removed.
     pub fn gc(&self, now: SystemTime) -> Result<Collected, String> {
         let ttl = Duration::from_secs(self.policy.idle_ttl_minutes.saturating_mul(60));
-        let (mut removed, mut left) = (Vec::new(), 0);
+        let (mut removed, mut errors, mut left) = (Vec::new(), Vec::new(), 0);
         for (run, dir) in self.runs()? {
             if now.duration_since(heartbeat(&dir)).unwrap_or_default() <= ttl {
                 continue;
             }
-            let alive = self.stop(|| self.run_processes(&dir))?;
+            let alive = self.stop(|| self.run_processes(&dir, None))?;
             if alive == 0 {
-                remove_tree(&dir)?;
-                removed.push(run);
+                match self.delete(&dir) {
+                    Ok(()) => removed.push(run),
+                    Err(e) => errors.push(e),
+                }
             }
             left += alive;
         }
-        removed.extend(self.trim()?);
+        let (trimmed, failed) = self.trim()?;
+        removed.extend(trimmed);
+        errors.extend(failed);
+        errors.sort();
+        errors.dedup();
         Ok(Collected {
             removed,
+            errors,
             remaining: self.remaining(left)?,
         })
     }
@@ -252,19 +269,31 @@ impl Sandbox {
     }
 
     /// Delete retained folders, oldest first, while there are too many or the disk is too full.
-    fn trim(&self) -> Result<Vec<String>, String> {
-        let mut kept = self.retained()?.into_iter();
-        let mut removed = Vec::new();
-        while kept.len() > 0
-            && (kept.len() as u64 > self.policy.max_scratch_dirs
-                || self.disk_percent()? > self.policy.max_disk_percent)
-        {
-            if let Some((run, dir)) = kept.next() {
-                remove_tree(&dir)?;
-                removed.push(run);
+    /// Returns what it removed and what it could not.
+    fn trim(&self) -> Result<(Vec<String>, Vec<String>), String> {
+        let kept = self.retained()?;
+        let mut count = kept.len() as u64;
+        let (mut removed, mut errors) = (Vec::new(), Vec::new());
+        for (run, dir) in kept {
+            if count <= self.policy.max_scratch_dirs
+                && self.disk_percent()? <= self.policy.max_disk_percent
+            {
+                break;
+            }
+            match self.delete(&dir) {
+                Ok(()) => {
+                    removed.push(run);
+                    count -= 1;
+                }
+                Err(e) => errors.push(e),
             }
         }
-        Ok(removed)
+        Ok((removed, errors))
+    }
+
+    /// Delete a run folder. One that fails keeps its marker, so a later call finds it again.
+    fn delete(&self, dir: &Path) -> Result<(), String> {
+        (self.remove)(dir).inspect_err(|_| drop(fs::create_dir_all(dir.join(RUN_MARKER))))
     }
 
     fn remaining(&self, processes: u64) -> Result<Remaining, String> {
@@ -275,9 +304,10 @@ impl Sandbox {
         })
     }
 
-    fn run_processes(&self, dir: &Path) -> Result<Vec<u32>, String> {
+    /// `held` is a group whose leader is our own unreaped child.
+    fn run_processes(&self, dir: &Path, held: Option<u32>) -> Result<Vec<u32>, String> {
         let records = fs::read_dir(dir.join(RUN_MARKER));
-        let groups: Vec<(u32, Option<String>)> = records
+        let mut groups: Vec<(u32, Option<String>)> = records
             .into_iter()
             .flatten()
             .filter_map(Result::ok)
@@ -291,6 +321,7 @@ impl Sandbox {
                 Some((group, Some(fs::read_to_string(e.path()).ok()?)))
             })
             .collect();
+        groups.extend(held.map(|group| (group, None)));
         processes(&groups, RUN_TAG, &dir.to_string_lossy())
     }
 
@@ -324,13 +355,45 @@ fn marked(dir: &Path) -> bool {
 }
 
 fn touch(dir: &Path) -> std::io::Result<()> {
-    fs::write(dir.join(RUN_MARKER).join("heartbeat"), "\n")
+    write_marker(dir, "heartbeat", "\n")
+}
+
+/// Write a file in the run's marker folder. A symlink there is refused, and the text goes to a
+/// new file renamed into place, so nothing is ever written through a link.
+fn write_marker(dir: &Path, name: &str, text: &str) -> std::io::Result<()> {
+    let marker = dir.join(RUN_MARKER);
+    let path = marker.join(name);
+    let link = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.is_symlink());
+    if link(&marker) || link(&path) {
+        let why = format!("{} is a symlink", path.display());
+        return Err(std::io::Error::other(why));
+    }
+    let next = marker.join(format!("new-{}", unique()));
+    fs::File::create_new(&next)?.write_all(text.as_bytes())?;
+    fs::rename(next, path)
+}
+
+/// Whether our child has exited, checked without reaping it.
+fn exited(pid: u32) -> bool {
+    if cfg!(target_os = "linux") {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat"));
+        return stat.map_or(true, |s| {
+            s.rsplit_once(") ").is_some_and(|x| x.1.starts_with('Z'))
+        });
+    }
+    let ps = Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output();
+    ps.is_ok_and(|o| {
+        let stat = String::from_utf8_lossy(&o.stdout);
+        stat.trim().is_empty() || stat.trim().starts_with('Z')
+    })
 }
 
 /// Last activity. A folder whose time cannot be read counts as fresh, so it is kept.
 fn heartbeat(dir: &Path) -> SystemTime {
     let marker = dir.join(RUN_MARKER);
-    fs::metadata(marker.join("heartbeat"))
+    fs::symlink_metadata(marker.join("heartbeat"))
         .or_else(|_| fs::metadata(&marker))
         .and_then(|m| m.modified())
         .unwrap_or_else(|_| SystemTime::now())
@@ -362,11 +425,8 @@ fn record(dir: &Path, child: &mut Child) -> Result<(), String> {
     let pid = child.id();
     let saved = snapshot().and_then(|all| {
         let started = all.into_iter().find(|p| p.pid == pid);
-        fs::write(
-            dir.join(RUN_MARKER).join(format!("group-{pid}")),
-            started.map_or_else(|| "-".into(), |p| p.started),
-        )
-        .map_err(|e| e.to_string())
+        let started = started.map_or_else(|| "-".into(), |p| p.started);
+        write_marker(dir, &format!("group-{pid}"), &started).map_err(|e| e.to_string())
     });
     saved.map_err(|e| {
         signal_group(pid, "KILL");
@@ -413,7 +473,8 @@ fn snapshot() -> Result<Vec<Proc>, String> {
 }
 
 /// Live processes in the given groups, or carrying `tag=value`. Never this process, its
-/// parents or its own group. A group with a start time is skipped if its pid was reused.
+/// parents or its own group. A group counts only while its leader exists (alive, or our
+/// unreaped child) and started when recorded: after that its id can name a stranger's group.
 fn processes(groups: &[(u32, Option<String>)], tag: &str, value: &str) -> Result<Vec<u32>, String> {
     let all = snapshot()?;
     let find = |pid: u32| all.iter().find(|p| p.pid == pid);
@@ -429,9 +490,8 @@ fn processes(groups: &[(u32, Option<String>)], tag: &str, value: &str) -> Result
         .filter(|(group, started)| {
             *group > 1
                 && Some(*group) != own_group
-                && started
-                    .as_ref()
-                    .is_none_or(|s| find(*group).is_none_or(|leader| &leader.started == s))
+                && find(*group)
+                    .is_some_and(|leader| started.as_ref().is_none_or(|s| &leader.started == s))
         })
         .map(|(group, _)| *group)
         .collect();
@@ -590,13 +650,8 @@ mod tests {
     #[test]
     fn a_failed_step_keeps_its_folder_without_temp_files_up_to_the_cap() {
         let t = tempfile::tempdir().unwrap();
-        let s = sandbox(
-            t.path(),
-            CleanupPolicy {
-                max_scratch_dirs: 2,
-                ..policy()
-            },
-        );
+        let mut s = sandbox(t.path(), policy());
+        s.policy.max_scratch_dirs = 2;
         for (i, id) in ["first", "second", "third"].into_iter().enumerate() {
             let dir = s.open(id).unwrap();
             fs::write(dir.join("log"), "why it failed").unwrap();
@@ -610,19 +665,9 @@ mod tests {
             assert!(s.root.join(id).join("log").is_file());
             assert!(!s.root.join(id).join("tmp").exists());
         }
-        let none = sandbox(
-            t.path(),
-            CleanupPolicy {
-                max_scratch_dirs: 0,
-                ..policy()
-            },
-        );
-        assert_eq!(
-            none.teardown("second", Reason::StepFailed)
-                .unwrap()
-                .scratch_dirs,
-            0
-        );
+        s.policy.max_scratch_dirs = 0;
+        let left = s.teardown("second", Reason::StepFailed).unwrap();
+        assert_eq!(left.scratch_dirs, 0);
         assert!(!s.root.join("third").exists());
     }
 
@@ -635,6 +680,8 @@ mod tests {
             "sleep 60 & echo $! > PID",
             "trap '' TERM; sleep 60 & echo $! > PID",
             "sleep 60 & echo $! > PID; exit 7",
+            // No environment to tag it by: only the held group finds it.
+            "env -i sleep 60 & echo $! > PID",
         ]
         .iter()
         .enumerate()
@@ -659,13 +706,7 @@ mod tests {
             started.elapsed() < Duration::from_secs(30),
             "not waited out"
         );
-        assert_eq!(
-            step,
-            Step {
-                code: None,
-                timed_out: true
-            }
-        );
+        assert!(step.timed_out && step.code.is_none(), "{step:?}");
         assert!(!alive(pid_in(&file)));
         assert!(!alive(preview));
         assert!(s.root.join("r").exists(), "the caller still tears down");
@@ -807,6 +848,91 @@ mod tests {
             assert!(s.teardown(bad, Reason::PostMerge).is_err(), "{bad:?}");
         }
         assert!(s.open("KJO-52.proof_1").is_ok());
+    }
+
+    /// A group whose leader has exited, leaving one member: (group id, member pid).
+    fn leaderless(pid_file: &Path, run_dir: Option<&Path>) -> (u32, u32) {
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            &format!("sleep 60 & echo $! > {}", pid_file.display()),
+        ]);
+        cmd.envs(run_dir.map(|d| (RUN_TAG, d)));
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+        let mut leader = cmd.spawn().unwrap();
+        leader.wait().unwrap();
+        (leader.id(), pid_in(pid_file))
+    }
+
+    #[test]
+    fn a_leaderless_group_is_signalled_only_by_run_tag() {
+        let t = tempfile::tempdir().unwrap();
+        let s = sandbox(t.path(), policy());
+        let dir = s.open("r").unwrap();
+        // The recorded id now names a stranger's group, and that group's leader is gone.
+        let (reused, stranger) = leaderless(&t.path().join("stranger"), None);
+        let (group, ours) = leaderless(&t.path().join("ours"), Some(&dir));
+        for id in [reused, group] {
+            write_marker(&dir, &format!("group-{id}"), "Thu Jan 1 00:00:00 1970").unwrap();
+        }
+        s.teardown("r", Reason::StepComplete).unwrap();
+        assert!(alive(stranger), "nothing proves it is ours");
+        assert_eq!(alive(ours), !cfg!(target_os = "linux"));
+        signal("KILL", &[stranger, ours]);
+    }
+
+    #[test]
+    fn an_undeletable_run_does_not_wedge_gc_or_other_teardowns() {
+        let t = tempfile::tempdir().unwrap();
+        let mut s = sandbox(t.path(), policy());
+        s.remove = Box::new(|dir| {
+            if !dir.ends_with("stuck") {
+                return remove_tree(dir);
+            }
+            // A partial delete that got as far as the marker.
+            remove_tree(&dir.join(RUN_MARKER))?;
+            Err("cannot delete stuck".into())
+        });
+        s.open("stuck").unwrap();
+        s.teardown("stuck", Reason::StepFailed).unwrap();
+        s.policy.max_scratch_dirs = 0;
+        s.open("clean").unwrap();
+        assert!(s.teardown("clean", Reason::StepComplete).is_ok());
+        assert!(marked(&s.root.join("stuck")), "found again next time");
+
+        s.policy.max_scratch_dirs = 3;
+        let preview = server(&s, "z", &t.path().join("pid"));
+        s.open("kept").unwrap();
+        s.teardown("kept", Reason::StepFailed).unwrap();
+        s.open("a").unwrap();
+        s.open("stuck").unwrap();
+        for id in ["a", "stuck", "z"] {
+            age(&s, id, 31);
+        }
+        // Over the disk budget, so only trim removes the kept folder.
+        let s = s.with_disk_probe(|_| Some(95));
+        let mut done = s.gc(SystemTime::now()).unwrap();
+        done.removed.sort();
+        assert_eq!(done.removed, ["a", "kept", "z"]);
+        assert_eq!(done.errors, ["cannot delete stuck"]);
+        assert!(!alive(preview));
+    }
+
+    #[test]
+    fn marker_files_are_never_written_through_a_symlink() {
+        let t = tempfile::tempdir().unwrap();
+        let s = sandbox(t.path(), policy());
+        let victim = t.path().join("victim");
+        fs::write(&victim, "keep").unwrap();
+        let plant = format!("ln -sf {} $KOJO_RUN_DIR/.kojo-run/", victim.display());
+        // Planted by a running step, as the heartbeat and then as the retained flag.
+        assert_eq!(run(&s, "r", &format!("{plant}heartbeat")).code, Some(0));
+        assert!(s.open("r").is_err(), "refused, not followed");
+        std::os::unix::fs::symlink(&victim, s.root.join("r/.kojo-run/retained")).unwrap();
+        assert!(s.teardown("r", Reason::StepFailed).is_err());
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep");
+        s.teardown("r", Reason::PostMerge).unwrap();
+        assert!(!s.root.join("r").exists() && victim.is_file());
     }
 
     #[test]

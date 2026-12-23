@@ -249,7 +249,7 @@ type Parse<T> = (v: unknown, at: string) => T;
 function text(ok: (s: string) => boolean, rule: string): Parse<string> {
   return (v, at) => {
     if (typeof v !== "string" || !ok(v)) throw new Error(at + " " + rule);
-    if (v.includes(EM_DASH)) throw new Error(at + " contains an em dash");
+    if (/[\u2014\p{Cs}]/u.test(v)) throw new Error(at + " contains an em dash or a lone surrogate");
     return v;
   };
 }

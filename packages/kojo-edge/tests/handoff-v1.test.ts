@@ -38,7 +38,7 @@ test("c4 rejects invalid", () => {
     mutate(bad, row);
     assert.throws(() => parseHandoffV1(bad), (e: Error) => e.message.includes(row.token), JSON.stringify(row));
   }
-  for (const bad of [null, "kojo.handoff/v1", [table.valid], { ...table.valid, contextDigest: [["docs/plan.md", "c".repeat(40)]] }, { ...table.valid, decisions: new Array(1) }]) {
+  for (const bad of [null, "kojo.handoff/v1", [table.valid], { ...table.valid, contextDigest: [["docs/plan.md", "c".repeat(40)]] }, { ...table.valid, decisions: new Array(1) }, { ...table.valid, why: "lone \ud800 surrogate" }]) {
     assert.throws(() => parseHandoffV1(bad), Error, JSON.stringify(bad));
   }
 });

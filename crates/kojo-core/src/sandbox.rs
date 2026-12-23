@@ -3,7 +3,8 @@
 //! A run keeps its checkouts, artifacts and temp files under `<root>/<run id>`. Every process
 //! it starts gets its own process group, recorded in that folder, so a later call can stop it.
 //! A group is signalled only while its recorded leader exists. Otherwise, and for processes that
-//! left their group, only the run tag in the environment counts, which only Linux can read.
+//! left their group, only the run tag in the environment counts, which only Linux can read. A
+//! process found once is followed by pid and start time until that cleanup ends.
 //! Core deletes only folders it marked, under a root it marked.
 
 use std::collections::HashSet;
@@ -166,9 +167,9 @@ impl Sandbox {
             }
         };
         let left = if timed_out {
-            self.stop(|| self.run_processes(&dir, Some(group)))?
+            self.stop(|known| self.run_processes(&dir, Some(group), known))?
         } else {
-            self.stop(|| processes(&[(group, None)], STEP_TAG, &token))?
+            self.stop(|known| processes(&[(group, None)], STEP_TAG, &token, known))?
         };
         if left > 0 {
             return Err(format!("the step left {left} processes running"));
@@ -190,7 +191,7 @@ impl Sandbox {
         if exists && !marked(&dir) {
             return Err(format!("{} is not a run folder", dir.display()));
         }
-        let left = self.stop(|| self.run_processes(&dir, None))?;
+        let left = self.stop(|known| self.run_processes(&dir, None, known))?;
         if exists {
             remove_tree(&dir.join("tmp"))?;
             // With a survivor the folder stays, so a later call still has its record.
@@ -215,7 +216,7 @@ impl Sandbox {
             if now.duration_since(heartbeat(&dir)).unwrap_or_default() <= ttl {
                 continue;
             }
-            let alive = self.stop(|| self.run_processes(&dir, None))?;
+            let alive = self.stop(|known| self.run_processes(&dir, None, known))?;
             if alive == 0 {
                 match self.delete(&dir) {
                     Ok(()) => removed.push(run),
@@ -305,7 +306,12 @@ impl Sandbox {
     }
 
     /// `held` is a group whose leader is our own unreaped child.
-    fn run_processes(&self, dir: &Path, held: Option<u32>) -> Result<Vec<u32>, String> {
+    fn run_processes(
+        &self,
+        dir: &Path,
+        held: Option<u32>,
+        known: &[Proc],
+    ) -> Result<Vec<Proc>, String> {
         let records = fs::read_dir(dir.join(RUN_MARKER));
         let mut groups: Vec<(u32, Option<String>)> = records
             .into_iter()
@@ -322,30 +328,32 @@ impl Sandbox {
             })
             .collect();
         groups.extend(held.map(|group| (group, None)));
-        processes(&groups, RUN_TAG, &dir.to_string_lossy())
+        processes(&groups, RUN_TAG, &dir.to_string_lossy(), known)
     }
 
     /// Ask what `find` returns to stop, force after `killGraceSeconds`. Returns the survivors.
-    fn stop(&self, find: impl Fn() -> Result<Vec<u32>, String>) -> Result<u64, String> {
-        let mut pids = find()?;
-        if !pids.is_empty() {
-            signal("TERM", &pids);
+    /// Each listing gets the one before it, so a process found once is followed until it is
+    /// gone, even when its group's leader exits first.
+    fn stop(&self, find: impl Fn(&[Proc]) -> Result<Vec<Proc>, String>) -> Result<u64, String> {
+        let mut found = find(&[])?;
+        if !found.is_empty() {
+            signal("TERM", &pids(&found));
             let deadline = Instant::now() + Duration::from_secs(self.policy.kill_grace_seconds);
-            while !pids.is_empty() && Instant::now() < deadline {
+            while !found.is_empty() && Instant::now() < deadline {
                 std::thread::sleep(POLL);
-                pids = find()?;
+                found = find(&found)?;
             }
             // Again each round: a process may fork between the listing and the signal.
             for _ in 0..40 {
-                if pids.is_empty() {
+                if found.is_empty() {
                     break;
                 }
-                signal("KILL", &pids);
+                signal("KILL", &pids(&found));
                 std::thread::sleep(POLL);
-                pids = find()?;
+                found = find(&found)?;
             }
         }
-        Ok(pids.len() as u64)
+        Ok(found.len() as u64)
     }
 }
 
@@ -443,6 +451,10 @@ struct Proc {
     started: String,
 }
 
+fn pids(all: &[Proc]) -> Vec<u32> {
+    all.iter().map(|p| p.pid).collect()
+}
+
 fn snapshot() -> Result<Vec<Proc>, String> {
     let child = Command::new("ps")
         .args(["-A", "-o", "pid=,ppid=,pgid=,stat=,lstart="])
@@ -475,7 +487,14 @@ fn snapshot() -> Result<Vec<Proc>, String> {
 /// Live processes in the given groups, or carrying `tag=value`. Never this process, its
 /// parents or its own group. A group counts only while its leader exists (alive, or our
 /// unreaped child) and started when recorded: after that its id can name a stranger's group.
-fn processes(groups: &[(u32, Option<String>)], tag: &str, value: &str) -> Result<Vec<u32>, String> {
+/// Processes in `known` (an earlier listing) count while the same pid has the same start time,
+/// and so do the children they have in their own group.
+fn processes(
+    groups: &[(u32, Option<String>)],
+    tag: &str,
+    value: &str,
+    known: &[Proc],
+) -> Result<Vec<Proc>, String> {
     let all = snapshot()?;
     let find = |pid: u32| all.iter().find(|p| p.pid == pid);
     let me = std::process::id();
@@ -496,11 +515,22 @@ fn processes(groups: &[(u32, Option<String>)], tag: &str, value: &str) -> Result
         .map(|(group, _)| *group)
         .collect();
     let entry = format!("{tag}={value}");
-    Ok(all
+    let same = |p: &Proc| {
+        known
+            .iter()
+            .any(|k| k.pid == p.pid && k.started == p.started)
+    };
+    let kept: HashSet<(u32, u32)> = all
         .iter()
+        .filter(|p| same(p))
+        .map(|p| (p.pid, p.group))
+        .collect();
+    let followed =
+        |p: &Proc| kept.contains(&(p.pid, p.group)) || kept.contains(&(p.parent, p.group));
+    Ok(all
+        .into_iter()
         .filter(|p| !p.zombie && p.pid > 1 && !family.contains(&p.pid))
-        .filter(|p| groups.contains(&p.group) || tagged(p.pid, &entry))
-        .map(|p| p.pid)
+        .filter(|p| groups.contains(&p.group) || followed(p) || tagged(p.pid, &entry))
         .collect())
 }
 
@@ -879,6 +909,59 @@ mod tests {
         assert!(alive(stranger), "nothing proves it is ours");
         assert_eq!(alive(ours), !cfg!(target_os = "linux"));
         signal("KILL", &[stranger, ours]);
+    }
+
+    /// The leader obeys TERM and is reaped at once, as init does for a server whose starter has
+    /// exited. What ignores TERM then has no leader, and no tag (env -i), to be found by.
+    #[test]
+    fn a_child_that_ignores_term_is_killed_after_its_leader_is_reaped() {
+        let t = tempfile::tempdir().unwrap();
+        let s = sandbox(t.path(), policy());
+        for (i, script) in [
+            "(trap '' TERM; exec env -i sleep 60) & echo $! > PID; wait",
+            // Its sleeps start after the leader is gone, so no earlier listing has them.
+            "env -i sh -c 'trap \"\" TERM; while :; do sleep 0.3; done' & echo $! > PID; wait",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let dir = s.open("r").unwrap();
+            let file = t.path().join(format!("pid{i}"));
+            let script = script.replace("PID", &file.display().to_string());
+            let mut leader = command(&dir, &sh(&script)).unwrap().spawn().unwrap();
+            record(&dir, &mut leader).unwrap();
+            let group = leader.id();
+            let child = pid_in(&file);
+            std::thread::sleep(Duration::from_millis(200)); // the trap is set
+            let reaper = std::thread::spawn(move || leader.wait());
+            let left = s.teardown("r", Reason::StepComplete).unwrap();
+            reaper.join().unwrap().unwrap();
+            let all = snapshot().unwrap();
+            let members = all.iter().filter(|p| p.group == group && !p.zombie);
+            let members: Vec<u32> = members.map(|p| p.pid).collect();
+            signal("KILL", &members);
+            assert!(members.is_empty(), "script {i} left {members:?} of {child}");
+            assert_eq!(left.processes, 0);
+        }
+    }
+
+    #[test]
+    fn a_known_process_counts_only_with_the_same_start_time() {
+        let mut cmd = Command::new("sleep");
+        cmd.arg("60");
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+        let mut child = cmd.spawn().unwrap();
+        let pid = child.id();
+        let found = |known: &[Proc]| pids(&processes(&[], RUN_TAG, "/no/such/run", known).unwrap());
+        let mut known = snapshot().unwrap();
+        known.retain(|p| p.pid == pid);
+        let same = found(&known);
+        known[0].started = "Thu Jan 1 00:00:00 1970".into();
+        let reused = found(&known);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(same, [pid]);
+        assert!(reused.is_empty(), "a reused pid is a stranger");
     }
 
     #[test]

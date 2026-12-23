@@ -180,6 +180,8 @@ kojo init  ->  kojo init --baseline  ->  kojo doctor  ->  kojo try  ->  kojo ins
 | `kojo station list\|print NAME` | 0 | 2 unknown station |
 | `kojo routines list\|print\|prompt\|install` | 0 | 1 or 2 unknown runtime or routine |
 | `kojo mcp` | stdio JSON-RPC server (read-only tools) | |
+| `kojo sandbox open\|start\|teardown\|gc` | 0 | 1 refused, or cleanup left more than the limits allow |
+| `kojo sandbox exec -- CMD` | the step's code | 124 step timed out, 1 refused |
 
 - `kojo check ready` reads a normalized `PrSnapshot` from the vcs adapter: the edge passes `--snapshot`, and `--pr N` builds one with the gh CLI (manual mode, no edge). A read that fails is unknown. Gates never call a vendor API.
 

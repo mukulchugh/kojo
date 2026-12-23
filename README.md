@@ -107,6 +107,7 @@ Run `kojo <command> --help` for all flags. Most failures print a `FIX:` line.
 | `kojo routines print <runtime>` | Prints routines for `cron`, `claude-code`, `grok-bot` or `github-actions`. |
 | `kojo mcp` | Starts a read-only MCP server on stdio. |
 | `kojo cmux-runtime` | Starts one station run in [cmux](#run-stations-on-cmux). |
+| `kojo sandbox` | Runs a station's steps in a scratch folder, then removes its processes and files. |
 | `kojo validate`, `kojo lint skills` | Check the content of this repo. |
 
 ### The guard

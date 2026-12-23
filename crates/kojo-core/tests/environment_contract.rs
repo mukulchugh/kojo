@@ -102,11 +102,17 @@ fn new_config_names_no_runtime_or_vendor() {
         "url-template",
     ];
     let new_text = [
-        schema().pointer(ENVIRONMENT).unwrap().to_string(),
-        include_str!("../src/environment.rs").to_string(),
+        ENVIRONMENT,
+        "/properties/connectors",
+        "/properties/stationProfiles",
+        "/$defs/connector",
+        "/$defs/stationProfile",
     ]
+    .map(|p| schema().pointer(p).unwrap().to_string())
     .join("\n")
-    .to_ascii_lowercase();
+        + include_str!("../src/environment.rs")
+        + include_str!("../src/profiles.rs");
+    let new_text = new_text.to_ascii_lowercase();
     let words: Vec<&str> = new_text
         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
         .collect();

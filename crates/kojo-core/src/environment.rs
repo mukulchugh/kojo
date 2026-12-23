@@ -5,6 +5,8 @@
 //!
 //! Hygiene every adapter owes:
 //! - Every request carries the effective [`CleanupPolicy`].
+//! - `bindConnectors` carries a run's whole connector set and replaces the one before. With
+//!   `stationProfiles`, give each connector the profile's mode, not the connector's own.
 //! - `teardown` ends every run (see [`Reason`]). The adapter stops every process the run
 //!   started, removes per-run scratch checkouts, temp files and stale build outputs, and
 //!   reports what [`Remaining`]. It never deletes the saved environment the id points at.
@@ -18,6 +20,8 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::profiles;
 
 /// Shape of a saved environment id. The schema holds the same pattern.
 pub const ENVIRONMENT_ID_PATTERN: &str = "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$";
@@ -135,9 +139,8 @@ impl Request {
         if self.reason.is_some() != (self.op == Op::Teardown) {
             return Some("teardown needs a reason, and only teardown takes one".into());
         }
-        if !self.connectors.is_empty() {
-            // Fail closed: kojo.json cannot declare connectors yet, so none can be checked.
-            return Some("no connector is declared, so none can be bound".into());
+        if self.op != Op::BindConnectors && !self.connectors.is_empty() {
+            return Some("only bindConnectors may carry connectors".into());
         }
         None
     }
@@ -210,6 +213,11 @@ pub fn parse_reply(req: &Request, stdout: &str) -> Result<Reply, String> {
 pub fn call(cfg: &Value, req: &Request, timeout: Duration) -> Result<Reply, String> {
     if let Some(p) = req.problem() {
         return Err(p);
+    }
+    if req.op == Op::BindConnectors {
+        if let Some(p) = profiles::bind_problem(cfg, &req.profile, &req.connectors) {
+            return Err(p);
+        }
     }
     let command = cfg
         .pointer("/adapters/environment/command")

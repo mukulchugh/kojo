@@ -949,6 +949,54 @@
           "$ref": "#/$defs/stationOverride"
         }
       }
+    },
+    "planning": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Evidence-driven planning and Spec placement. Absent means the defaults.",
+      "properties": {
+        "evidence": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "required": {
+              "const": true,
+              "default": true,
+              "x-kojo-invariant": "Every card needs attached evidence before Spec freezes or Maker builds. No exception for small or urgent fixes."
+            },
+            "kinds": {
+              "const": [
+                "prod-signal",
+                "telemetry",
+                "metrics",
+                "benchmark",
+                "bug-repro",
+                "inquiry-brief"
+              ],
+              "default": [
+                "prod-signal",
+                "telemetry",
+                "metrics",
+                "benchmark",
+                "bug-repro",
+                "inquiry-brief"
+              ],
+              "x-kojo-invariant": "Only real data or research evidence counts."
+            }
+          }
+        },
+        "specPlacement": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "remoteOnly": {
+              "const": true,
+              "default": true,
+              "x-kojo-invariant": "Spec planning and freezing run only in the configured remote sandbox through the runtime adapter, never locally."
+            }
+          }
+        }
+      }
     }
   },
   "$defs": {

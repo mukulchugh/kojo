@@ -51,6 +51,13 @@ fn environment_bind_connectors_rule_of_two() {
         "inquiry": {"access": {"chat": "none", "comms_readonly": "read"}},
         "sentinel": {}
     });
+    // Without stationProfiles, only the connector's own mode says it writes cards.
+    let mut cards = solo.clone();
+    cards["connectors"]["board"]["mode"] = json!("card_write");
+    cards["connectors"]["mail"] = json!({"slot": "email_readonly", "mode": "read"});
+    let mut desk = cards.clone();
+    desk["stationProfiles"] =
+        json!({"desk": {"access": {"email_readonly": "read", "tracker": "card_write"}}});
     let mut shared = solo.clone();
     shared["adapters"]["environment"]["options"] = json!({"isolatePerRepo": false});
     let mut broken = cfg.clone();
@@ -69,6 +76,10 @@ fn environment_bind_connectors_rule_of_two() {
         (&solo, "maker", &["chat"], "Rule of Two"),
         (&solo, "maker.fix", &["chat"], "Rule of Two"),
         (&solo, "sentinel", &["code", "chat"], "Rule of Two"),
+        (&cards, "watch", &["chat", "board"], "Rule of Two"),
+        (&cards, "watch", &["board", "mail"], "Rule of Two"),
+        (&desk, "desk", &["mail", "board"], "Rule of Two"),
+        (&desk, "desk", &["mail"], "Rule of Two"),
         (&cfg, "maker.fix", &["code"], "deny-all"),
         (&cfg, "desk", &[], "deny-all"),
         (&cfg, "maker.a.b", &["code"], "unknown profile"),
@@ -95,6 +106,7 @@ fn environment_bind_connectors_rule_of_two() {
         (&cfg, "watch.signals", &["chat"]),
         (&solo, "watch", &["chat", "board"]),
         (&solo, "maker", &["code"]),
+        (&cards, "watch", &["board"]),
     ] {
         let (out, ran) = bind(cfg, Op::BindConnectors, profile, names);
         assert!(out.is_ok() && ran, "{profile} {names:?}: {out:?}");

@@ -30,6 +30,7 @@ pub mod report;
 pub mod routines;
 pub mod schema;
 pub mod shell;
+pub mod station_models;
 pub mod stations;
 pub mod try_run;
 

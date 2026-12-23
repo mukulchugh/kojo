@@ -147,6 +147,7 @@ pub fn validate_value(cfg: &Value) -> Vec<Diag> {
     }
     if cfg.is_object() && errs.is_empty() {
         errs.extend(invariants(cfg));
+        errs.extend(crate::station_models::check(cfg));
         errs.extend(semantic(cfg));
         errs.extend(adapters::check(cfg));
         errs.extend(profiles::check(cfg));

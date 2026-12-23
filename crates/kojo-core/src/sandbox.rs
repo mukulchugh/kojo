@@ -384,6 +384,13 @@ impl Sandbox {
                     break;
                 }
                 signal("KILL", &pids(&found));
+                #[cfg(unix)]
+                for g in found.iter().map(|p| p.group).collect::<HashSet<_>>() {
+                    // SAFETY: getpgrp only reads this process's group id.
+                    if g > 1 && g != unsafe { libc::getpgrp() as u32 } {
+                        signal_group(g, "KILL");
+                    }
+                }
                 std::thread::sleep(POLL);
                 found = find(&found)?;
             }

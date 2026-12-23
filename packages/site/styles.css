@@ -1,0 +1,270 @@
+:root {
+  --paper: #ffebc8;
+  --ink: #122b39;
+  --vermilion: #ef3919;
+  --hairline: rgba(255, 235, 200, 0.4);
+  --bg: var(--paper);
+  --fg: var(--ink);
+  --line: var(--ink);
+  --mono: Menlo, monospace;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: var(--ink);
+    --fg: var(--paper);
+    --line: var(--hairline);
+  }
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font: 16px/24px "Helvetica Neue", Helvetica, Arial, sans-serif;
+  -webkit-text-size-adjust: 100%;
+}
+
+::selection, .skip, .button {
+  background: var(--fg);
+  color: var(--bg);
+}
+
+:focus-visible {
+  outline: 3px solid var(--vermilion);
+  outline-offset: 2px;
+}
+
+main:focus { outline: none; }
+
+img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+}
+
+h1, h2, h3, p, ul, ol, pre { margin: 0; }
+
+h1, h2, h3 {
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  text-wrap: balance;
+}
+
+h1 {
+  font-size: clamp(48px, 7vw, 88px);
+  line-height: 1;
+  letter-spacing: -0.04em;
+}
+
+h2 {
+  font-size: clamp(32px, 4vw, 48px);
+  line-height: 1.1;
+}
+
+h3 {
+  font-size: 20px;
+  line-height: 24px;
+}
+
+p { max-width: 65ch; }
+
+ul, ol {
+  padding: 0;
+  list-style: none;
+}
+
+a {
+  color: inherit;
+  text-underline-offset: 4px;
+}
+
+a:hover { text-decoration-thickness: 2px; }
+
+code, pre {
+  font-family: var(--mono);
+  font-size: 16px;
+}
+
+.wrap {
+  max-width: 1200px;
+  margin-inline: auto;
+  padding-inline: 16px;
+}
+
+.skip {
+  position: absolute;
+  top: -64px;
+  left: 16px;
+  padding: 8px 16px;
+}
+
+.skip:focus { top: 16px; }
+
+.masthead, .masthead ul, .home, .actions, footer ul {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+}
+
+.masthead {
+  justify-content: space-between;
+  padding-block: 16px;
+}
+
+.masthead nav a {
+  display: block;
+  padding-block: 8px;
+  font-weight: 500;
+}
+
+.masthead nav a:not(:hover) { text-decoration: none; }
+
+.home, .name {
+  font-size: 24px;
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  text-decoration: none;
+}
+
+.hero, .split {
+  display: grid;
+  gap: 32px;
+  padding-block: 0 64px;
+}
+
+/* The artwork carries its own paper, so it needs an edge on either theme. */
+.print {
+  width: 100%;
+  border: 2px solid var(--line);
+  border-radius: 4px;
+}
+
+.pitch, .prose, footer .wrap {
+  display: grid;
+  gap: 16px;
+}
+
+.pitch, .prose {
+  font-size: 20px;
+  line-height: 32px;
+}
+
+.pitch { font-weight: 500; }
+
+.button {
+  padding: 8px 16px;
+  border: 2px solid var(--fg);
+  border-radius: 4px;
+  font-size: 16px;
+  font-weight: 700;
+  line-height: 24px;
+  text-decoration: none;
+}
+
+.button.quiet {
+  background: var(--bg);
+  color: var(--fg);
+}
+
+.button:hover { text-decoration: underline; }
+
+.split { padding-top: 64px; }
+
+.split::before {
+  content: "";
+  grid-column: 1 / -1;
+  border-top: 2px solid var(--line);
+}
+
+.stations li {
+  display: grid;
+  gap: 8px;
+  padding-block: 16px;
+  border-bottom: 1px solid var(--line);
+}
+
+.stations li:first-child { padding-top: 0; }
+
+.band {
+  --bg: var(--ink);
+  --fg: var(--paper);
+  --line: var(--hairline);
+  padding-block: 64px;
+  border-block: 1px solid var(--line);
+  background: var(--ink);
+  color: var(--paper);
+}
+
+/* A rail carries one crate per agent step and ends at the sun, the human step. */
+.flow {
+  display: grid;
+  margin-block: 48px;
+}
+
+.flow li {
+  position: relative;
+  padding: 0 0 32px 48px;
+  border-left: 2px solid var(--line);
+}
+
+.flow li::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: -13px;
+  width: 24px;
+  height: 24px;
+  background: var(--vermilion);
+}
+
+.flow .owner::before { border-radius: 50%; }
+.flow p, .steps h3 + p { margin-top: 8px; }
+
+.rule {
+  max-width: 40ch;
+  font-size: 24px;
+  font-weight: 700;
+  line-height: 32px;
+}
+
+.steps h3 { margin-top: 48px; }
+
+.steps pre {
+  margin-block: 16px;
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--ink);
+  color: var(--paper);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+@media (min-width: 900px) {
+  .wrap { padding-inline: 32px; }
+  .split { grid-template-columns: 5fr 7fr; }
+
+  .hero {
+    grid-template-columns: 1fr 1fr;
+    align-items: end;
+  }
+
+  .print { grid-column: 1 / -1; }
+  .stations li { grid-template-columns: 128px 1fr; }
+  .flow { grid-template-columns: repeat(6, 1fr); }
+
+  .flow li {
+    padding: 32px 16px 0 0;
+    border-top: 2px solid var(--line);
+    border-left: 0;
+  }
+
+  .flow li::before {
+    top: -13px;
+    left: 0;
+  }
+}

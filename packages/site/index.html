@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Kojo: agents build, you merge</title>
+  <meta name="description" content="Kojo is an open-source AI software factory. Separate agents turn a bug report or feature idea into a reviewed pull request, and you decide whether to merge.">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#ffebc8" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#122b39" media="(prefers-color-scheme: dark)">
+  <meta property="og:title" content="Kojo: agents build, you merge">
+  <meta property="og:description" content="An open-source AI software factory. Separate agents build and check each change. You merge.">
+  <link rel="icon" href="kojo.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to main content</a>
+
+  <header class="masthead wrap">
+    <a class="home" href="#main" translate="no">
+      <img src="kojo.svg" alt="" aria-label="Kojo logo" width="48" height="48">
+      <span>Kojo <span lang="ja">工場</span></span>
+    </a>
+    <nav aria-label="Main">
+      <ul>
+        <li><a href="#what">What it is</a></li>
+        <li><a href="#stations">Stations</a></li>
+        <li><a href="#workflow">How it works</a></li>
+        <li><a href="#quickstart">Quickstart</a></li>
+        <li><a href="#license">License</a></li>
+      </ul>
+    </nav>
+  </header>
+
+  <main id="main" tabindex="-1">
+    <div class="hero wrap">
+      <img class="print" src="kojo-header.svg" alt="Kojo, AI software factory. A woodblock print of a hillside factory at sunrise, with red crates riding a rail toward an operator holding a clipboard." width="1983" height="793" fetchpriority="high">
+      <h1>Agents build. <br>You merge.</h1>
+      <div class="pitch">
+        <p>Kojo is an open-source AI software factory. It turns a bug report or feature idea into a reviewed pull request.</p>
+        <p class="actions">
+          <a class="button" href="#quickstart">Quickstart</a>
+          <a class="button quiet" data-repo-link href="https://github.com/your-org/kojo">View on GitHub</a>
+        </p>
+      </div>
+    </div>
+
+    <section id="what" class="wrap split" aria-labelledby="what-title">
+      <h2 id="what-title">What Kojo is</h2>
+      <div class="prose">
+        <p>Separate AI agents write the code, review the diff and test the preview. You decide whether to merge.</p>
+        <p>A Rust CLI runs the checks as deterministic gates with fixed exit codes. A guard hook stops an agent from merging, pushing to main or staging, or editing protected files. Turn on branch protection when you need a hard boundary.</p>
+        <p>The name comes from <span lang="ja">工場</span> (kōjō), Japanese for factory.</p>
+      </div>
+    </section>
+
+    <section id="stations" class="wrap split" aria-labelledby="stations-title">
+      <h2 id="stations-title">Eleven stations, one job each</h2>
+      <ul class="stations">
+        <li><h3>Desk</h3><p>Turns your words into a card and brings each decision back to you.</p></li>
+        <li><h3>Inquiry</h3><p>Answers one research question with sources and a confidence level.</p></li>
+        <li><h3>Spec</h3><p>Freezes numbered pass criteria before any code is written.</p></li>
+        <li><h3>Maker</h3><p>Builds the change the spec asks for on its own branch and opens a pull request.</p></li>
+        <li><h3>Critic</h3><p>Reviews the diff on one commit and says whether to block or proceed.</p></li>
+        <li><h3>Sentinel</h3><p>Checks flagged changes for security and data-boundary problems.</p></li>
+        <li><h3>Witness</h3><p>Tests each criterion on the preview without reading the diff.</p></li>
+        <li><h3>Foreman</h3><p>Proposes tested changes to the factory's own setup for you to review.</p></li>
+        <li><h3>Scribe</h3><p>Keeps the documentation in step with what actually merged.</p></li>
+        <li><h3>Recorder</h3><p>Audits each finished card and flags any claim that lacks evidence.</p></li>
+        <li><h3>Watch</h3><p>Watches the running product and files a card with evidence when something looks wrong.</p></li>
+      </ul>
+    </section>
+
+    <section id="workflow" class="band" aria-labelledby="workflow-title">
+      <div class="wrap">
+        <h2 id="workflow-title">How it works</h2>
+        <ol class="flow">
+          <li><h3>Desk</h3><p>Turns the request into a card.</p></li>
+          <li><h3>Spec</h3><p>Freezes numbered pass criteria.</p></li>
+          <li><h3>Maker</h3><p>Builds on its own branch and opens a pull request.</p></li>
+          <li><h3>Critic</h3><p>Reviews the diff. Sentinel joins when the change is flagged.</p></li>
+          <li><h3>Witness</h3><p>Tests each criterion on the preview.</p></li>
+          <li class="owner"><h3>Owner merges</h3><p>A person reads the proof, risks and gaps, then merges or declines. Kojo never merges.</p></li>
+        </ol>
+        <p class="rule">Every verdict belongs to one commit. A new push voids old verdicts, and the checks start again.</p>
+      </div>
+    </section>
+
+    <section id="quickstart" class="wrap split" aria-labelledby="quickstart-title">
+      <h2 id="quickstart-title">Quickstart</h2>
+      <div class="steps">
+        <p>You need Git and Rust&nbsp;1.89 or newer. Clone the <a data-repo-link href="https://github.com/your-org/kojo">Kojo repository on GitHub</a>, then follow these steps.</p>
+        <h3>Install the CLI and guard</h3>
+        <p>Run this from the root of your clone. The root-owned binary stops an agent from replacing its own guard.</p>
+        <pre translate="no"><code>cargo build --release
+sudo install -m 0755 target/release/kojo /usr/local/bin/kojo</code></pre>
+
+        <h3>Set up your app repository</h3>
+        <p>Run this inside the app repository.</p>
+        <pre translate="no"><code>kojo init</code></pre>
+        <p>Set <code>repo.name</code> and <code>repo.ownerHandle</code> in <code>kojo.json</code>, fill in the commands in <code>AGENTS.md</code>, and merge the new files into your base branch.</p>
+
+        <h3>Start the guard and check the setup</h3>
+        <p>Run these from your own terminal. Look for <code>READY</code>, then <code>TRY PASS</code>.</p>
+        <pre translate="no"><code>kojo guard reset --repo .
+kojo doctor
+kojo try</code></pre>
+        <p><code>kojo try</code> rehearses one card in a temporary clone. It never pushes or merges.</p>
+      </div>
+    </section>
+
+    <section id="license" class="wrap split" aria-labelledby="license-title">
+      <h2 id="license-title">License</h2>
+      <p>Kojo is open source under the <a href="license.txt">MIT license</a>.</p>
+    </section>
+  </main>
+
+  <footer class="band">
+    <div class="wrap">
+      <p class="name" translate="no">Kojo <span lang="ja">工場</span></p>
+      <ul>
+        <li><a data-repo-link href="https://github.com/your-org/kojo">View on GitHub</a></li>
+        <li><a href="license.txt">MIT license</a></li>
+        <li><a href="#main">Back to top</a></li>
+      </ul>
+    </div>
+  </footer>
+</body>
+</html>

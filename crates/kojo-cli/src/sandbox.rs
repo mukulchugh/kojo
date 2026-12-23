@@ -100,16 +100,13 @@ fn dispatch(what: SandboxWhat) -> Result<i32, String> {
                 .map_err(|_| format!("unknown --reason {reason:?}"))?;
             let (sandbox, policy) = open(&run.scope)?;
             let left = sandbox.teardown(&run.id, reason)?;
-            Ok(report(&policy, left, json!({})))
+            Ok(report(&policy, left, Vec::new(), json!({})))
         }
         SandboxWhat::Gc(scope) => {
             let (sandbox, policy) = open(&scope)?;
             let done = sandbox.gc(SystemTime::now())?;
-            Ok(report(
-                &policy,
-                done.remaining,
-                json!({"removed": done.removed}),
-            ))
+            let out = json!({"removed": done.removed});
+            Ok(report(&policy, done.remaining, done.errors, out))
         }
     }
 }
@@ -133,13 +130,13 @@ fn open(scope: &Scope) -> Result<(Sandbox, CleanupPolicy), String> {
     Ok((Sandbox::new(&root, policy)?, policy))
 }
 
-fn report(policy: &CleanupPolicy, left: Remaining, mut out: Value) -> i32 {
-    let over = left.over(policy);
-    out["ok"] = json!(over.is_none());
+fn report(policy: &CleanupPolicy, left: Remaining, mut why: Vec<String>, mut out: Value) -> i32 {
+    why.extend(left.over(policy));
+    out["ok"] = json!(why.is_empty());
     out["remaining"] = json!(left);
-    if let Some(why) = &over {
-        out["error"] = json!(why);
+    if !why.is_empty() {
+        out["error"] = json!(why.join("; "));
     }
     println!("{out}");
-    i32::from(over.is_some())
+    i32::from(!why.is_empty())
 }

@@ -245,7 +245,8 @@ kojo sandbox gc                                       # idle and over-budget fol
 - `exec` stops what its step leaves. A step over `--timeout-seconds` stops every process of the run.
 - A teardown with `step-failed` keeps the folder, without temp files, until `maxScratchDirs`, the disk budget or the idle TTL removes it.
 - `gc` runs only when called. Schedule it to catch runs that never reached teardown.
-- Only Linux finds a process that left its group (`setsid`). Elsewhere, keep servers in the foreground of `start`.
+- `gc` exits 1 and names each folder it could not delete, after collecting the rest.
+- Only Linux finds a process that left its group (`setsid`), or one whose `start` command has exited. Elsewhere, keep servers in the foreground of `start`.
 - A process that leaves its group and also clears its environment is not found. Use a VM or container for untrusted code.
 
 ## Not verified

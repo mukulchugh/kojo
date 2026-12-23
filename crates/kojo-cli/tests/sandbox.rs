@@ -137,6 +137,32 @@ fn teardown_and_gc_use_the_configured_limits() {
 }
 
 #[test]
+fn gc_reports_a_folder_it_cannot_delete_and_exits_1() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("root");
+    let options = serde_json::json!({"idleTtlMinutes": 0, "maxDiskPercent": 100});
+    let cfg = config(t.path(), options);
+    kojo(&root, &["open", "--run", "stuck"]);
+    let lock = |mode| {
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    // A read-only root lets the folder be emptied but not removed.
+    lock(0o555);
+    std::thread::sleep(Duration::from_millis(20));
+    let out = kojo(&root, &["gc", "--config", &cfg]);
+    lock(0o755);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(json(&out)["ok"], false);
+    assert_eq!(json(&out)["removed"], serde_json::json!([]));
+    let why = json(&out)["error"].as_str().unwrap().to_string();
+    assert!(
+        why.starts_with("cannot delete ") && why.contains("stuck"),
+        "{why}"
+    );
+}
+
+#[test]
 fn bad_input_is_refused_without_deleting_anything() {
     let t = tempfile::tempdir().unwrap();
     let foreign = t.path().join("work");

@@ -4,7 +4,7 @@ use crate::adapters::{self, AdaptersConfig};
 use crate::glob::FsIndex;
 use crate::report::{Diag, Report};
 use crate::schema::{regex_problem, schema, Validator};
-use crate::CONFIG_NAME;
+use crate::{profiles, CONFIG_NAME};
 use regex::Regex;
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -149,7 +149,9 @@ pub fn validate_value(cfg: &Value) -> Vec<Diag> {
         errs.extend(invariants(cfg));
         errs.extend(semantic(cfg));
         errs.extend(adapters::check(cfg));
+        errs.extend(profiles::check(cfg));
     }
+    errs.extend(profiles::merge_modes(cfg));
     errs
 }
 

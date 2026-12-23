@@ -1048,9 +1048,73 @@
           }
         }
       }
+    },
+    "connectors": {
+      "type": "object",
+      "description": "Optional named outside systems. slot says what kind of data or power each one gives.",
+      "propertyNames": { "pattern": "^[a-z0-9][a-z0-9_-]{0,40}$" },
+      "additionalProperties": { "$ref": "#/$defs/connector" }
+    },
+    "stationProfiles": {
+      "type": "object",
+      "description": "Optional access per station or station run. A station with no entry gets no access.",
+      "additionalProperties": { "$ref": "#/$defs/stationProfile" }
     }
   },
   "$defs": {
+    "connector": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["slot"],
+      "properties": {
+        "slot": {
+          "enum": ["vcs", "tracker", "comms_readonly", "transcripts_readonly", "email_readonly", "incidents", "observability", "product_data", "hosting", "queue_cache"]
+        },
+        "kind": { "type": "string" },
+        "mode": { "type": "string" },
+        "scope": { "type": "array", "items": { "type": "string" } },
+        "data": { "type": "array", "items": { "type": "string" } },
+        "role": { "type": "string" },
+        "envVars": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^[A-Z][A-Z0-9_]{1,63}$" },
+          "description": "NAMES of env vars the connector reads. Never values."
+        },
+        "mountedInSandbox": { "type": "boolean" },
+        "externalWrite": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "stationProfile": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "class": { "type": "string", "description": "Informative only. No rule reads it." },
+        "access": {
+          "type": "object",
+          "additionalProperties": { "type": "string" },
+          "description": "Connector name or slot name to access mode."
+        },
+        "egress": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "default": { "enum": ["deny", "open"] },
+            "allow": { "type": "array", "items": { "type": "string" } }
+          }
+        },
+        "externalWrite": { "type": "array", "items": { "type": "string" } },
+        "sourcePriority": { "type": "array", "items": { "type": "string" } },
+        "output": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "schema": { "type": "string" },
+            "to": { "type": "string" },
+            "approval": { "type": "string" }
+          }
+        }
+      }
+    },
     "relPath": {
       "type": "string",
       "minLength": 1,

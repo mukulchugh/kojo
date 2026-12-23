@@ -1,0 +1,15 @@
+{
+  "schemaVersion": "2.0.0",
+  "notes": ["Generic starter. kojo init replaces placeholders with detected values; kojo init --baseline fills ratchet.baseline."],
+  "repo": {"name": "your-org/your-repo", "defaultBaseBranch": "main", "branchPrefix": "kojo/", "issueKeyPattern": "^[A-Z][A-Z0-9]+-[0-9]+$", "ownerHandle": "your-handle", "maxWipPrs": 5, "maxSliceLines": 1000, "requireRebaseOnBase": true, "allowAutoMerge": false},
+  "adapters": {"runtime": {"kind": "manual"}, "vcs": {"kind": "git"}, "tracker": {"kind": "none"}, "preview": {"kind": "none"}, "queue": {"kind": "local"}, "signals": {"kind": "none"}},
+  "docs": {"agentsGuide": "AGENTS.md", "designGuide": null, "decisionsDir": "docs/decisions", "decisionsIndex": "docs/decisions/README.md", "platformLimits": "docs/decisions/platform-limits.md", "qualityFile": "quality.md", "proceduresDir": null, "prTemplate": null, "guideBudgetCommand": null},
+  "commands": {"install": null, "typecheck": null, "lint": null, "unitTest": null, "integrationTest": null, "e2eTest": null, "a11yTest": null, "build": null, "designTokenCheck": null, "deadCodeCheck": null},
+  "boundaries": {"protectedPaths": ["kojo.json", ".github/workflows/**"], "riskPaths": {"blast": [], "complexity": [], "damage": []}, "tier0EligiblePaths": ["**/*.md"], "tier0BlockedPaths": ["kojo.json", ".github/**", "**/migrations/**", "**/auth/**", "**/infra/**", "**/*.proto", "**/billing/**", "**/audit/**"], "primitiveDirs": [], "forbiddenPatterns": []},
+  "design": {"tokenSourcePaths": [], "componentLibraryPaths": [], "wcagLevel": "AA", "viewports": [{"name": "mobile", "width": 390, "height": 844}, {"name": "desktop", "width": 1440, "height": 900}], "themes": ["light"], "allowArbitraryColors": false, "motionReducedCheck": true, "allowedArbitraryValues": [], "allowedColors": [], "warnPatterns": []},
+  "preview": {"provider": "none", "urlPattern": null, "bypassHeaderEnvVar": null, "smokePaths": [], "healthEndpoint": null},
+  "ratchet": {"blockNewSkips": true, "blockNewSuppressions": true, "blockDeletedTests": true, "trackedMetrics": ["skippedTests", "typeSuppressions", "lintSuppressions", "a11yViolations", "guideBudgetViolations"], "baseline": null},
+  "signals": {"proactiveDailyCardCap": 3, "readOnlySources": []},
+  "connectors": {"code": {"slot": "vcs", "mode": "branch_write"}, "mail": {"slot": "email_readonly"}},
+  "stationProfiles": {"critic": {}, "desk": {}, "foreman": {}, "inquiry": {}, "maker": {}, "recorder": {}, "scribe": {}, "sentinel": {}, "spec": {}, "watch": {}, "witness": {}, "sentinel.fix": {"access": {"code": "branch_write", "mail": "read"}}}
+}

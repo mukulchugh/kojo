@@ -1,8 +1,10 @@
 /**
  * Upstash QStash queue client. No SDK: plain fetch against the QStash REST API.
  *
- * - publish: POST {QSTASH_URL}/v2/publish/{topic} with "Authorization: Bearer {QSTASH_TOKEN}".
- *   Each topic is a QStash URL group of the same name (letters, digits, "_", "-", ".").
+ * - publish: POST {QSTASH_URL}/v2/publish/{destination} with "Authorization: Bearer {QSTASH_TOKEN}".
+ *   options.publishMode picks the destination: "grouped" (default) is the QStash URL group named
+ *   after the topic (kojo.jobs may use a stationTopic.<station> group); "direct" is this edge's own
+ *   /api/queue?topic=<topic> URL, which needs no URL group and goes into the path unencoded.
  * - delivery: QStash pushes each message to an HTTPS endpoint (the Vercel route /api/queue).
  *   The edge checks the Upstash-Signature JWT with verifyQStashSignature before it reads the
  *   message, and the worker gets that one message through DeliveredQueue. next() never polls.
@@ -14,7 +16,8 @@ import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { AdapterError, webhookAllowed, type CallOptions } from "./adapter.ts";
 import { assertTopic, leaseFileName, type QueueClient } from "./queue.ts";
 import type { DedupStore } from "./relay.ts";
-import type { AdapterSlot, BranchLease } from "./types.ts";
+import { TOPICS } from "./topics.ts";
+import { isStation, STATIONS, type AdapterSlot, type BranchLease } from "./types.ts";
 
 /** Upstash's global QStash endpoint. Set QSTASH_URL to the regional URL the console shows. */
 export const DEFAULT_QSTASH_URL = "https://qstash.upstash.io";
@@ -39,6 +42,75 @@ function envOf(opts: CallOptions): NodeJS.ProcessEnv {
 function needHttps(url: string, what: string, opts: CallOptions): string {
   if (!webhookAllowed(url, opts.allowHttpLoopback)) throw new AdapterError(what + " must be an https URL");
   return url.replace(/\/+$/, "");
+}
+
+/**
+ * The public base URL QStash delivers to (the JWT sub claim starts with it): KOJO_EDGE_PUBLIC_URL,
+ * else https:// plus VERCEL_PROJECT_PRODUCTION_URL (set by Vercel). Undefined means refuse.
+ */
+export function publicBaseUrl(env: NodeJS.ProcessEnv): string | undefined {
+  const set = env["KOJO_EDGE_PUBLIC_URL"];
+  if (set && /^https:\/\/[^/\s]+/.test(set)) return set.replace(/\/+$/, "");
+  const prod = env["VERCEL_PROJECT_PRODUCTION_URL"];
+  if (prod && /^[A-Za-z0-9.-]+$/.test(prod)) return "https://" + prod;
+  return undefined;
+}
+
+/** Where QStash delivers a topic: the signature is bound to this exact URL. */
+export function deliveryUrl(base: string, topic: string): string {
+  return base + "/api/queue?topic=" + encodeURIComponent(topic);
+}
+
+/** https://host[:port], trailing slashes allowed: no path, query, fragment, credentials or spaces. */
+const CLEAN_ORIGIN = /^https:\/\/[A-Za-z0-9.-]+(:\d{1,5})?\/*$/;
+
+/** publicBaseUrl for publishing: a set but unclean KOJO_EDGE_PUBLIC_URL is refused, never skipped. */
+function directBase(env: NodeJS.ProcessEnv): string {
+  const set = env["KOJO_EDGE_PUBLIC_URL"];
+  const base = !set || CLEAN_ORIGIN.test(set) ? publicBaseUrl(env) : undefined;
+  if (!base || !URL.canParse(base)) {
+    throw new AdapterError("direct publish has no usable edge URL, nothing sent. FIX: set KOJO_EDGE_PUBLIC_URL to https://<edge-host> with no path, query or credentials, or unset it on a Vercel production deployment");
+  }
+  return base;
+}
+
+export type PublishMode = "direct" | "grouped";
+
+const STATION_KEY = "stationTopic.";
+
+/** A URL group name from config. ".." and "." would be rewritten as path segments of the publish URL. */
+function isGroupName(v: unknown): v is string {
+  if (typeof v !== "string" || v === "." || v.includes("..")) return false;
+  try {
+    assertTopic(v);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function publishConfig(options: Record<string, unknown>): { mode: PublishMode; stationTopics: ReadonlyMap<string, string> } {
+  const mode = options["publishMode"] === undefined ? "grouped" : options["publishMode"];
+  if (mode !== "direct" && mode !== "grouped") {
+    throw new AdapterError('bad adapters.queue.options.publishMode. FIX: set it to "direct" or "grouped" in kojo.json');
+  }
+  const stationTopics = new Map<string, string>();
+  for (const [key, group] of Object.entries(options)) {
+    if (!key.startsWith(STATION_KEY)) continue;
+    const at = "adapters.queue.options." + key;
+    const station = key.slice(STATION_KEY.length);
+    if (mode === "direct") throw new AdapterError(at + ' does nothing in direct mode. FIX: remove it, or set publishMode to "grouped"');
+    if (!isStation(station)) throw new AdapterError(at + " names no station. FIX: use one of " + STATIONS.join(", "));
+    if (!isGroupName(group)) throw new AdapterError(at + ' is not a URL group name. FIX: use letters, digits, "_", "-" and single "."');
+    stationTopics.set(station, group);
+  }
+  return { mode, stationTopics };
+}
+
+/** The station a payload names: a StationJob's job.station, else station. */
+function stationOf(payload: unknown): unknown {
+  const p = payload as { job?: { station?: unknown } | null; station?: unknown } | null | undefined;
+  return p?.job?.station ?? p?.station;
 }
 
 /** Minimal Upstash Redis REST client: one command per POST, body is the command as a JSON array. */
@@ -111,6 +183,8 @@ export class QStashQueue implements QueueClient {
   readonly keyPrefix: string;
   readonly retries: number | undefined;
   readonly redis: UpstashRedis | undefined;
+  readonly publishMode: PublishMode;
+  readonly stationTopics: ReadonlyMap<string, string>;
   readonly #opts: CallOptions;
 
   constructor(ref: AdapterSlot, opts: CallOptions = {}) {
@@ -122,7 +196,20 @@ export class QStashQueue implements QueueClient {
     this.keyPrefix = typeof p === "string" && /^[A-Za-z0-9:._-]{1,64}$/.test(p) ? p : "kojo";
     const r = ref.options?.["retries"];
     this.retries = typeof r === "number" && Number.isInteger(r) && r >= 0 && r <= 10 ? r : undefined;
+    const publish = publishConfig(ref.options ?? {});
+    this.publishMode = publish.mode;
+    this.stationTopics = publish.stationTopics;
     this.redis = UpstashRedis.fromEnv(opts);
+  }
+
+  /** The part of the publish URL after /v2/publish/. */
+  private destination(topic: string, payload: unknown): string {
+    // QStash answers 400 "invalid scheme" to a percent-encoded URL destination.
+    if (this.publishMode === "direct") return deliveryUrl(directBase(envOf(this.#opts)), topic);
+    // Only jobs are routed: kojo.manual and kojo.dispatched records carry job.station too.
+    const station = topic === TOPICS.jobs ? stationOf(payload) : undefined;
+    const group = typeof station === "string" ? this.stationTopics.get(station) : undefined;
+    return encodeURIComponent(group ?? topic);
   }
 
   private store(): UpstashRedis {
@@ -145,10 +232,14 @@ export class QStashQueue implements QueueClient {
     const headers: Record<string, string> = { authorization: "Bearer " + token, "content-type": "application/json" };
     if (this.retries !== undefined) headers["upstash-retries"] = String(this.retries);
     const id = typeof payload === "object" && payload !== null ? (payload as { id?: unknown }).id : undefined;
-    if (typeof id === "string" && /^[A-Za-z0-9:._-]{1,200}$/.test(id)) headers["upstash-deduplication-id"] = topic + "." + id;
+    if (typeof id === "string" && /^[A-Za-z0-9:._-]{1,200}$/.test(id)) {
+      // QStash refuses ":" (relay ids are "sha256:<hex>"). "~" cannot occur in an id, so ids stay distinct.
+      headers["upstash-deduplication-id"] = (topic + "." + id).replaceAll(":", "~");
+    }
+    const url = this.baseUrl + "/v2/publish/" + this.destination(topic, payload);
     let res: Response;
     try {
-      res = await fetchOf(this.#opts)(this.baseUrl + "/v2/publish/" + encodeURIComponent(topic), {
+      res = await fetchOf(this.#opts)(url, {
         method: "POST",
         headers,
         body: JSON.stringify(payload),

@@ -84,6 +84,21 @@ export const REDIS_URL = "https://redis.test.invalid";
 export const QSTASH_URL = "https://qstash.test.invalid";
 export const LINEAR_URL = "https://api.linear.app/graphql";
 
+/** The destination of a publish call: a URL group name, or the URL in direct mode. */
+export function destinationOf(c: Call): string {
+  const prefix = QSTASH_URL + "/v2/publish/";
+  if (!c.url.startsWith(prefix)) throw new Error("not a QStash publish: " + c.url);
+  const raw = c.url.slice(prefix.length);
+  return raw.startsWith("https://") ? raw : decodeURIComponent(raw);
+}
+
+/** The two publish refusals seen on live QStash, so no test passes on a request it would reject. */
+function qstashRefusal(c: Call, destination: string): string | undefined {
+  if (/^https?%3a/i.test(destination)) return "invalid destination url: endpoint has invalid scheme, add http:// or https://";
+  if (c.headers["upstash-deduplication-id"]?.includes(":")) return "DeduplicationId cannot contain ':'";
+  return undefined;
+}
+
 /** Routes Redis calls to a FakeRedis and QStash publishes into a list. */
 export function upstash(redis: FakeRedis = new FakeRedis()) {
   const published: { topic: string; body: unknown; headers: Record<string, string> }[] = [];
@@ -91,6 +106,8 @@ export function upstash(redis: FakeRedis = new FakeRedis()) {
     if (c.url === REDIS_URL) return { body: { result: redis.exec(JSON.parse(c.body) as (string | number)[]) } };
     const m = /^https:\/\/qstash\.test\.invalid\/v2\/publish\/(.+)$/.exec(c.url);
     if (m) {
+      const error = qstashRefusal(c, m[1]!);
+      if (error) return { status: 400, body: { error } };
       published.push({ topic: decodeURIComponent(m[1]!), body: JSON.parse(c.body), headers: c.headers });
       return { body: { messageId: "msg_" + String(published.length) } };
     }

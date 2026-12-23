@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:kojo:schema:kojo:2.0.0",
   "title": "Kojo repo config (kojo.json at the repo root)",
-  "description": "The one Kojo repo file (kojo.json at the repo root). schemaVersion 2.0.0 adds the 6 pluggable adapter slots. 1.0.0 and 1.1.0 files stay valid.",
+  "description": "The one Kojo repo file (kojo.json at the repo root). schemaVersion 2.0.0 adds the 7 pluggable adapter slots. 1.0.0 and 1.1.0 files stay valid.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -144,7 +144,7 @@
     "adapters": {
       "type": "object",
       "additionalProperties": false,
-      "description": "The 6 pluggable adapter slots (schemaVersion 2.0.0). Core never depends on a vendor; every peripheral lives here.",
+      "description": "The 7 pluggable adapter slots (schemaVersion 2.0.0). Core never depends on a vendor; every peripheral lives here.",
       "properties": {
         "runtime": {
           "$ref": "#/$defs/adapter"
@@ -163,6 +163,57 @@
         },
         "signals": {
           "$ref": "#/$defs/adapter"
+        },
+        "environment": {
+          "$ref": "#/$defs/adapter",
+          "description": "Sandbox per repo. options holds the saved environment id and the cleanup policy every adapter enforces.",
+          "allOf": [
+            {
+              "properties": {
+                "options": {
+                  "properties": {
+                    "environmentId": {
+                      "type": "string",
+                      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
+                      "description": "Opaque id of the saved sandbox."
+                    },
+                    "isolatePerRepo": { "type": "boolean", "default": true },
+                    "remote": { "type": "boolean" },
+                    "os": { "type": "string" },
+                    "repo": { "type": "string" },
+                    "idleTtlMinutes": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 10080,
+                      "default": 30,
+                      "description": "Idle time after which a run is torn down."
+                    },
+                    "maxDiskPercent": {
+                      "type": "integer",
+                      "minimum": 10,
+                      "maximum": 95,
+                      "default": 80,
+                      "description": "Disk use teardown must get back under."
+                    },
+                    "maxScratchDirs": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 100,
+                      "default": 3,
+                      "description": "Scratch checkouts that may stay after teardown."
+                    },
+                    "killGraceSeconds": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 300,
+                      "default": 10,
+                      "description": "Wait between the stop signal and the forced kill."
+                    }
+                  }
+                }
+              }
+            }
+          ]
         }
       }
     },

@@ -45,6 +45,10 @@ const MAX_LINK_HOPS: usize = 8;
 const TOP: &str = ".";
 /// Shortest paragraph, in characters, that counts as a duplicate.
 const MIN_SHARED: usize = 200;
+/// Most duplicate pairs reported: many files that share one paragraph make a quadratic number.
+const MAX_DUPE_PAIRS: usize = 100;
+/// Largest file read to look for imports or duplicates.
+const MAX_SCANNED_BYTES: u64 = 5 * 1024 * 1024;
 
 /// One row of the list.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -153,6 +157,16 @@ impl<'a> Tree<'a> {
         git(self.root, &["cat-file", "blob", &e.sha])
     }
 
+    /// The text of a file, None when it is too large to scan. The size comes from git first, so
+    /// a huge file is never loaded.
+    fn scannable(&self, e: &Entry) -> Result<Option<String>, String> {
+        let size = git(self.root, &["cat-file", "-s", &e.sha])?;
+        match size.trim().parse::<u64>() {
+            Ok(n) if n <= MAX_SCANNED_BYTES => self.text(e).map(Some),
+            _ => Ok(None),
+        }
+    }
+
     fn is_folder(&self, path: &str) -> bool {
         matches!(self.entries.get(path), Some(e) if e.kind == Kind::Folder)
     }
@@ -173,9 +187,10 @@ impl<'a> Tree<'a> {
     }
 
     /// Where each import of the stub `e` at `at` ends, None for one that ends at no file here.
-    /// Empty when the file is not a stub: every line with text must be `@<path>`.
+    /// Empty when the file is not a stub: every line with text must be `@<path>`. A file too
+    /// large to scan is not a stub.
     fn imports(&self, at: &str, e: &Entry) -> Result<Vec<Option<(String, &Entry)>>, String> {
-        let text = self.text(e)?;
+        let text = self.scannable(e)?.unwrap_or_default();
         let lines = text.trim_matches(blank).lines().map(str::trim);
         let path = |l: &str| match l.strip_prefix('@') {
             Some(p) if !p.is_empty() && !p.contains(char::is_whitespace) => Some(self.step(at, p)),
@@ -419,7 +434,9 @@ fn duplicates(head: &Tree, new: &BTreeMap<String, Pointer>) -> Result<Vec<Diag>,
         let Some(e) = head.entries.get(&path).filter(|e| e.kind == Kind::File) else {
             continue;
         };
-        let text = head.text(e)?;
+        let Some(text) = head.scannable(e)? else {
+            continue;
+        };
         let lines: Vec<&str> = text.trim_matches(blank).lines().collect();
         for block in lines.split(|l| l.trim().is_empty()) {
             let words: Vec<&str> = block.iter().flat_map(|l| l.split_whitespace()).collect();
@@ -430,9 +447,14 @@ fn duplicates(head: &Tree, new: &BTreeMap<String, Pointer>) -> Result<Vec<Diag>,
         }
     }
     let mut pairs = BTreeSet::new();
-    for files in holders.values() {
+    'all: for files in holders.values() {
         for a in files {
-            pairs.extend(files.range(a.clone()..).skip(1).map(|b| (a, b)));
+            for b in files.range(a.clone()..).skip(1) {
+                pairs.insert((a, b));
+                if pairs.len() >= MAX_DUPE_PAIRS {
+                    break 'all;
+                }
+            }
         }
     }
     let warn = |(a, b): (&String, &String)| {

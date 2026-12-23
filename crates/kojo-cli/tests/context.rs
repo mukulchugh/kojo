@@ -2,6 +2,7 @@
 
 use kojo_core::adapters::{kinds, Slot, CONTEXT_FILES};
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::process::Command;
@@ -592,6 +593,37 @@ fn warns_on_duplicate_paragraphs() {
     std::fs::remove_file(r.dir().join("AGENTS.md")).unwrap();
     r.put(&[("y.md", &format!("{long}!"))]);
     r.compile().has(0, "OK:").lacks("WARN");
+}
+
+#[test]
+fn bounds_duplicate_warnings() {
+    let long = "b".repeat(200);
+    let many: Vec<String> = (0..120).map(|n| format!("d{n}/AGENTS.md")).collect();
+    let r = Repo::new(&[]);
+    r.put(&[(&many.join(" "), &format!("{{p}}\n\n{long}"))]);
+    let run = r.compile();
+    run.has(0, "OK:").lacks("bbb");
+    // 120 files make 7140 pairs.
+    let warned = run.starting("WARN context-dupes ");
+    assert_eq!(warned.len(), 100);
+    assert_eq!(warned.iter().collect::<BTreeSet<_>>().len(), 100);
+    assert_eq!(run.starting("FIX:").len(), 100);
+}
+
+#[test]
+fn skips_huge_files_when_looking_for_duplicates() {
+    let long = "b".repeat(200);
+    let limit = 5 * 1024 * 1024;
+    let r = Repo::new(&[]);
+    for (size, warnings) in [(limit, 1), (limit + 1, 0)] {
+        let mut big = format!("{long}\n\n");
+        big += &"x\n\n".repeat((size - big.len()) / 3);
+        big += &"y".repeat(size - big.len());
+        r.put(&[("a/AGENTS.md", &big), ("b/AGENTS.md", &long)]);
+        let run = r.compile();
+        run.has(0, "OK:");
+        assert_eq!(run.starting("WARN context-dupes ").len(), warnings);
+    }
 }
 
 #[test]

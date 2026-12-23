@@ -154,7 +154,7 @@ Copies of one file, links to it and stubs that only import it (one line, `@<path
 | Warning | Printed when | Fix |
 |---|---|---|
 | `context-stale` | A `tracksPaths` file changed on the branch and the doc did not | Update the doc, or narrow `tracksPaths` |
-| `context-dupes` | Two files share a paragraph of 200 or more characters | Keep it in one file and point to it from the other |
+| `context-dupes` | Two files share a paragraph of 200 or more characters. At most 100 pairs are printed, and files over 5 MiB are skipped | Keep it in one file and point to it from the other |
 
 ## 8. Validate
 

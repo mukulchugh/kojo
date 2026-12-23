@@ -29,6 +29,7 @@ node src/index.ts check-ready --snapshot pr.json --sha <sha> --verdicts verdicts
 - `check-ready` needs `--verdicts` (a JSON array of gate verdicts, or `{"verdicts": [...]}`). Bare SHAs never make a PR ready. Snapshots must carry `unresolvedThreads` and `labels`, or the answer is UNKNOWN.
 - Adapters and the `kojo` binary run with PATH, HOME and LANG only. Name extra variables in `adapters.<slot>.options.envPassthrough`; names that carry a relay or signing secret are refused.
 - No merge path. Never moves a work item to `merged`. `allowAutoMerge` is the constant `false`.
+- Only the interface station delegates ([guardrails G13](../../guardrails.md), `governance.interfaceStation` in `kojo.json`, default `desk`). A job message may carry `requestedBy` (`owner`, `edge` or a station), `action` (`dispatch`, `escalation`, or an owner-only `merge`, `release`, `migration`, `architecture`, `security`), `waitsOnHuman` and `origin` (`relay` or `edge`). A downstream job needs `requestedBy` set to the interface station, or `origin: "relay"`. A refused job is not dispatched: the worker publishes an escalation for the interface station to `kojo.jobs` and returns `kind: "escalated"`. These fields are routing claims, not identity proofs.
 
 ## Deploy to Vercel
 

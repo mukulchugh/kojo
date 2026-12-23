@@ -25,6 +25,7 @@ export * from "./sync.ts";
 export * from "./server.ts";
 export * from "./config.ts";
 export * from "./adapter.ts";
+export * from "./authority.ts";
 export * from "./qstash.ts";
 export * from "./linear.ts";
 export * from "./topics.ts";
@@ -156,6 +157,7 @@ export async function main(argv: string[]): Promise<number> {
     holder: workerHolder(),
     topic: values.topic,
     requirePinnedGuard: !values["allow-unpinned"],
+    governance: cfg.governance,
   };
   if (values.once) {
     const r = await runOnce(wcfg);

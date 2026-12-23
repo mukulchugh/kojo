@@ -1,5 +1,6 @@
 /**
- * Queue worker. One `runOnce`: STOP check first, take one job, lease its branch exclusively,
+ * Queue worker. One `runOnce`: STOP check first, take one job, apply the authority rule (a
+ * refused job becomes an escalation for the interface station), lease its branch exclusively,
  * run kojo gates (the binary decides), record SHA-bound GateVerdicts, dispatch the StationJob to
  * the runtime adapter only when every gate passed, release the lease. Any error fails closed
  * (no dispatch). There is no merge code path anywhere in the edge.
@@ -7,10 +8,11 @@
 import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
 import { callAdapter, hasEndpoint, type CallOptions } from "./adapter.ts";
+import { decideAuthority, escalationJob, ESCALATION_REASONS, governanceFrom, OWNER_ONLY, type Escalation, type Governance, type JobAction } from "./authority.ts";
 import { guardVerifyReport, toVerdict, type KojoLike } from "./kojo-bin.ts";
 import type { QueueClient } from "./queue.ts";
 import { TOPICS } from "./topics.ts";
-import { parseStationJob, type Actor, type AdapterSlot, type BranchLease, type GateVerdict, type StationJob } from "./types.ts";
+import { isStation, parseStationJob, type Actor, type AdapterSlot, type BranchLease, type GateVerdict, type StationJob } from "./types.ts";
 
 /** A job message on the queue (bare, or as the payload of a relay Envelope). */
 /**
@@ -26,6 +28,13 @@ export interface WorkerJob {
   branch: string;
   baseSha: string;
   attempts?: number;
+  /** Who asked for this job: "owner", "edge" or a station. */
+  requestedBy?: string;
+  action?: JobAction;
+  waitsOnHuman?: boolean;
+  /** "relay": published from a verified tracker webhook. "edge": an escalation the worker published. */
+  origin?: "relay" | "edge";
+  escalation?: Escalation;
 }
 
 export interface RuntimeClient {
@@ -102,16 +111,54 @@ export interface WorkerConfig {
   maxAttempts?: number;
   /** Unix seconds. */
   now?: () => number;
+  /** Who may delegate and route. Default: interface station desk. */
+  governance?: Governance;
 }
 
 export type RunOnceResult =
   | { kind: "stopped"; reason: string }
   | { kind: "idle" }
+  | { kind: "escalated"; reason: string; to: string }
   | { kind: "invalid"; error: string }
   | { kind: "lease-busy"; branch: string; requeued: boolean }
   | { kind: "gates-failed"; verdicts: GateVerdict[] }
   | { kind: "dispatched"; runId: string; verdicts: GateVerdict[] }
   | { kind: "error"; error: string; verdicts: GateVerdict[] };
+
+const oneOf = (v: unknown, list: readonly string[]) => typeof v === "string" && list.includes(v);
+
+function isEscalation(v: unknown): v is Escalation {
+  const e = v as Partial<Record<keyof Escalation, unknown>> | null;
+  return (
+    typeof e === "object" &&
+    e !== null &&
+    typeof e.from === "string" &&
+    oneOf(e.reason, ESCALATION_REASONS) &&
+    typeof e.needsOwner === "boolean" &&
+    typeof e.workItemId === "string"
+  );
+}
+
+type AuthorityFields = Pick<WorkerJob, "requestedBy" | "action" | "waitsOnHuman" | "origin" | "escalation">;
+
+/** The optional authority fields of a job message. An unknown value throws (the job is invalid). */
+function parseAuthorityFields(m: Record<string, unknown>): AuthorityFields {
+  const checks: Record<keyof AuthorityFields, (v: unknown) => boolean> = {
+    requestedBy: (v) => v === "owner" || v === "edge" || (typeof v === "string" && isStation(v)),
+    action: (v) => oneOf(v, ["dispatch", "escalation", ...OWNER_ONLY]),
+    waitsOnHuman: (v) => typeof v === "boolean",
+    origin: (v) => oneOf(v, ["relay", "edge"]),
+    escalation: isEscalation,
+  };
+  const out: Record<string, unknown> = {};
+  for (const [key, ok] of Object.entries(checks)) {
+    const v = m[key];
+    if (v === undefined) continue;
+    if (!ok(v)) throw new Error("job message has an unknown " + key);
+    out[key] = v;
+  }
+  return out as AuthorityFields;
+}
 
 /** Unwrap a relay Envelope and validate the job strictly. */
 export function parseWorkerJob(raw: unknown): WorkerJob {
@@ -124,7 +171,7 @@ export function parseWorkerJob(raw: unknown): WorkerJob {
   if (typeof branch !== "string" || branch.length === 0) throw new Error("job message needs a branch");
   if (typeof baseSha !== "string" || baseSha.length === 0) throw new Error("job message needs a baseSha");
   const attempts = typeof m["attempts"] === "number" ? m["attempts"] : 0;
-  return { job, branch, baseSha, attempts };
+  return { job, branch, baseSha, attempts, ...parseAuthorityFields(m) };
 }
 
 const nowSec = () => Math.floor(Date.now() / 1000);
@@ -143,6 +190,13 @@ export async function runOnce(cfg: WorkerConfig): Promise<RunOnceResult> {
   const dead = cfg.deadTopic ?? TOPICS.dead;
   const stop = await isStopped(q);
   if (stop) return { kind: "stopped", reason: stop };
+  // Checked before a job is taken, so bad governance leaves it queued.
+  let governance: Governance;
+  try {
+    governance = governanceFrom({ governance: cfg.governance });
+  } catch (e) {
+    return { kind: "error", error: (e as Error).message, verdicts: [] };
+  }
 
   let raw: unknown;
   try {
@@ -159,6 +213,18 @@ export async function runOnce(cfg: WorkerConfig): Promise<RunOnceResult> {
     const error = (e as Error).message;
     await q.publish(dead, { reason: error, message: raw }).catch(() => undefined);
     return { kind: "invalid", error };
+  }
+
+  const decision = decideAuthority(wj, governance);
+  if (!decision.allow) {
+    try {
+      await q.publish(TOPICS.jobs, escalationJob(wj, governance, decision.reason, decision.needsOwner));
+    } catch (e) {
+      const error = "escalation publish failed: " + (e as Error).message;
+      await q.publish(dead, { reason: error, message: wj }).catch(() => undefined);
+      return { kind: "error", error, verdicts: [] };
+    }
+    return { kind: "escalated", reason: decision.reason, to: governance.interfaceStation };
   }
 
   const now = (cfg.now ?? nowSec)();

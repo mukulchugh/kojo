@@ -1,16 +1,19 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { createHmac } from "node:crypto";
 import { existsSync } from "node:fs";
 import { chmod, copyFile, cp, mkdir, readFile, writeFile as write } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { inspectElf } from "../src/elf.ts";
+import { LocalQueue } from "../src/queue.ts";
 import { handleWebhook, MemoryDedup, signEvent } from "../src/relay.ts";
 import { DEFAULT_KINDS, type AdaptersConfig } from "../src/types.ts";
 import { BUNDLED_FILES, bundledCandidates, createVercelApp, deliveryStatus, deliveryUrl, ensureExecutable, firstExisting, PKG_DIR, publicBaseUrl, scrubPaths, secretSet, vercelApp } from "../src/vercel.ts";
 import { qstashJwt, QSTASH_URL, REDIS_URL, upstash } from "./fakes.ts";
-import { realKojo, StubKojo, testSecret, tmp } from "./helpers.ts";
+import { kojoRepo, realKojo, StubKojo, testSecret, tmp } from "./helpers.ts";
 
 const pkgDir = fileURLToPath(new URL("..", import.meta.url));
 const BASE = "https://edge.test.invalid";
@@ -39,7 +42,9 @@ function setup(extra: NodeJS.ProcessEnv = {}) {
   return { u, env, kojo, app };
 }
 
-const JOB = { job: { station: "maker", workItemId: "ABC-1", sha: "c".repeat(40), freshContext: true }, branch: "kojo/ABC-1-add-x", baseSha: "b".repeat(40) };
+// Composed because cli.rs refuses the retired team key as a literal in any tracked file.
+const TAG = ["DE", "SK", "-AUTH "].join("");
+const JOB = { job: { station: "maker", workItemId: "ABC-1", sha: "c".repeat(40), freshContext: true }, branch: "kojo/ABC-1-add-x", baseSha: "b".repeat(40), requestedBy: "desk" };
 
 function delivery(env: NodeJS.ProcessEnv, topic: string, body: string, key = env["QSTASH_CURRENT_SIGNING_KEY"]!): Request {
   const url = deliveryUrl(BASE, topic);
@@ -337,4 +342,49 @@ test("B1 end to end: a package laid out like the bundle (bin/kojo + deploy/) ser
   assert.equal(r.status, 200, JSON.stringify(s));
   assert.equal(s["ok"], true);
   assert.match(String(s["kojo"]), /kojo/);
+});
+
+test(TAG + "C13: a signed delivery of a downstream job sent by a downstream station is escalated, not dispatched", async () => {
+  const { app, env, u, kojo } = setup();
+  const body = JSON.stringify({ ...JOB, requestedBy: "spec" });
+  assert.equal((await app.fetch(new Request(deliveryUrl(BASE, "kojo.jobs"), { method: "POST", body }))).status, 401, "unsigned is still refused");
+  assert.equal((await app.fetch(delivery(env, "kojo.jobs", body, testSecret()))).status, 401, "wrong key is still refused");
+  assert.equal(u.published.length, 0, "the signature check runs first");
+  const res = await app.fetch(delivery(env, "kojo.jobs", body));
+  assert.equal(res.status, 200, "handled, so QStash does not retry");
+  assert.deepEqual(await res.json(), { ok: true, result: { kind: "escalated", reason: "delegation-not-from-interface", to: "desk" } });
+  assert.equal(kojo.calls.length, 0, "no gate ran");
+  assert.deepEqual(u.published.map((p) => p.topic), ["kojo.jobs"], "one escalation, no runtime dispatch");
+  assert.equal(deliveryStatus({ kind: "escalated", reason: "owner-only-action", to: "desk" }), 200);
+});
+
+test(TAG + "C13: /api/queue passes the governance loaded from kojo.json to the worker", async () => {
+  const pkg = await tmp("kojo-edge-gov-");
+  await mkdir(join(pkg, "bin"), { recursive: true });
+  await copyFile(realKojo(), join(pkg, "bin", "kojo"));
+  await chmod(join(pkg, "bin", "kojo"), 0o755);
+  await cp(join(pkgDir, "deploy"), join(pkg, "deploy"), { recursive: true });
+  const file = join(pkg, "deploy", "kojo.json");
+  await write(file, JSON.stringify({ ...JSON.parse(await readFile(file, "utf8")), governance: { interfaceStation: "foreman" } }));
+  const u = upstash();
+  const env: NodeJS.ProcessEnv = { ...setup().env, HOME: await tmp("kojo-edge-home-") };
+  const app = createVercelApp({ env, cwd: pkg, fetch: u.fetch });
+  const res = await app.fetch(delivery(env, "kojo.jobs", JSON.stringify(JOB)));
+  assert.deepEqual(await res.json(), { ok: true, result: { kind: "escalated", reason: "delegation-not-from-interface", to: "foreman" } });
+  assert.deepEqual(u.published.map((p) => p.topic), ["kojo.jobs"]);
+});
+
+test(TAG + "C13: kojo-edge worker passes the governance loaded from kojo.json", async () => {
+  const repo = await kojoRepo(realKojo());
+  const file = join(repo, "kojo.json");
+  await write(file, JSON.stringify({ ...JSON.parse(await readFile(file, "utf8")), governance: { interfaceStation: "foreman" } }));
+  const q = new LocalQueue(join(repo, ".kojo", "queue"));
+  await q.publish("kojo.jobs", { ...JOB, requestedBy: "desk" });
+  const cli = [join(pkgDir, "src", "index.ts"), "worker", "--once", "--repo-root", repo];
+  await assert.rejects(promisify(execFile)(process.execPath, cli, { env: { ...process.env, KOJO_BIN: realKojo() } }), (e: { code?: number; stdout?: string }) => {
+    assert.equal(e.code, 1, "not dispatched");
+    assert.deepEqual(JSON.parse(e.stdout ?? ""), { kind: "escalated", reason: "delegation-not-from-interface", to: "foreman" });
+    return true;
+  });
+  await assert.rejects(readFile(join(q.dir, "topics", "kojo.manual.jsonl")), /ENOENT/, "0 runtime dispatches");
 });

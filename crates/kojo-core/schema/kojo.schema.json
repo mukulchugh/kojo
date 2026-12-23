@@ -961,6 +961,25 @@
         }
       }
     },
+    "stations": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Optional model and run settings. A station field wins over the same field in defaults.",
+      "properties": {
+        "defaults": { "$ref": "#/$defs/stationModel" },
+        "critic": { "$ref": "#/$defs/stationModel" },
+        "desk": { "$ref": "#/$defs/stationModel" },
+        "foreman": { "$ref": "#/$defs/stationModel" },
+        "inquiry": { "$ref": "#/$defs/stationModel" },
+        "maker": { "$ref": "#/$defs/stationModel" },
+        "recorder": { "$ref": "#/$defs/stationModel" },
+        "scribe": { "$ref": "#/$defs/stationModel" },
+        "sentinel": { "$ref": "#/$defs/stationModel" },
+        "spec": { "$ref": "#/$defs/stationModel" },
+        "watch": { "$ref": "#/$defs/stationModel" },
+        "witness": { "$ref": "#/$defs/stationModel" }
+      }
+    },
     "stationOverrides": {
       "type": "object",
       "additionalProperties": false,
@@ -1185,6 +1204,22 @@
           },
           "description": "Adapter settings. Plain values only, never secrets."
         }
+      }
+    },
+    "stationModel": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "runtime": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "model": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "fallback": { "type": "array", "maxItems": 3, "items": { "type": "string", "minLength": 1, "maxLength": 200 } },
+        "modelFamily": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "modelParams": { "type": "object", "additionalProperties": { "type": ["string", "number", "boolean"] } },
+        "bannedModels": { "type": "array", "items": { "type": "string", "minLength": 1, "maxLength": 200 } },
+        "remoteOnly": { "type": "boolean" },
+        "advisoryModel": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "singleSession": { "type": "boolean" },
+        "subagentModels": { "type": "array", "items": { "type": "string", "minLength": 1, "maxLength": 200 } }
       }
     }
   }

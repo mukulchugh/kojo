@@ -227,7 +227,10 @@ export class QStashQueue implements QueueClient {
     const headers: Record<string, string> = { authorization: "Bearer " + token, "content-type": "application/json" };
     if (this.retries !== undefined) headers["upstash-retries"] = String(this.retries);
     const id = typeof payload === "object" && payload !== null ? (payload as { id?: unknown }).id : undefined;
-    if (typeof id === "string" && /^[A-Za-z0-9:._-]{1,200}$/.test(id)) headers["upstash-deduplication-id"] = topic + "." + id;
+    if (typeof id === "string" && /^[A-Za-z0-9:._-]{1,200}$/.test(id)) {
+      // QStash refuses ":" (relay ids are "sha256:<hex>"). "~" cannot occur in an id, so ids stay distinct.
+      headers["upstash-deduplication-id"] = (topic + "." + id).replaceAll(":", "~");
+    }
     const url = this.baseUrl + "/v2/publish/" + encodeURIComponent(this.destination(topic, payload));
     let res: Response;
     try {

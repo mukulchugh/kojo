@@ -271,6 +271,15 @@ test("KJO-48 C1: direct mode publishes to the edge delivery URL with unchanged h
   }
 });
 
+test("KJO-48 C1: a relay envelope id with a colon gets a dedup header QStash accepts, distinct per id", async () => {
+  const { u, make } = publisher({ publishMode: "direct" }, { KOJO_EDGE_PUBLIC_URL: EDGE });
+  const q = make();
+  await q.publish("kojo.tracker.issue", { id: "sha256:ab12" });
+  await q.publish("kojo.tracker.issue", { id: "sha256-ab12" });
+  assert.deepEqual(u.calls.map((c) => c.headers["upstash-deduplication-id"]), ["kojo.tracker.issue.sha256~ab12", "kojo.tracker.issue.sha256-ab12"]);
+  assert.equal(u.published.length, 2, "both accepted");
+});
+
 test("KJO-48 C2: direct mode without a clean https base URL throws with a FIX and sends nothing", async () => {
   const secret = testSecret();
   const badPublicUrls = [

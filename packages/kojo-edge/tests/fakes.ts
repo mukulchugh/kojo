@@ -91,6 +91,12 @@ export function destinationOf(c: Call): string {
   return decodeURIComponent(c.url.slice(prefix.length));
 }
 
+/** The publish refusal seen on live QStash, so no test passes on a request it would reject. */
+function qstashRefusal(c: Call): string | undefined {
+  if (c.headers["upstash-deduplication-id"]?.includes(":")) return "DeduplicationId cannot contain ':'";
+  return undefined;
+}
+
 /** Routes Redis calls to a FakeRedis and QStash publishes into a list. */
 export function upstash(redis: FakeRedis = new FakeRedis()) {
   const published: { topic: string; body: unknown; headers: Record<string, string> }[] = [];
@@ -98,6 +104,8 @@ export function upstash(redis: FakeRedis = new FakeRedis()) {
     if (c.url === REDIS_URL) return { body: { result: redis.exec(JSON.parse(c.body) as (string | number)[]) } };
     const m = /^https:\/\/qstash\.test\.invalid\/v2\/publish\/(.+)$/.exec(c.url);
     if (m) {
+      const error = qstashRefusal(c);
+      if (error) return { status: 400, body: { error } };
       published.push({ topic: decodeURIComponent(m[1]!), body: JSON.parse(c.body), headers: c.headers });
       return { body: { messageId: "msg_" + String(published.length) } };
     }

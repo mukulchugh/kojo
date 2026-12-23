@@ -20,7 +20,7 @@
     },
     "kojo-build": {
       "files": 3,
-      "sha256": "4fb242843264496911d3227941b185eeda78c8f1384169fd50ef71badd82e924",
+      "sha256": "08342a9012986d08f966dfcc65d79b151fed8e26f98e0fdf112fec5153c38f9b",
       "version": "2.2.0"
     },
     "kojo-card-split": {

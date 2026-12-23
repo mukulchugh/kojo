@@ -27,6 +27,7 @@ pub mod preflight;
 pub mod protocol;
 pub mod report;
 pub mod routines;
+pub mod sandbox;
 pub mod schema;
 pub mod shell;
 pub mod stations;

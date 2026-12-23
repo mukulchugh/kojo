@@ -39,6 +39,7 @@ Every path above is a **default**. Any of them can be remapped in `docs.*`. See 
 |---|---|---|
 | `repo` | Who, where, how big | `name` `defaultBaseBranch` `branchPrefix` `issueKeyPattern` `ownerHandle` `maxWipPrs` `maxSliceLines` `requireRebaseOnBase` `allowAutoMerge` `stack` |
 | `docs` | Where truth lives | `agentsGuide` `designGuide` `decisionsDir` `decisionsIndex` `platformLimits` `qualityFile` `proceduresDir` `prTemplate` `guideBudgetCommand` `docBudgets` |
+| `context` | Which files hold the rules | `sources[]` with `path` `required` `tracksPaths`. See section 7 |
 | `commands` | What to run per gate | `install` `typecheck` `lint` `unitTest` `integrationTest` `e2eTest` `a11yTest` `build` `designTokenCheck` `deadCodeCheck` (all required, string or `null`) |
 | `boundaries` | What is off limits or risky | `protectedPaths` `riskPaths{blast,complexity,damage,sentinel}` `tier0EligiblePaths` `tier0BlockedPaths` `primitiveDirs` `forbiddenPatterns` |
 | `design` | UI bar | `tokenSourcePaths` `componentLibraryPaths` `wcagLevel` `viewports` `themes` `allowArbitraryColors` `motionReducedCheck` `allowedArbitraryValues` `allowedColors` `warnPatterns` |
@@ -122,7 +123,40 @@ A repo that already has docs keeps every file where it is. Point the config at t
 
 Worked example for a real mature monorepo (zero file moves): the mapped config in `examples/` (not the starter). Generic starter: `starter.kojo.json` (in the plugin's `schemas/`, or `examples/` in the standalone pack).
 
-## 7. Validate
+## 7. List the rules an agent must read
+
+`context.sources[]` points at instruction files. It never holds rule text. It replaces the paths in `docs`, which still work for now.
+
+```json
+"context": {
+  "sources": [
+    { "path": "docs/api.md", "required": true, "tracksPaths": ["src/api/**"] }
+  ]
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `path` | One file or one folder in this repo |
+| `required` | `true`: a branch that deletes, blanks or unlists it fails. So does one that leaves only imports that end at no file |
+| `tracksPaths` | Globs of the code the doc describes |
+
+`kojo context compile [--base <ref>] [--json]` prints one `SOURCE` line per file, with its SHA, and one `DIGEST`. It adds the instruction files the repo already has. The list comes from the merge-base, so a branch cannot change it. It reads commits only, never the working tree.
+
+Copies of one file, links to it and stubs that only import it (one line, `@<path>`) share one line that ends with `aliases=<a,b>`.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | Pass, with or without warnings |
+| 1 | A pointer names a missing file, or a required doc was dropped |
+| 3 | Unknown: no trusted base or an unreadable config. Never a pass |
+
+| Warning | Printed when | Fix |
+|---|---|---|
+| `context-stale` | A `tracksPaths` file changed on the branch and the doc did not | Update the doc, or narrow `tracksPaths` |
+| `context-dupes` | Two files share a paragraph of 200 or more characters. At most 100 pairs are printed, and files over 5 MiB are skipped | Keep it in one file and point to it from the other |
+
+## 8. Validate
 
 ```bash
 kojo config                     # kojo.json at the repo root: schema + invariants
@@ -139,7 +173,7 @@ FIX: set $.repo.allowAutoMerge to false
 FAIL: 1 error(s), 0 warning(s)
 ```
 
-## 8. Change rules
+## 9. Change rules
 
 - `schemaVersion` changes only with a migration note and a new validator test.
 - New optional fields are minor. Renames or removals are major.

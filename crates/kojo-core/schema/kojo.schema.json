@@ -229,7 +229,8 @@
             "required": ["path"],
             "properties": {
               "path": { "$ref": "#/$defs/relPath", "description": "One file or one folder in this repo." },
-              "required": { "type": "boolean", "default": false, "description": "true: a branch that deletes, blanks or unlists it fails kojo context compile." }
+              "required": { "type": "boolean", "default": false, "description": "true: a branch that deletes, blanks or unlists it fails kojo context compile." },
+              "tracksPaths": { "type": "array", "items": { "$ref": "#/$defs/glob" }, "description": "Globs of the code this doc describes. kojo context compile warns when that code changes and the doc does not." }
             }
           }
         }

@@ -2,6 +2,7 @@
 
 use kojo_core::adapters::{kinds, Slot, CONTEXT_FILES};
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::process::Command;
@@ -55,11 +56,13 @@ impl Repo {
         let r = self.exec("git", &[&who, args].concat());
         r.has(0, "").out.trim().into()
     }
-    /// Write `body` to each path in `paths` (split on spaces).
+    /// Write `body` to each path in `paths` (split on spaces). `{p}` in it becomes the path, so
+    /// the files differ.
     fn write(&self, paths: &str, body: &str) {
         for p in paths.split_whitespace().map(|p| self.dir().join(p)) {
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-            std::fs::write(p, body).unwrap();
+            let own = p.strip_prefix(self.dir()).unwrap().to_str().unwrap();
+            std::fs::write(&p, body.replace("{p}", own)).unwrap();
         }
     }
     fn put(&self, files: &[(&str, &str)]) {
@@ -139,7 +142,7 @@ fn discovers_convention_files_without_config() {
     let nested = "pkg/api/.cursor/rules/f.mdc pkg/api/AGENTS.override.md";
     let ignored = "vendor/x/AGENTS.md a/node_modules/x/CLAUDE.md third_party/AGENTS.md \
         tests/fixtures/AGENTS.md testdata/AGENTS.md docs/OLD-AGENTS.md";
-    let r = Repo::new(&[(top, "text"), (nested, "text"), (ignored, "text")]);
+    let r = Repo::new(&[(top, "{p}"), (nested, "{p}"), (ignored, "{p}")]);
     let mut rows = vec![];
     for (paths, scope) in [(top, "**"), (nested, "pkg/api/**")] {
         for p in paths.split(' ') {
@@ -160,7 +163,7 @@ fn merges_pointers_without_content() {
     cfg["docs"] = json!({"agentsGuide": "AGENTS.md", "decisionsDir": "docs/adr", "designGuide": null, "qualityFile": "q.md"});
     let files =
         "AGENTS.md CLAUDE.md docs/odd-name.txt docs/adr/1.md q.md sub/CLAUDE.md vendor/AGENTS.md";
-    let r = Repo::new(&[("kojo.json", &cfg.to_string()), (files, "SECRET-TEXT")]);
+    let r = Repo::new(&[("kojo.json", &cfg.to_string()), (files, "SECRET-TEXT {p}")]);
     // Written by hand from the spec: path, then the end of its line.
     let want = [
         ("AGENTS.md", "docs scope=** required=no"),
@@ -200,7 +203,7 @@ fn merges_pointers_without_content() {
 #[test]
 fn compiles_from_merge_base_only() {
     let list = |p: &str| sources(json!([{ "path": p }]));
-    let files = ("rules.md AGENTS.md", "v1");
+    let files = ("rules.md AGENTS.md", "v1 {p}");
     let r = Repo::new(&[("kojo.json", &list("rules.md")), files]);
     let before = r.compile();
     before.has(0, "OK:");
@@ -226,7 +229,7 @@ fn refuses_links_that_leave_the_repo() {
     std::fs::write(outside.path().join("secret.md"), "OUTSIDE-MARKER").unwrap();
     let absolute = outside.path().join("secret.md");
     let climbs = format!("{}{}", "../".repeat(30), absolute.display());
-    let r = Repo::new(&[("real/guide.md CLAUDE.md", "hello")]);
+    let r = Repo::new(&[("real/guide.md CLAUDE.md", "hello {p}")]);
     let bad = [
         ("a/AGENTS.md", absolute.to_str().unwrap()),
         ("b/AGENTS.md", climbs.as_str()),
@@ -250,7 +253,7 @@ fn refuses_links_that_leave_the_repo() {
     let run = r.compile();
     run.has(0, "OK:").lacks("OUTSIDE-MARKER");
     let guide = r.sha("real/guide.md");
-    run.has(0, &format!("SOURCE ok/AGENTS.md {guide} discovered"));
+    run.has(0, &format!("SOURCE real/guide.md {guide} discovered scope=ok/** required=no aliases=ok/AGENTS.md\n"));
     assert_eq!(run.starting("SOURCE").len(), 2, "{}", run.out);
     for (p, _) in bad {
         run.has(0, &format!("WARN context-link {p}"));
@@ -361,6 +364,265 @@ fn unknown_is_never_a_pass() {
         let r = Repo::new(&[("kojo.json", bad)]);
         r.put(&[("kojo.json", &sources(json!([])))]);
         unknown(r.compile());
+    }
+}
+
+#[test]
+fn schema_accepts_tracks_paths() {
+    let r = Repo::new(&[]);
+    let check = |tracks: Value| {
+        r.write(
+            "kojo.json",
+            &sources(json!([{"path": "a.md", "tracksPaths": tracks}])),
+        );
+        r.kojo(&["config", "kojo.json"])
+    };
+    for good in [json!([]), json!(["src/**/*.{rs,ts}", "docs/", "a[bc]?.md"])] {
+        check(good).has(0, "OK");
+    }
+    let at = "ERROR $.context.sources[0].tracksPaths";
+    for bad in [
+        "src/{a", "src/[a", "src/**x", "a//b", "!src", "/etc", "../x", "",
+    ] {
+        check(json!(["src/**", bad])).has(1, &format!("{at}[1]"));
+    }
+    check(json!("src/**")).has(1, at);
+    check(json!([1])).has(1, at);
+}
+
+#[test]
+fn collapses_aliases() {
+    let list =
+        json!([{"path": "link.md", "required": true}, {"path": "docs/one.md"}, {"path": "docs"}]);
+    let r = Repo::new(&[
+        ("kojo.json", &sources(list)),
+        ("docs/one.md docs/two.md docs/three.md", "{p}"),
+        // A copy, and stubs of a file, of a link and of a stub.
+        ("b/AGENTS.md c/AGENTS.md", "same"),
+        ("a/CLAUDE.md", "\n  @../docs/one.md\n\n"),
+        ("d/CLAUDE.md", "@../link.md"),
+        ("e/CLAUDE.md", "@../f/CLAUDE.md"),
+        ("f/CLAUDE.md", "@../docs/three.md"),
+        // Never an alias, even with equal text.
+        (
+            "g/CLAUDE.md h/CLAUDE.md",
+            "@../docs/one.md\n@../docs/two.md",
+        ),
+        ("i/CLAUDE.md j/CLAUDE.md", "@../../out.md"),
+        ("k/CLAUDE.md", "@/etc/passwd"),
+        ("l/CLAUDE.md", "@CLAUDE.md"),
+        ("m/CLAUDE.md", "@../docs"),
+        ("n/CLAUDE.md", "@../docs/one.md is the guide"),
+        ("o/CLAUDE.md", "@../dir-link/one.md"),
+    ]);
+    r.link("link.md", "docs/two.md");
+    r.link("dir-link", "docs");
+    r.put(&[]);
+    r.git(&["branch", "-q", "-f", "main", "work"]);
+
+    let row = |path: &str, end: &str| format!("SOURCE {path} {} {end}", r.sha(path));
+    let mut want = vec![
+        row(
+            "b/AGENTS.md",
+            "discovered scope=b/**,c/** required=no aliases=c/AGENTS.md",
+        ),
+        row("docs", "pointer scope=** required=no"),
+        row(
+            "docs/one.md",
+            "pointer scope=** required=no aliases=a/CLAUDE.md",
+        ),
+        row(
+            "docs/three.md",
+            "discovered scope=e/**,f/** required=no aliases=e/CLAUDE.md,f/CLAUDE.md",
+        ),
+        row(
+            "docs/two.md",
+            "pointer scope=** required=yes aliases=d/CLAUDE.md,link.md",
+        ),
+    ];
+    for d in ["g", "h", "i", "j", "k", "l", "m", "n", "o"] {
+        let end = format!("discovered scope={d}/** required=no");
+        want.push(row(&format!("{d}/CLAUDE.md"), &end));
+    }
+    let run = r.compile();
+    run.has(0, "OK:").lacks("WARN");
+    assert_eq!(run.starting("SOURCE"), want);
+
+    // The digest covers the rows that are left.
+    let cut = |l: &String| l.split(' ').skip(1).take(2).collect::<Vec<_>>().join(" ") + "\n";
+    r.write(".git/hashed", &want.iter().map(cut).collect::<String>());
+    let sum = r.exec("sha256sum", &[".git/hashed"]).out;
+    run.has(0, &format!("DIGEST sha256:{}", &sum[..64]));
+
+    let run = r.kojo(&["context", "compile", "--base", "main", "--json"]);
+    let v: Value = serde_json::from_str(&run.out).unwrap();
+    assert_eq!(
+        v["sources"][4]["aliases"],
+        json!(["d/CLAUDE.md", "link.md"])
+    );
+    assert_eq!(v["sources"][1].get("aliases"), None);
+}
+
+#[test]
+fn fails_on_dangling_required_stub() {
+    let list = json!([{"path": "stub.md", "required": true}]);
+    let r = Repo::new(&[
+        ("kojo.json", &sources(list)),
+        ("stub.md", "@a.md\n@b.md"),
+        ("a.md b.md", "{p}"),
+    ]);
+    r.compile().has(0, "OK:");
+    std::fs::remove_file(r.dir().join("a.md")).unwrap();
+    r.put(&[]);
+    r.compile().has(0, "OK:");
+    std::fs::remove_file(r.dir().join("b.md")).unwrap();
+    r.put(&[]);
+    // On disk but not committed does not count.
+    r.write("b.md", "not committed");
+    let run = r.compile();
+    run.has(1, "ERROR context-required stub.md:").lacks("OK:");
+    assert_eq!(run.starting("FIX:").len(), 1, "{}", run.out);
+    r.git(&["clean", "-q", "-f"]);
+    for body in ["@../out.md", "@/etc/passwd"] {
+        r.put(&[("stub.md", body)]);
+        r.compile().has(1, "ERROR context-required stub.md:");
+    }
+    // One import that ends at a file is enough, and so is text of its own.
+    for body in ["@gone.md\n@kojo.json", "@gone.md\nBe kind."] {
+        r.put(&[("stub.md", body)]);
+        r.compile().has(0, "OK:");
+    }
+}
+
+#[test]
+fn warns_on_stale_source() {
+    let track = |p: &str| json!({"path": p, "tracksPaths": ["src/**/*.{rs,ts}"]});
+    let docs = ["api.md", "link.md", "adr", "stub.md"];
+    let r = Repo::new(&[
+        ("kojo.json", &sources(json!(docs.map(track)))),
+        (
+            "api.md real.md imported.md adr/1.md src/a.rs src/a.txt",
+            "{p}",
+        ),
+        ("stub.md", "@imported.md"),
+    ]);
+    r.link("link.md", "real.md");
+    r.put(&[]);
+    r.git(&["branch", "-q", "-f", "main", "work"]);
+    // Files changed on the branch, then the docs left stale.
+    let cases = [
+        ("", ""),
+        ("src/a.txt", ""),
+        ("api.md", ""),
+        ("src/a.rs", "adr api.md link.md stub.md"),
+        ("src/new/b.ts api.md", "adr link.md stub.md"),
+        ("src/a.rs api.md real.md adr/2.md imported.md", ""),
+        ("src/a.rs api.md link.md adr/1.md stub.md", ""),
+        // The pointers of the merge-base decide.
+        ("src/a.rs kojo.json", "adr api.md link.md stub.md"),
+    ];
+    for (changed, stale) in cases {
+        r.git(&["reset", "-q", "--hard", "main"]);
+        if changed.contains("link.md") {
+            std::fs::remove_file(r.dir().join("link.md")).unwrap();
+        }
+        let unlisted = sources(json!([]));
+        r.put(&[(
+            changed,
+            if changed.contains("json") {
+                &unlisted
+            } else {
+                "new"
+            },
+        )]);
+        // Not committed, so not a change.
+        r.write("api.md src/a.rs", "dirty");
+        let run = r.compile();
+        run.has(0, "OK:");
+        let warned: Vec<&str> = run.starting("WARN context-stale ");
+        let paths: Vec<&str> = warned
+            .iter()
+            .map(|l| l.split([' ', ':']).nth(2).unwrap())
+            .collect();
+        assert_eq!(paths.join(" "), stale, "{changed}\n{}", run.out);
+        assert_eq!(run.starting("FIX:").len(), paths.len(), "{}", run.out);
+    }
+}
+
+#[test]
+fn warns_on_duplicate_paragraphs() {
+    let long = "\u{e9}".repeat(99) + " " + &"b".repeat(100);
+    let short = "c".repeat(199);
+    let list = json!([{"path": "x.md"}, {"path": "y.md"}, {"path": "copy.md"}, {"path": "docs"}]);
+    let r = Repo::new(&[("x.md y.md", "{p}")]);
+    // Only HEAD has the pointers and the paragraphs. y.md wraps it another way.
+    let wrapped = format!(
+        "# y\r\n \t\r\n  {}\r\n\r\n{short}",
+        long.replace(' ', "\r\n\t")
+    );
+    r.put(&[
+        ("kojo.json", &sources(list)),
+        (
+            "x.md copy.md docs/z.md unlisted.md",
+            &format!("{long}\n\n{short}\n\n{long}\n"),
+        ),
+        ("y.md", &wrapped),
+        ("CLAUDE.md", "@x.md"),
+    ]);
+    r.write("AGENTS.md", &long);
+    let run = r.compile();
+    run.has(0, "OK:").lacks("\u{e9}").lacks("bbb").lacks("ccc");
+    let warned = run.starting("WARN");
+    assert_eq!(warned.len(), 1, "{}", run.out);
+    assert!(
+        warned[0].starts_with("WARN context-dupes copy.md: "),
+        "{}",
+        run.out
+    );
+    assert!(warned[0].ends_with(" y.md"), "{}", run.out);
+    assert_eq!(run.starting("FIX:").len(), 1);
+
+    let run = r.kojo(&["context", "compile", "--base", "main", "--json"]);
+    let v: Value = serde_json::from_str(&run.out).unwrap();
+    assert_eq!((&v["ok"], &v["code"]), (&json!(true), &json!(0)));
+    assert!(v["lines"]
+        .to_string()
+        .contains("WARN context-dupes copy.md"));
+    assert_eq!(v["fixes"].as_array().unwrap().len(), 1);
+
+    std::fs::remove_file(r.dir().join("AGENTS.md")).unwrap();
+    r.put(&[("y.md", &format!("{long}!"))]);
+    r.compile().has(0, "OK:").lacks("WARN");
+}
+
+#[test]
+fn bounds_duplicate_warnings() {
+    let long = "b".repeat(200);
+    let many: Vec<String> = (0..120).map(|n| format!("d{n}/AGENTS.md")).collect();
+    let r = Repo::new(&[]);
+    r.put(&[(&many.join(" "), &format!("{{p}}\n\n{long}"))]);
+    let run = r.compile();
+    run.has(0, "OK:").lacks("bbb");
+    // 120 files make 7140 pairs.
+    let warned = run.starting("WARN context-dupes ");
+    assert_eq!(warned.len(), 100);
+    assert_eq!(warned.iter().collect::<BTreeSet<_>>().len(), 100);
+    assert_eq!(run.starting("FIX:").len(), 100);
+}
+
+#[test]
+fn skips_huge_files_when_looking_for_duplicates() {
+    let long = "b".repeat(200);
+    let limit = 5 * 1024 * 1024;
+    let r = Repo::new(&[]);
+    for (size, warnings) in [(limit, 1), (limit + 1, 0)] {
+        let mut big = format!("{long}\n\n");
+        big += &"x\n\n".repeat((size - big.len()) / 3);
+        big += &"y".repeat(size - big.len());
+        r.put(&[("a/AGENTS.md", &big), ("b/AGENTS.md", &long)]);
+        let run = r.compile();
+        run.has(0, "OK:");
+        assert_eq!(run.starting("WARN context-dupes ").len(), warnings);
     }
 }
 

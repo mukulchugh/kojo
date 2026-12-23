@@ -131,7 +131,7 @@ Add any of these blocks to `kojo.json`, then run `kojo config`. Each error names
 | `connectors` | The outside systems a station can use, by kind | A mode the kind does not allow |
 | `stationProfiles` | What each station may do with each connector | A run that reads raw outside text and can also write |
 | `stations` | Model, fallbacks and banned models per station | A model that matches `bannedModels` |
-| `context` | The files that hold your rules | Rule text in place of a path |
+| `context` | The files that hold your rules | An entry with no `path`, any extra key such as `text`, or multi-line text |
 
 **Next:** copy a working block from [connectors and station access](ARCHITECTURE.md#connectors-and-station-access) or [models per station](ARCHITECTURE.md#models-per-station).
 

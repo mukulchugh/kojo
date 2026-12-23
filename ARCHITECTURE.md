@@ -207,7 +207,7 @@ A station with no profile gets no access, and `kojo config` prints a `WARN` for 
 | `runtime`, `modelFamily` | Free text |
 | `remoteOnly`, `singleSession` | `true` or `false` |
 
-`kojo config` checks `model`, `fallback`, `advisoryModel` and `subagentModels` against the bans. Kojo only checks this block. It does not pick or call a model.
+`kojo config` checks `model`, `fallback`, `advisoryModel` and `subagentModels` against the bans. Kojo does not pick or call a model, though setting `stations.spec.remoteOnly` to `false` causes `kojo-edge` to refuse Spec jobs with `spec-not-remote` (even when `kojo config` exits 0).
 
 ---
 

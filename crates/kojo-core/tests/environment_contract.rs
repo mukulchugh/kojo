@@ -1,6 +1,8 @@
 use kojo_core::adapters::CATALOG;
 use kojo_core::config::validate_value;
-use kojo_core::environment::{CleanupPolicy, ENVIRONMENT_ID_PATTERN};
+use kojo_core::environment::{
+    parse_reply, CleanupPolicy, Op, Request, WarmPolicy, ENVIRONMENT_ID_PATTERN,
+};
 use kojo_core::report::{Diag, Level};
 use kojo_core::schema::{schema, starter};
 use serde_json::{json, Value};
@@ -86,6 +88,36 @@ fn environment_cleanup_policy_is_bounded_and_defaulted() {
     ] {
         let errs = errors(&custom(json!({ field: bad })));
         assert!(!errs.is_empty(), "{field}");
+    }
+}
+
+#[test]
+fn environment_warm_policy_is_checked_and_sent_only_when_configured() {
+    let request = |o: Value| Request::new(&custom(o), Op::Create, "o/n", "maker");
+    let off = request(json!({"fallbackToColdBoot": false}));
+    assert!(!serde_json::to_string(&off).unwrap().contains("warm"));
+
+    let good = json!({"warmSnapshotId": "snap:1", "cacheKey": "k", "cachePaths": ["target", "a/b"],
+        "preWarmCommand": "make deps"});
+    assert_eq!(errors(&custom(good.clone())), vec![]);
+    let mut sent = good.clone();
+    sent["fallbackToColdBoot"] = option_schema()["fallbackToColdBoot"]["default"].clone();
+    let wire = json!({"op": "create", "repo": "o/n", "environmentId": null, "connectors": [],
+        "profile": "maker", "cleanup": CleanupPolicy::default(), "warm": sent});
+    assert_eq!(json!(request(good)), wire);
+
+    let secret = format!("x {}_{}", "ghp", "a1B2".repeat(6));
+    let bad = json!([{"warmSnapshotId": "a b"}, {"cacheKey": "../x"}, {"cachePaths": "target"},
+        {"cachePaths": ["a/../../b"]}, {"cachePaths": ["/etc"]}, {"preWarmCommand": "git push"},
+        {"preWarmCommand": secret}]);
+    for cfg in bad.as_array().unwrap().iter().cloned().map(custom) {
+        assert!(!errors(&cfg).is_empty(), "{cfg}");
+        assert!(WarmPolicy::from_config(&cfg).is_err(), "{cfg}");
+    }
+    let reply = r#"{"ok": true, "environmentId": "e", "bootMode": "cold-fallback"}"#;
+    for (fallback, ok) in [(true, true), (false, false)] {
+        let req = request(json!({"cacheKey": "k", "fallbackToColdBoot": fallback}));
+        assert_eq!(parse_reply(&req, reply).is_ok(), ok);
     }
 }
 

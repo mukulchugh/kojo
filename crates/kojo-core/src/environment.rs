@@ -7,6 +7,8 @@
 //! - Every request carries the effective [`CleanupPolicy`].
 //! - `bindConnectors` carries a run's whole connector set and replaces the one before. With
 //!   `stationProfiles`, give each connector the profile's mode, not the connector's own.
+//! - A request carries `warm` when the config asks for a [`WarmPolicy`]. The adapter boots from
+//!   that snapshot, or boots cold when the policy allows it, and says which in `bootMode`.
 //! - `teardown` ends every run (see [`Reason`]). The adapter stops every process the run
 //!   started, removes per-run scratch checkouts, temp files and stale build outputs, and
 //!   reports what [`Remaining`]. It never deletes the saved environment the id points at.
@@ -84,6 +86,51 @@ impl CleanupPolicy {
     }
 }
 
+/// How a run started: from the warm setup, cold as configured, or cold because warming failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BootMode {
+    Warm,
+    Cold,
+    ColdFallback,
+}
+
+/// Snapshot and cache reuse, from `adapters.environment.options`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WarmPolicy {
+    pub warm_snapshot_id: Option<String>,
+    pub cache_key: Option<String>,
+    #[serde(default)]
+    pub cache_paths: Vec<String>,
+    pub pre_warm_command: Option<String>,
+    #[serde(default = "yes")]
+    pub fallback_to_cold_boot: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl WarmPolicy {
+    /// The policy a config asks for, `None` when it names no snapshot, cache or command. An
+    /// option the schema refuses is an error.
+    pub fn from_config(cfg: &Value) -> Result<Option<Self>, String> {
+        let named = ["warmSnapshotId", "cacheKey", "cachePaths", "preWarmCommand"];
+        if !named.iter().any(|k| option(cfg, k).is_some()) {
+            return Ok(None);
+        }
+        let at = "adapters.environment.options";
+        let errs = crate::config::validate_value(cfg);
+        if let Some(e) = errs.iter().find(|e| e.path.contains(at)) {
+            return Err(format!("{}: {}", e.path, e.msg));
+        }
+        Self::deserialize(&cfg["adapters"]["environment"]["options"])
+            .map(Some)
+            .map_err(|e| format!("{at}: {e}"))
+    }
+}
+
 fn option<'a>(cfg: &'a Value, key: &str) -> Option<&'a Value> {
     cfg.pointer("/adapters/environment/options")?.get(key)
 }
@@ -101,13 +148,17 @@ pub struct Request {
     /// `<station>` or `<station>.<run>`.
     pub profile: String,
     pub cleanup: CleanupPolicy,
+    /// Absent when nothing warm is configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warm: Option<WarmPolicy>,
     /// Set on `teardown` only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<Reason>,
 }
 
 impl Request {
-    /// A request carrying the configured environment id and cleanup policy.
+    /// A request carrying the configured environment id, cleanup and warm policy. [`call`]
+    /// refuses a config whose warm policy is not valid.
     pub fn new(cfg: &Value, op: Op, repo: &str, profile: &str) -> Self {
         Self {
             op,
@@ -118,6 +169,7 @@ impl Request {
             connectors: Vec::new(),
             profile: profile.into(),
             cleanup: CleanupPolicy::from_config(cfg),
+            warm: WarmPolicy::from_config(cfg).ok().flatten(),
             reason: None,
         }
     }
@@ -189,6 +241,8 @@ pub struct Reply {
     /// Required from `teardown`.
     #[serde(default)]
     pub remaining: Option<Remaining>,
+    #[serde(default)]
+    pub boot_mode: Option<BootMode>,
 }
 
 /// Read the adapter's answer to `req`. A teardown that cannot show it cleaned up is an error.
@@ -206,6 +260,10 @@ pub fn parse_reply(req: &Request, stdout: &str) -> Result<Reply, String> {
     if !id_ok {
         return Err("adapter reply has no valid environmentId".into());
     }
+    let must_be_warm = req.warm.as_ref().is_some_and(|w| !w.fallback_to_cold_boot);
+    if must_be_warm && reply.boot_mode.is_some_and(|b| b != BootMode::Warm) {
+        return Err("adapter booted cold, and fallbackToColdBoot is false".into());
+    }
     if req.op == Op::Teardown {
         let left = reply
             .remaining
@@ -222,6 +280,7 @@ pub fn call(cfg: &Value, req: &Request, timeout: Duration) -> Result<Reply, Stri
     if let Some(p) = req.problem() {
         return Err(p);
     }
+    WarmPolicy::from_config(cfg)?;
     if req.op == Op::BindConnectors {
         if let Some(p) = profiles::bind_problem(cfg, &req.profile, &req.connectors) {
             return Err(p);

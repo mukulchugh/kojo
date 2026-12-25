@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::environment::{signal_group, CleanupPolicy, Reason, Remaining};
+use crate::environment::{signal_group, BootMode, CleanupPolicy, Reason, Remaining, WarmPolicy};
 
 /// Run ids name one folder under the root, so they hold no separators and no leading dot.
 pub const RUN_ID_PATTERN: &str = "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$";
@@ -24,6 +24,8 @@ const ROOT_MARKER: &str = ".kojo-sandbox";
 const RUN_MARKER: &str = ".kojo-run";
 const RUN_TAG: &str = "KOJO_RUN_DIR";
 const STEP_TAG: &str = "KOJO_STEP";
+/// Where a step finds the warm cache folders of its run.
+const CACHE_TAG: &str = "KOJO_CACHE_DIR";
 const POLL: Duration = Duration::from_millis(50);
 /// How long `start` watches a new server, to record the processes it starts first.
 const SETTLE: Duration = Duration::from_millis(500);
@@ -43,6 +45,16 @@ pub struct Collected {
     /// Folders that could not be deleted.
     pub errors: Vec<String>,
     pub remaining: Remaining,
+}
+
+/// How warm preparation ended. `error` says why a run is not warm.
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WarmResult {
+    pub ok: bool,
+    pub boot_mode: Option<BootMode>,
+    pub cache_dir: Option<PathBuf>,
+    pub error: Option<String>,
 }
 
 type DiskProbe = Box<dyn Fn(&Path) -> Option<u64>>;
@@ -203,6 +215,61 @@ impl Sandbox {
             code: status.code().filter(|_| !timed_out),
             timed_out,
         })
+    }
+
+    /// Create the run's cache folders and fill them with `preWarmCommand`. Later steps of the run
+    /// get the folder as `KOJO_CACHE_DIR`. Runs share it by `cacheKey` (then it outlives them);
+    /// without a key it goes with the run. Booting the snapshot itself is the adapter's work.
+    pub fn prepare_warm(
+        &self,
+        run: &str,
+        warm: Option<&WarmPolicy>,
+        timeout: Duration,
+    ) -> Result<WarmResult, String> {
+        let dir = self.open(run)?;
+        let done = |ok, boot_mode, cache_dir, error| WarmResult {
+            ok,
+            boot_mode,
+            cache_dir,
+            error,
+        };
+        let Some(warm) = warm else {
+            return Ok(done(true, Some(BootMode::Cold), None, None));
+        };
+        // A run id cannot start with a dot, so `.cache` is never taken for a run.
+        let cache = match &warm.cache_key {
+            Some(key) => self.root.join(".cache").join(key),
+            None => dir.join("cache"),
+        };
+        let fill = || -> Result<(), String> {
+            for path in std::iter::once("").chain(warm.cache_paths.iter().map(String::as_str)) {
+                let folder = cache.join(path);
+                let fail = |e: std::io::Error| format!("cache folder {}: {e}", folder.display());
+                fs::create_dir_all(&folder).map_err(fail)?;
+                if !fs::canonicalize(&folder).map_err(fail)?.starts_with(&cache) {
+                    return Err(format!("{} links out of the cache", folder.display()));
+                }
+            }
+            let text = cache.to_str().ok_or("the cache path is not UTF-8")?;
+            write_marker(&dir, "cache", text).map_err(|e| e.to_string())?;
+            let Some(command) = &warm.pre_warm_command else {
+                return Ok(());
+            };
+            // stdout belongs to the caller's JSON result.
+            let argv = ["sh", "-c", &format!("exec 1>&2\n{command}")].map(String::from);
+            let step = self.exec(run, &argv, timeout)?;
+            (step.code == Some(0))
+                .then_some(())
+                .ok_or(format!("preWarmCommand failed: {step:?}"))
+        };
+        let Err(e) = fill() else {
+            return Ok(done(true, Some(BootMode::Warm), Some(cache), None));
+        };
+        // Later steps must not build on a cache that is only half there.
+        let _ = fs::remove_file(dir.join(RUN_MARKER).join("cache"));
+        let ok = warm.fallback_to_cold_boot;
+        let mode = ok.then_some(BootMode::ColdFallback);
+        Ok(done(ok, mode, None, Some(e)))
     }
 
     /// End a run: stop all of its processes and delete its temp files and folder. A failed
@@ -484,7 +551,11 @@ fn command(dir: &Path, argv: &[String]) -> Result<Command, String> {
     let mut cmd = Command::new(program);
     cmd.args(args)
         .env(RUN_TAG, dir)
-        .env("TMPDIR", dir.join("tmp"));
+        .env("TMPDIR", dir.join("tmp"))
+        .env_remove(CACHE_TAG);
+    if let Ok(cache) = fs::read_to_string(dir.join(RUN_MARKER).join("cache")) {
+        cmd.env(CACHE_TAG, cache);
+    }
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     Ok(cmd)

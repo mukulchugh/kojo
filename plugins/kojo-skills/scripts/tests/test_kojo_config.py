@@ -69,6 +69,22 @@ class Config(unittest.TestCase):
         code, out = run(["config", os.path.join(SCHEMAS, "starter.kojo.json")])
         self.assertEqual(code, 0, out)
 
+    def test_models_warm_cache_and_bundle_cap(self):
+        base = load("starter.kojo.json")
+        env = lambda **o: {"adapters": {"environment": {"kind": "custom", "command": "x", "options": o}}}
+        good = [{"schemaVersion": v} for v in ("1.0.0", "1.1.0", "2.0.0")] + [{"planning": {"maxInitiativePrs": 1}}]
+        good.append(env(warmSnapshotId="s:1", cacheKey="k", cachePaths=["target"], preWarmCommand="make deps", fallbackToColdBoot=False))
+        bad = [env(cachePaths=["../x"]), env(preWarmCommand="git push"), env(cacheKey="a b"), {"planning": {"maxInitiativePrs": 5}},
+               {"review": {"parallelReviewWithCi": "yes"}}, {"stations": {"maker": {"maxParallelMakers": 11}}}]
+        for m in ("gemini-3-pro", "Gemini-2.5-Pro", "gemini-4-hydrogen", "gemini-4-argon", "x/Fable-5"):
+            bad += [{"stations": {"critic": e}} for e in ({"model": m}, {"fallback": [m]}, {"advisoryModel": m}, {"subagentModels": [m]},
+                                                          {"routing": {"complexUi": m}}, {"routing": {"fastScoped": ["ok", m]}})]
+        legacy = {k: v for k, v in base.items() if k not in ("stations", "review", "planning")}
+        for code, start, changes in ((0, base, good), (0, legacy, good), (1, base, bad)):
+            for change in changes:
+                got, out = run(["config", write(dict(start, **change), self.d)])
+                self.assertEqual((got, "FIX: " in out), (code, code == 1), "%s %s" % (change, out))
+
     def test_default_path_is_repo_root_kojo_json(self):
         subprocess.run(["git", "init", "-q"], cwd=self.d, check=True)
         os.makedirs(os.path.join(self.d, "sub"))

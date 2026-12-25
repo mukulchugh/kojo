@@ -4,6 +4,7 @@
 //! - `x-kojo-relpath`: value must not climb out of the repo (`..`)
 //! - `x-kojo-regex`: value must compile in the linear-time (RE2-style) engine and stay portable
 //! - `x-kojo-command`: value must not push, merge, tag, skip hooks or carry secrets
+//! - `x-kojo-model`: value must not name a model Kojo never runs
 //! - `x-kojo-invariant`: a const that is a safety invariant (clearer message)
 //!
 //! Every error is a [`Diag`] with an exact FIX line.
@@ -564,6 +565,15 @@ impl<'a> Validator<'a> {
                     format!(
                         "rewrite {path} as a valid repo-relative glob, for example src/**/*.ts"
                     ),
+                ));
+            }
+        }
+        if flag("x-kojo-model") {
+            if let Some(why) = crate::station_models::hard_ban_reason(s) {
+                errs.push(Diag::error(
+                    path,
+                    format!("model \"{}\" is banned: {why}", shown(s)),
+                    format!("set {path} to an allowed model, for example claude-opus-5-6"),
                 ));
             }
         }

@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 /// Hard limits no config can loosen.
 pub const MAX_WIP_PRS: u64 = 5;
 pub const MAX_SLICE_LINES: u64 = 1000;
+pub const MAX_INITIATIVE_PRS: u64 = 4;
 /// Actions the human owner alone approves (guardrail G14).
 pub const OWNER_ONLY: [&str; 5] = ["merge", "release", "migration", "architecture", "security"];
 
@@ -63,6 +64,18 @@ impl KojoConfig {
         self.u64("repo.maxSliceLines")
             .unwrap_or(MAX_SLICE_LINES)
             .min(MAX_SLICE_LINES)
+    }
+    /// Vertical PRs one initiative may split into.
+    pub fn max_initiative_prs(&self) -> u64 {
+        self.u64("planning.maxInitiativePrs")
+            .unwrap_or(MAX_INITIATIVE_PRS)
+            .clamp(1, MAX_INITIATIVE_PRS)
+    }
+    /// Whether reviewers start while CI runs. CI stays mandatory for merge either way.
+    pub fn parallel_review_with_ci(&self) -> bool {
+        self.get("review.parallelReviewWithCi")
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
     }
     /// Team key from repo.issueKeyPattern, for example ABC from ^ABC-[0-9]+$.
     pub fn team_key(&self) -> Option<String> {
@@ -233,6 +246,16 @@ pub fn invariants(cfg: &Value) -> Vec<Diag> {
             "$.repo.maxSliceLines",
             format!("above the hard cap {MAX_SLICE_LINES}"),
             format!("set $.repo.maxSliceLines to {MAX_SLICE_LINES} or less"),
+        ));
+    }
+    if cget(cfg, "planning.maxInitiativePrs")
+        .and_then(Value::as_u64)
+        .is_some_and(|n| n > MAX_INITIATIVE_PRS)
+    {
+        e.push(Diag::error(
+            "$.planning.maxInitiativePrs",
+            format!("above the hard cap {MAX_INITIATIVE_PRS}"),
+            format!("set $.planning.maxInitiativePrs to {MAX_INITIATIVE_PRS} or less"),
         ));
     }
     for key in ["protectedPaths", "tier0BlockedPaths"] {

@@ -3,6 +3,7 @@
 use kojo_core::adapters::CATALOG;
 use kojo_core::config::validate_value;
 use kojo_core::schema::{schema, starter};
+use kojo_core::station_models::resolve_model;
 use kojo_core::stations;
 use serde_json::{json, Value};
 
@@ -28,7 +29,8 @@ fn stations_model_slots_valid_and_opaque() {
         "runtime": "runner-a", "model": "Any Text/v9:beta", "fallback": ["b", "c", "d"],
         "modelFamily": "family-x", "modelParams": {"effort": "high", "limit": 8, "stream": true},
         "bannedModels": ["*-mini"], "remoteOnly": true, "advisoryModel": "e",
-        "singleSession": false, "subagentModels": ["f", "g"]
+        "singleSession": false, "subagentModels": ["f", "g"], "maxParallelMakers": 4,
+        "routing": {"complexBackend": "h", "complexUi": ["i", "j"], "deepDebugging": "k", "fastScoped": "l"}
     });
     let mut all = json!({ "defaults": entry });
     for name in stations::names() {
@@ -60,6 +62,9 @@ fn stations_model_slots_valid_and_opaque() {
         json!({"nobody": {}}),
         json!({"maker": {"fallback": ["a", "b", "c", "d"]}}),
         json!({"maker": {"modelParams": {"a": []}}}),
+        json!({"maker": {"maxParallelMakers": 0}}),
+        json!({"maker": {"maxParallelMakers": 11}}),
+        json!({"maker": {"routing": {"other": "a"}}}),
     ] {
         let errs = validate_value(&with("stations", bad.clone()));
         assert!(errs.iter().any(|e| e.is_error()), "{bad}");
@@ -82,6 +87,11 @@ fn stations_banned_model_every_field() {
         ("fallback", json!(["ok", "a/b-mini"]), "fallback[1]"),
         ("advisoryModel", json!("x-MINI"), "advisoryModel"),
         ("subagentModels", json!(["x-mini"]), "subagentModels[0]"),
+        (
+            "routing",
+            json!({"fastScoped": ["ok", "x-mini"]}),
+            "routing.fastScoped[1]",
+        ),
     ] {
         // Own field with own ban, own field with the default ban, default field with own ban.
         let own = json!({"maker": {field: value, "bannedModels": ["*-mini"]}});
@@ -105,6 +115,33 @@ fn stations_banned_model_every_field() {
         paths(json!({"maker": {"bannedModels": ["!x"]}})),
         ["$.stations.maker.bannedModels[0]"]
     );
+}
+
+#[test]
+fn stations_resolve_own_then_defaults_then_built_in() {
+    let model = |cfg: Option<&Value>, s: &str, case: Option<&str>| {
+        resolve_model(cfg, s, case).map(|m| [vec![m.model], m.fallback].concat().join(" "))
+    };
+    let want = "spec:chatgpt-astra critic:chatgpt-sol sentinel:claude-opus-5-6 \
+        scribe:claude-sonnet-5-6 maker/complexBackend:claude-opus-5-6 maker/complex-ui:gemini-4-neon \
+        maker/deep-debugging:gemini-4-carbon maker:claude-opus-5-6";
+    for cfg in [None, Some(&starter())] {
+        for (at, want) in want.split_whitespace().filter_map(|w| w.split_once(':')) {
+            let (station, case) = at.split_once('/').map_or((at, None), |(s, c)| (s, Some(c)));
+            assert_eq!(model(cfg, station, case).as_deref(), Ok(want));
+        }
+        let fast = resolve_model(cfg, "maker", Some("fast-scoped")).unwrap();
+        assert_eq!(
+            [&fast.model, &fast.fallback[0]],
+            ["gemini-helium", "claude-sonnet-5-6"]
+        );
+        assert_eq!((fast.fallback.len(), fast.max_parallel_makers), (1, 10));
+    }
+    let cfg = json!({"stations": {"defaults": {"model": "d", "bannedModels": ["*-mini"]},
+        "critic": {"model": "c", "fallback": ["f"]}, "maker": {"routing": {"complexUi": "x-mini"}}}});
+    assert_eq!(model(Some(&cfg), "critic", None).as_deref(), Ok("c f"));
+    assert_eq!(model(Some(&cfg), "spec", None).as_deref(), Ok("d"));
+    assert!(model(Some(&cfg), "maker", Some("complex-ui")).is_err());
 }
 
 #[test]

@@ -13,8 +13,8 @@ Credit: adapted from mattpocock/skills `to-spec` (MIT, (c) 2026 Matt Pocock) and
 
 ## Contract
 - **Inputs:** a classified card (route, tier, flags, triage table) with no open owner questions; glossary and recorded decisions.
-- **Output:** a spec from [the template](templates/spec.md) on the card with `Spec hash` and `Contract hash` written by code, plus What did not run (inventory searches that failed).
-- **Invariants:** primitives first, exact files in the reuse list (G6); one proving command per criterion (G8); decision table filled (G9); under 1,000 lines per slice (G9); flags add-only; frozen specs are amended, never edited.
+- **Output:** a spec from [the template](templates/spec.md) (or [large initiative template](templates/spec-large.md) for multi-PR work) on the card with `Spec hash` and `Contract hash` written by code, plus What did not run (inventory searches that failed).
+- **Invariants:** primitives first, exact files in the reuse list (G6); one proving command per criterion (G8); decision table filled (G9); under 1,000 lines per slice (G9); flags add-only; frozen specs are amended, never edited; Gates 2, 3, 4 and 7 clean (no silent override of newer design on contradiction, zero untracked deferrals, sibling-path and legacy-row audit filled, open staging findings checked).
 - **Terminal states:** `PASS` (hashes on the card, `station:maker` set, or plan approval requested for gated routes) or `needs-owner` for auth, permissions, money or a gate decision.
 
 ## Impossible card (stop before writing)
@@ -43,8 +43,9 @@ A criterion reads "works well". A hash typed by hand. A spec edit after the hash
 
 ## Checks
 ```bash
-KC="kojo check"
+KC="kojo check"; PYKC="python3 $KOJO_PLUGIN_ROOT/scripts/kojo-check.py"
 $KC hash spec spec.md && $KC hash contract spec.md   # exit 1: FIX printed (add contract markers)
+$PYKC parent-diff --spec spec.md && $PYKC deferrals --spec spec.md   # Gate 2 contradictions, Gate 3 tracked deferrals
 grep -c '^| C[0-9]' spec.md                           # criteria rows, each with a command cell
 ```
 
@@ -52,8 +53,9 @@ grep -c '^| C[0-9]' spec.md                           # criteria rows, each with
 Spec link, both hashes, gate status, and **What did not run** (searches with no hits, seams not confirmed).
 
 ## Failure modes
-- Freezing without the live inventory, so Maker forks a helper.
-- A criterion with no command, two commands, or "works well".
+- Freezing without the live inventory, sibling-path and legacy-row audit, or open staging finding check.
+- Letting older repo code contradict and silently override a newer approved design instead of stopping to escalate.
+- Leaving prose deferrals in Non-goals without a tracked `<KEY>-<id>` card, or freezing a criterion with no command.
 - Interviewing the owner here instead of running `kojo-grill`.
 
 ## Never

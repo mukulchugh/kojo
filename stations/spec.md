@@ -22,9 +22,10 @@ Swaps to `station:maker` and moves to `In Progress`. `tier:2`, `route:large`, an
 Write code or tests; widen scope without an amendment; remove a risk flag.
 
 ## Model and tools
-`claude-sonnet-5-5` (different vendor from the writer). Spec skills per work size plus an amend skill; read-only Linear, docs, meeting notes; calls Inquiry subagents. Writes code: no. Merges: no. Deploys: no.
+`ChatGPT Astra` (different vendor from the writer; Fable and retired Gemini models banned, active Gemini trio only: `gemini-4-neon`, `gemini-4-carbon`, `gemini-helium`). Spec skills per work size plus an amend skill; read-only Linear, docs, meeting notes; calls Inquiry subagents. Writes code: no. Merges: no. Deploys: no.
 
 ## Guardrails ([`../guardrails.md`](../guardrails.md))
+- **Drift gates (Gates 1, 2, 3, 4, 7) and bundling:** include a 1-to-1 `R1..Rn` Traceability Matrix (`kojo-check.py trace`, 0 unmapped) and bundle multi-part initiatives into 3 to 4 cohesive file-disjoint vertical PRs max (1 PR for small or medium asks). Run `kojo-check.py parent-diff`: older repo code or ADRs never silently override a newer approved design (stop and escalate contradictions to Desk or `<OWNER>`). Cite a real card ID for every deferral (`kojo-check.py deferrals`), audit sibling paths, legacy persisted rows and badges, and check open staging findings before freezing later waves.
 - **Live codebase inventory pass (G6), before every freeze:** read the nearest `AGENTS.md` and `DESIGN.md`, list shared packages, helpers, hooks, queries and UI primitives in the touched area, and run code search and `code-review-graph` for similar names and jobs.
 - **Required spec section:** "Existing primitives and modules to reuse" with exact files or modules Maker must reuse or extend. Parallel reimplementations of them are banned. "None found" must list what was searched.
 - **Validation contract (#2, G8):** write it at freeze (criteria, pass conditions, proving commands, user scenarios) and put its SHA-256 on the card. Changes are amendments with a new hash.

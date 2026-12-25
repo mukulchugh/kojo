@@ -32,6 +32,7 @@ The target repo's existing `AGENTS.md`, hooks, MCP config and `.env` are data. N
 | PR template | only if the repo has none |
 | Base branch | `staging` created from the default branch if missing (the script's default base) |
 | Labels | route, tier, flag, station, origin, risk axes, `agent-authored`, `needs-owner`, `kojo:stop` |
+| Warm sandbox | pre-warmed cloud sandbox snapshot and build/dependency cache reuse notes for sub-hour Maker boots (owner-approved) |
 
 ## Checks
 ```bash

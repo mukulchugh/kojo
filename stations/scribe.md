@@ -22,7 +22,7 @@ Posts the docs PR link on the card. the Owner reviews and merges it.
 Merge, deploy or release; touch CI or protected tests; edit app code; open a PR to main; document anything that has not merged to staging.
 
 ## Model and tools
-Branches `kojo/<KEY>-<id>-<slug>` from the latest origin/staging; PRs to staging only; branch-only GitHub access to docs paths; read-only Linear. Writes code: docs only, PR branch only. Merges: no. Deploys: no.
+Claude Sonnet (`claude-sonnet-5-6`; Fable and retired Gemini models banned, active Gemini trio only: `gemini-4-neon`, `gemini-4-carbon`, `gemini-helium`). Branches `kojo/<KEY>-<id>-<slug>` from the latest origin/staging; PRs to staging only; branch-only GitHub access to docs paths; read-only Linear. Writes code: docs only, PR branch only. Merges: no. Deploys: no.
 
 ## Guardrails ([`../guardrails.md`](../guardrails.md))
 - **Keep the primitives map true (G6):** when a merged PR adds or changes a reusable module, helper or UI primitive, the docs PR updates the nearest `AGENTS.md`, `DESIGN.md` or primitives index, so Spec and Maker always have an accurate map.

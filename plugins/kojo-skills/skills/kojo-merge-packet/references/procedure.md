@@ -4,8 +4,9 @@ Loaded on demand from `SKILL.md`. The contract, checks and stop rules in `SKILL.
 
 ## Before writing
 
-1. Run the readiness check below. Exit 1 or 3: post the listed reasons and send the card back. Never write a partial packet.
-2. Count Kojo PRs waiting on the owner. At 5, queue this packet and pause new Maker dispatch.
+1. Run the readiness check below. Exit 1 or 3: post the listed reasons and send the card back. Never write a partial packet. Even when Critic and Sentinel reviewed in parallel with GitHub CI, `kojo check ready` requires every required check green on that same head SHA (G1).
+2. **Gate 3 (Zero Untracked Deferrals):** verify every deferral `<KEY>-<id>` card listed in the spec is tracked, and block closing a parent initiative card while any deferral card remains unmerged.
+3. Count Kojo PRs waiting on the owner. At 5, queue this packet and pause new Maker dispatch.
 
 ## Packet
 

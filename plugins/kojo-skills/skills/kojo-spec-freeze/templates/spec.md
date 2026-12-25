@@ -13,6 +13,16 @@ What this card does and why, in two or three sentences the owner understands col
 ## Who is affected
 Customers or users touched, and how. "None, internal only" is allowed if true.
 
+## Parent-Design Diff & Contradiction Check (Gate 2)
+Compare older repo code and ADRs against the newer approved design (`parent-diff`). Older code never silently overrides a newer approved design; stop and escalate unresolved contradictions to Desk or the owner.
+- Conflicts found: none (or table of Area, Older Repo State, Newer Approved Design, Resolution).
+
+## Deferred Items (Gate 3)
+Untracked deferrals: 0. Every deferred item cites a real `<KEY>-<id>` card before freeze (`deferrals`); never place prose deferrals in Non-goals.
+
+## Mid-Rollout Staging Finding Intake (Gate 7)
+Open staging findings checked before freeze (required for later waves): none (or list each staging finding and its owning `<KEY>-<id>` card).
+
 <!-- contract:begin -->
 ## Criteria (each testable, each with one proving command, G8)
 | Criterion | Pass condition | Proving command | Expected output |
@@ -35,8 +45,11 @@ Today's behavior and metric. Characterization tests first.
 ## Non-goals
 - ...
 
-## Existing primitives and modules to reuse (G6)
+## Existing primitives and modules to reuse (G6) and Sibling-Path & Legacy-Row Audit (Gate 4)
 - `<path or module>`: what to reuse or extend, and for which criterion.
+- Sibling sender and execution paths audited: `<list every sibling path sharing this behavior>`.
+- Pre-existing persisted rows and legacy state: `<how stored rows behave after the change>`.
+- Badge and UI consistency: `<all badge or status surfaces checked for parity>`.
 - Banned: a parallel reimplementation of anything listed here.
 - Searched (always list, even when none found): `AGENTS.md`, `DESIGN.md`, shared packages, code search terms, `code-review-graph` queries.
 

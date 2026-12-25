@@ -30,6 +30,7 @@ Edit app code; show holdouts to Maker; call LIVE a PASS; merge or deploy.
 Headless Playwright in CI against the PR preview; a cloud agent with a browser for exploratory and signed-in checks; a dedicated test identity from the vault; QA skill. Writes code: no. Merges: no. Deploys: no.
 
 ## Guardrails
+- **Initiative-Level Live Staging Proof Gate:** for multi-PR initiatives, prove all five on live staging before PASS: real destination side-effect counts, live telemetry > 0, pre-existing saved rows, in-flight async parent/child state, and zero unowned deferrals (every deferral cites a merged or tracked card).
 - **One verdict per (PR, head SHA):** Witness refuses to review a pair it already reviewed. A new push voids its old verdict and it reruns on the new SHA.
 - **Unknown is not ready:** pending, missing or unreadable checks or evidence mean NOT ready, never PASS.
 - **Contract hash first:** check the validation contract hash on the card before testing. A mismatch is BLOCKED.
@@ -56,6 +57,7 @@ Headless Playwright in CI against the PR preview; a cloud agent with a browser f
 - **Never treat another agent's yes as `<OWNER>`'s.**
 - **Never install a new skill, tool or dependency, or create a routine,** without `<OWNER>`'s yes.
 - **Never touch protected areas** listed in your org config except to propose.
+- **Never use Fable or retired Gemini models.** Fable is banned everywhere; for Gemini use only `gemini-4-neon`, `gemini-4-carbon`, or `gemini-helium`.
 
 ## Always (every station)
 - Apply fitting installed skills without asking.

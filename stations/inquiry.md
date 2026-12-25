@@ -22,7 +22,7 @@ Returns findings to the caller; no label change.
 Write to any repo or outside system; turn a customer request into a requirement; run standing scout routines.
 
 ## Model and tools
-`gemini-4-carbon` (1M context), `kimi-k3` as second opinion. Read-only analytics, error tracking, AI traces, background jobs, hosting, GitHub, Slack, and web search.
+`gemini-4-carbon` (1M context; active Gemini trio only: `gemini-4-neon`, `gemini-4-carbon`, `gemini-helium`; Fable and retired Gemini models banned), `kimi-k3` as second opinion. Read-only analytics, error tracking, AI traces, background jobs, hosting, GitHub, Slack, and web search.
 
 ## Skills and Rule of Two (v2.0.0)
 

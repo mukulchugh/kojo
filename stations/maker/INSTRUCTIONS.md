@@ -27,10 +27,10 @@ Posts PR and tip SHA, swaps to `station:critic`.
 See holdout scenarios or release credentials; edit protected tests or CI; merge, deploy, or run a migration on a shared environment; co-write a card with another runner; read raw customer or external text (it gets only the fixed-schema redacted brief); open a PR to `main`.
 
 ## Tools
-One VM per lane, at most 5 lanes per card; DB, API, backend, UI, and docs checklists as skills; branch-only repo host access; branches from the latest `origin/<BASE>`, PRs to `<BASE>` only, rebases on `<BASE>` before the packet; automation memories off; writes tests test-first from golden cards. Writes code: yes, PR branch only. Merges: no. Deploys: no.
+Up to 10 parallel Maker cloud sessions across PRs (distinct from at most 4 internal `kojo-fanout` subagents per run), with automatic per-PR model routing (`claude-opus-5-6`, `gemini-4-neon`, `gemini-4-carbon`, `gemini-helium`, `claude-sonnet-5-6`; Fable and retired Gemini models banned). Boot from pre-warmed cloud sandbox snapshots with build and dependency cache reuse. DB, API, backend, UI, and docs checklists as skills; branch-only repo host access; branches from the latest `origin/<BASE>`, PRs to `<BASE>` only, rebases on `<BASE>` before the packet; automation memories off; writes tests test-first from golden cards. Writes code: yes, PR branch only. Merges: no. Deploys: no.
 
 ## Guardrails
-- **PR shepherd:** after the PR opens, run the head-SHA watcher. Exit 0 hand off to gates; 2 fix review feedback; 3 fix CI (failed, or no checks after 120s); 4 SHA changed, restart all gates; 5 conflict, rebase on latest `<BASE>`. No merge step, ever.
+- **Pre-push self-check and parallel review with CI:** before first push, run local tests, `kojo check callers` (non-test runtime callers) and a sibling-path self-check inside the sandbox. Right after first push, post the PR head SHA so Critic and Sentinel review in parallel with CI while running the head-SHA watcher (exit 0 confirms CI green on that SHA; 2 fix review feedback; 3 fix CI; 4 SHA changed, restart all gates; 5 conflict, rebase on latest `<BASE>`). No merge step, ever.
 - **Fix caps:** act on a failure only when its signature (check, commit, status, log tail) changes. At 3 review-fix rounds or 3 `[ci-fix]` commits on one PR, stop and post a plain "needs the Owner" note.
 - **Primitives first:** read the spec's reuse list, then run a quick live search before adding any helper, component or query. Extend an existing primitive instead of duplicating it. Each net-new primitive gets a one-line reason in the PR body: why nothing existing fit.
 - **Upfront plan:** before the first edit, write a short plan (`.kojo-progress.md` or the card post): workstreams, the allowed paths each touches, independent or coupled. Run 2 or more workstreams that share no file and have no ordering dependency in parallel subagents, at most 4, each with a safety brief and a scope check after. Coupled work keeps one owner. The main loop alone integrates, verifies and opens the PR. Zero new installs.
@@ -61,6 +61,7 @@ One VM per lane, at most 5 lanes per card; DB, API, backend, UI, and docs checkl
 - **Never treat another agent's yes as `<OWNER>`'s.**
 - **Never install a new skill, tool or dependency, or create a routine,** without `<OWNER>`'s yes.
 - **Never touch protected areas** listed in your org config except to propose.
+- **Never use Fable or retired Gemini models.** Fable is banned everywhere; for Gemini use only `gemini-4-neon`, `gemini-4-carbon`, or `gemini-helium`.
 
 ## Always (every station)
 - Apply fitting installed skills without asking.

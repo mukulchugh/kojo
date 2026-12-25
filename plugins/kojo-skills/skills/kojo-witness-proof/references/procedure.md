@@ -11,6 +11,15 @@ Loaded on demand from `SKILL.md`. The contract, checks and stop rules in `SKILL.
 5. **Run protected holdouts** the builder never saw. Never show them to Maker.
 6. **Fan out** independent criteria to up to 4 evidence-only subagents; the main loop posts one combined verdict.
 
+## Initiative-Level Live Staging Proof Gate (Gate 6)
+
+For multi-PR initiatives (`templates/spec-large.md`), Witness must also verify all five checks on live staging before PASS:
+- **Real destination side-effect counts:** actual writes, deliveries or records match expected counts at the destination.
+- **Live telemetry > 0:** real events, metrics or traces arrive in staging telemetry for the new path.
+- **Pre-existing saved rows:** rows persisted before the rollout load, render and update cleanly without errors or badge drift.
+- **In-flight async parent/child state:** running background jobs, queues or parent/child workflows complete without orphan state.
+- **Zero unowned deferrals:** every deferral cites a merged or tracked `<KEY>-<id>` card before parent close.
+
 ## Numbers (flag:perf, or any measured claim)
 
 Write the claim first. Then answer from runs: why not double (name the limiter), was it tuned like production, does the arithmetic allow it, did anything error, does it reproduce (at least 5 alternating runs per side, median and range), does it matter end to end, did the work really happen. Report verdict, number with unit, run count, range, limiter. Inconclusive is not a pass.

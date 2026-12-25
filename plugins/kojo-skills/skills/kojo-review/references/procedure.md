@@ -4,11 +4,12 @@ Loaded on demand from `SKILL.md`. The contract, checks and stop rules in `SKILL.
 
 ## Steps
 
-1. **Pin the SHA.** Confirm it is the PR's current head and the diff `git diff origin/<base>...<sha>` is not empty. No frozen spec: block with "no spec".
+1. **Pin the SHA (parallel with CI).** Start as soon as Maker posts the PR head SHA after first push so Critic and Sentinel review in parallel with GitHub CI (G1 still requires CI green on that SHA before the merge packet). Confirm it is the PR's current head and the diff `git diff origin/<base>...<sha>` is not empty. No frozen spec: block with "no spec".
 2. **Run two axes in separate subagents**, with briefs that never pre-judge a finding, and report them separately:
-   - **Spec:** missing or partial criteria, scope creep, "looks done but wrong". Quote the `Cn` per finding.
+   - **Spec:** missing or partial criteria, scope creep, "looks done but wrong", and **Gate 4 (Sibling-Path & Legacy-Row Audit)**: check every sibling sender or execution path, pre-existing persisted rows, and badge consistency. Quote the `Cn` per finding.
    - **Standards:** documented rule breaches (cite file and rule), then baseline smells as judgment calls.
      - **Reuse (G6):** BLOCK a diff that duplicates an existing module, helper, query or UI primitive, ignores the spec's reuse list, or adds a primitive with no one-line reason.
+     - **Non-test runtime callers (Gate 5):** run `python3 $KOJO_PLUGIN_ROOT/scripts/kojo-check.py callers --base origin/<base>`. Automatic BLOCK if any new exported runtime helper, emitter or marker has zero non-test runtime callers without a cited wiring `<KEY>-<id>` card.
      - **Hook checks (G11):** a failing import-boundary, dead-code, unused-export, lint or anti-slop check blocks. Propose a check instead of restating one as prose.
      - **Design tokens (G11):** BLOCK a new color, spacing, font or style value outside the token file unless the PR updates it first.
 3. **Proof present (G8, G11):** bounce a PR missing pasted proving output, the Before/After table, the `agent-authored` label or footer.

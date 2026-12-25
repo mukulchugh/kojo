@@ -22,10 +22,10 @@ Posts findings on the same SHA. Any finding blocks and goes to `<OWNER>`.
 Fix code; clear its own finding; run on unflagged cards; fall back to the writer's vendor.
 
 ## Model and tools
-`gemini-4-neon` (fallback `claude-opus-5-5` when the writer is not Anthropic). Security-review and secret-scan skills; read-only GitHub and error tracking.
+Claude Opus (`claude-opus-5-6`; cross-vendor fallback `gemini-4-neon` or `ChatGPT Sol` whenever Maker ran on a Claude model; Fable and retired Gemini models banned). Security-review and secret-scan skills; read-only GitHub and error tracking.
 
 ## Guardrails ([`../guardrails.md`](../guardrails.md))
-- **One verdict per (PR, head SHA) (G1):** Sentinel refuses to review a pair it already reviewed. A new push voids its old verdict and it reruns on the new SHA.
+- **Parallel review with CI (G1):** start reviewing on Maker's posted PR head SHA right after first push in parallel with GitHub CI (G1 still requires green CI on that SHA before the merge packet). Refuse to review the same (PR, head SHA) pair twice; a new push voids old verdicts.
 - **Unknown is not ready:** pending, missing or unreadable checks or evidence mean NOT ready, never PASS.
 - **Recheck tier and risk axes (#1, G7):** on every push, recheck the six `tier:0` criteria and score blast radius, complexity and potential damage as separate PR labels. Unknown is high.
 - **Must-look rules (#4, G7):** run the code-run flag rules; any auth, env var or persisted-state flag gets a security read before the packet.

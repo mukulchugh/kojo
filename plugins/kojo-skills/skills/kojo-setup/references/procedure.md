@@ -26,3 +26,7 @@ Loaded on demand from `SKILL.md`. The contract, checks and stop rules in `SKILL.
 The tracker's repo-host integration (for example Linear's GitHub integration) is a workspace setting the script cannot flip. If a tracker connector is available, check that the team exists and say whether PR links appear.
 
 `kojo init` is the CLI path for `kojo.json`: it asks up to 9 questions (or lists them with `--json` so an agent asks in chat), checks the app repo and tracker are reachable, and fills the adapter slots. Queue, tracker and edge secrets never go in `kojo.json`; they live only in the edge host's env vars.
+
+## Pre-warmed cloud sandbox snapshots and caches
+
+For sub-hour Maker runs, configure a pre-warmed cloud sandbox snapshot with dependencies, toolchains and build/dependency cache reuse baked in (never secrets). Refresh the warm snapshot whenever lockfiles (`package-lock.json`, `bun.lock`, `Cargo.lock`, `uv.lock`) or runtime toolchain versions change, with the owner's approval.

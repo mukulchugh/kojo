@@ -19,7 +19,7 @@ Kojo turns an ask into a reviewed PR on the base branch. It never ships. The own
 
 ## Guardrails
 - G1 Ready = `kojo check ready --pr N --sha S --verdicts F` exit 0 on the PR head SHA. F holds the Maker's verdict (its session and model family) and a PASS from Critic, Witness and (when flagged) Sentinel, each from its own fresh session, never the Maker's. Pending or unknown is not ready. A new push voids verdicts.
-- G2 Maker shepherds with `kojo-check.py watch` exit codes. No merge step.
+- G2 Maker runs local tests, `callers` and sibling self-checks before first push, hands the PR head SHA to Critic and Sentinel for parallel review with CI, and shepherds with `kojo-check.py watch`. No merge step.
 - G3 Send each failure once (`failsig`). Caps: 3 review rounds, 3 `[ci-fix]` commits.
 - G4 Queue: backoff 10 s to 5 min, stall kill 5 min, respawn cap 3, stop flag owner-only.
 - G5 Rule or prompt changes ship with passing decision cases in `golden/`.
@@ -43,6 +43,8 @@ Kojo turns an ask into a reviewed PR on the base branch. It never ships. The own
 - **Proactive cap:** Watch and Foreman raise at most 3 proactive cards a day each (`kojo check cap`).
 - **Quality ratchet:** no new skips, ignores, deleted tests or lowered thresholds (`kojo check ratchet`).
 - **Design:** `DESIGN.md` wins, the repo's own component library first, WCAG AA, light and dark, desktop and mobile proof.
+- **Drift gates (1 to 7):** `trace` (`R1..Rn` map); `parent-diff` (newer design wins, stop and escalate); `deferrals` (cite `<KEY>-<id>`, parent waits for merges); sibling/legacy/badge audit; `callers` (Critic BLOCK on uncalled runtime exports); initiative staging proof; staging finding intake before later waves.
+- **Fast build:** sub-hour; 3 to 4 file-disjoint vertical PRs max; parallel review with CI; up to 10 parallel Maker sessions with per-PR routing; Spec = ChatGPT Astra, Critic = ChatGPT Sol, Sentinel = Claude Opus, Scribe = Claude Sonnet; warm snapshots; Gemini trio (`gemini-4-neon`, `gemini-4-carbon`, `gemini-helium`) only; Fable and older Gemini banned.
 
 ## Rule of Two
 No run holds all three: untrusted input, private data, outside write or send. Desk, Inquiry and Watch can hit all three, so they split runs (read in a no-write run, act only from structured fields) or stop at `needs-owner`.

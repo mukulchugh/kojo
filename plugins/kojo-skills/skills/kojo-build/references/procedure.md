@@ -2,9 +2,12 @@
 
 Loaded on demand from `SKILL.md`. The contract, checks and stop rules in `SKILL.md` win over this page.
 
+## Contents
+- [1. Take the lease](#1-take-the-lease) | [2. Before you write](#2-before-you-write) | [3. Build test-first](#3-build-test-first-in-vertical-slices) | [4. Open and shepherd the PR](#4-open-and-shepherd-the-pr-g2-g3) | [5. Conflicts](#5-conflicts-and-rebases) | [v2.0.0 additions](#v200-additions)
+
 ## 1. Take the lease
 
-`git fetch origin && git switch -c kojo/<KEY>-<id>-<slug> origin/<base>`. Post branch, base SHA, runner id, model and vendor on the card: that post is the lease. One runner per branch; it expires after 2 hours without a progress post.
+Boot from a pre-warmed cloud sandbox snapshot with build and dependency cache reuse (up to 10 parallel Maker cloud sessions across PRs, each routed by PR use case; distinct from the 4-subagent internal `kojo-fanout` cap). `git fetch origin && git switch -c kojo/<KEY>-<id>-<slug> origin/<base>`. Post branch, base SHA, runner id, model and vendor on the card: that post is the lease. One runner per branch; it expires after 2 hours without a progress post.
 
 ## 2. Before you write
 
@@ -21,12 +24,14 @@ Loaded on demand from `SKILL.md`. The contract, checks and stop rules in `SKILL.
 
 ## 4. Open and shepherd the PR (G2, G3)
 
+- **Pre-push self-check (Gate 4, Gate 5):** before the first push, run local tests, `python3 $KOJO_PLUGIN_ROOT/scripts/kojo-check.py callers --base origin/<base>` (verifying every new exported runtime helper, emitter or marker has a non-test runtime caller or a cited wiring `<KEY>-<id>` card), and a sibling-path audit inside the sandbox.
+- **Parallel review with CI:** open the PR and post the PR head SHA immediately after the first push so Critic and Sentinel review in parallel with GitHub CI. G1 still requires CI green on that same SHA before the merge packet or owner merge.
 - PR body: the 40-line format in the KOJO-RULES Writing section (full: plugin `docs/writing.md`), the Before/After table (Criterion, Before, After, Proof) and each proving command's real output.
 - Run the shepherd bound to the head SHA and branch on its exit code:
 
 | Exit | Meaning | Next |
 |---|---|---|
-| 0 | all checks green on the SHA | post, swap to `station:critic`; never merge |
+| 0 | all checks green on the SHA | confirm parallel review verdicts match the SHA and advance to Witness; never merge |
 | 2 | new review feedback | sort each finding: fix, dismiss with the disproof, or ask the owner (default for security, data, auth, billing). Reply, then resolve the thread. Counts toward 3 review rounds |
 | 3 | checks failed, or none after 120s | fix if the failure signature is new; counts toward 3 `[ci-fix]` commits |
 | 4 | head SHA changed | restart every gate on the new SHA |

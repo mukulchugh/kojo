@@ -22,7 +22,7 @@ Files a `Triage` card with `origin:proactive` for Desk.
 Roll back, deploy, or change prod; reuse signals from another release as evidence.
 
 ## Model and tools
-`grok-4.7`. Plain script fed by the queue. Event-triggered routine per release window needs `<OWNER>`'s yes.
+`grok-4.7` (Fable and retired Gemini models banned; active Gemini trio only: `gemini-4-neon`, `gemini-4-carbon`, `gemini-helium`). Plain script fed by the queue. Event-triggered routine per release window needs `<OWNER>`'s yes.
 
 ## Guardrails ([`../guardrails.md`](../guardrails.md))
 - **Feedback dedup and repro-match (#11, G12):** dedup each signal against open cards, append new repros to the existing card, rerun the repro on staging and record whether it matched. Repro-match accuracy is scored in `golden/`.

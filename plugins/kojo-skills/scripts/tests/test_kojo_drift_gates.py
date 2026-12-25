@@ -78,8 +78,18 @@ class DriftGates(unittest.TestCase):
                 self.expect(26, *run, names="emit has no live caller")
                 self.write("live" + name[-3:], use)
                 self.expect(0, *run)
+        for text, gap in (("{ foo, bar }", "bar"), ("{\n  foo,\n  bar, // x\n}", "bar"), ("{ foo as baz }", "baz")):
+            self.write("a.ts", "function foo() {}\nconst bar = 1;\nexport %s;\n" % text)
+            for code, names in ((26, "foo"), (0, "foo, " + gap)):
+                self.write("live.ts", "import { %s } from './a';\nrun(%s);\n" % (names, names))
+                self.expect(code, *run, names="a.ts: %s has no live caller" % gap if code else "")
         self.write("b.py", "# wired by KJO-2\ndef later():\n    pass\n")
         self.expect(0, *run)
+        self.write("lib.py", "")
+        self.write("b.py", "def old():\n    pass\n")
+        self.expect(26, *run, names="b.py: old has no live caller")
+        self.write("index.ts", "export { extra } from './extra';\n")
+        self.expect(26, *run, names="index.ts: extra has no live caller")
 
     def test_pre_push(self):
         self.spec(23, ["pre-push", "--base", "main", "--spec"], ("| KJO-1 |", "| TBD |"))

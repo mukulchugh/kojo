@@ -103,8 +103,7 @@ pub fn resolve_model(
     };
     let mut models = set(at);
     if models.is_empty() {
-        let at = at.replace('/', ".");
-        return Err(format!("no model set at stations.{station}{at}"));
+        return Err(format!("no model set at {station}{}", at.replace('/', ".")));
     }
     if use_case.is_none() {
         models.extend(set("/fallback"));
@@ -112,9 +111,8 @@ pub fn resolve_model(
     // A starter model must pass the config's own bans too.
     let bans = |entry| list(entry, "bannedModels");
     let chosen = json!({"subagentModels": models, "bannedModels": bans(own)});
-    let probe =
-        json!({"stations": {station: chosen, "defaults": {"bannedModels": bans(defaults)}}});
-    if let Some(e) = check(&probe).first() {
+    let cfg = json!({"stations": {station: chosen, "defaults": {"bannedModels": bans(defaults)}}});
+    if let Some(e) = check(&cfg).first() {
         return Err(e.msg.clone());
     }
     let limit = value("/maxParallelMakers").and_then(Value::as_u64);
@@ -218,9 +216,8 @@ mod tests {
         let python = include_str!("../../../plugins/kojo-skills/scripts/kojo_config.py");
         assert!(python.contains(HARD_BANS));
 
-        let banned =
-            "gemini-3-pro Google/Gemini-3.5-Flash gemini3 gemini-2.5-pro gemini-2-5-flash \
-            GEMINI-4-Hydrogen gemini-4-argon models/gemini_4_argon-preview fable claude-Fable-5";
+        let banned = "gemini-3-pro Google/Gemini-3.5-Flash gemini3 gemini-2.5-pro \
+            gemini-2-5-flash GEMINI-4-Hydrogen gemini-4-argon models/gemini_4_argon-preview fable claude-Fable-5";
         let routing = json!({"complexBackend": "a", "complexUi": "a", "deepDebugging": "a", "fastScoped": ["a"]});
         let maker = json!({"model": "a", "fallback": ["a"], "advisoryModel": "a", "subagentModels": ["a"],
             "routing": routing});

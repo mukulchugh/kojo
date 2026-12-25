@@ -130,12 +130,10 @@ fn stations_resolve_own_then_defaults_then_built_in() {
             let (station, case) = at.split_once('/').map_or((at, None), |(s, c)| (s, Some(c)));
             assert_eq!(model(cfg, station, case).as_deref(), Ok(want));
         }
-        let fast = resolve_model(cfg, "maker", Some("fast-scoped")).unwrap();
-        assert_eq!(
-            [&fast.model, &fast.fallback[0]],
-            ["gemini-helium", "claude-sonnet-5-6"]
-        );
-        assert_eq!((fast.fallback.len(), fast.max_parallel_makers), (1, 10));
+        let fast = model(cfg, "maker", Some("fast-scoped"));
+        assert_eq!(fast.as_deref(), Ok("gemini-helium claude-sonnet-5-6"));
+        let maker = resolve_model(cfg, "maker", None).unwrap();
+        assert_eq!(maker.max_parallel_makers, 10);
     }
     let cfg = json!({"stations": {"defaults": {"model": "d", "bannedModels": ["*-mini"]},
         "critic": {"model": "c", "fallback": ["f"]}, "maker": {"routing": {"complexUi": "x-mini"}}}});

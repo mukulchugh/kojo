@@ -1041,8 +1041,7 @@ fn run_station(what: StationWhat) -> i32 {
                     0
                 }
                 Err(e) => {
-                    eprintln!("ERROR {e}");
-                    eprintln!("FIX: name one of {}, and set an allowed model for it under stations in kojo.json", kojo_core::stations::names().join(", "));
+                    eprintln!("ERROR {e}\nFIX: name one of {}, and set an allowed model for it under stations in kojo.json", kojo_core::stations::names().join(", "));
                     1
                 }
             }

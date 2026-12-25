@@ -1396,18 +1396,17 @@ def cmd_deferrals(a):
     return verdict("deferrals", 25, bad)
 
 
-LANGS = (  # files, exported names, imports (an alias is a use, so it stays)
+LANGS = (  # files, exported names, imports (an alias is a use, so it stays; a plain export list is not)
     (re.compile(r"\.rs$"), re.compile(r"^\s*pub\s+(?:(?:async|const|unsafe)\s+)*(?:(?:fn|struct|enum|trait|type|static)\s+(\w+)|(?<=const )([A-Z]\w*)\s*:)", re.M), r"^\s*(?:pub\s+)?use\s[^;]*;"),
     (re.compile(r"\.py$"), re.compile(r"^(?:async\s+)?def\s+([A-Za-z]\w*)", re.M), r'^\s*(?:from\s+\S+\s+)?import\s+(?:\([^)]*\)|[^\n]*)|""".*?"""'),
-    (re.compile(r"\.[cm]?[jt]sx?$"), re.compile(r"^export\s+(?:default\s+)?(?:async\s+)?(?:function\*?|const|let|class|enum)\s+(\w+)|^export\s*\{\s*(\w+)\s*\}", re.M), r"^(?:import|export)\b[^;=()]*?\sfrom\s[^\n]*"),
+    (re.compile(r"\.[cm]?[jt]sx?$"), re.compile(r"^export\s+(?:default\s+)?(?:async\s+)?(?:function\*?|const|let|class|enum)\s+(\w+)|^export\s*\{([^}]*)\}", re.M), r"^(?:import\b|export\s*(?:\*|type\b))[\w$*,\s]*(?:\{[^}]*\})?\s*from\b[^\n]*"),
 )
 NOT_LIVE = re.compile(TEST_FILE.pattern + r"|(^|/)(docs?|examples?|fixtures?|evals?|benches|e2e)/|(^|/)[^/]*(harness|proof|mock|fixture)[^/]*(/|$)|(^|/)tests?\.rs$|\.d\.ts$")
 
 
-def live_text(path, imports):
-    """A source file without its test modules, imports and comment lines."""
-    with open(path, encoding="utf-8", errors="replace") as f:
-        text = re.sub(r"(?ms)^#\[cfg\((?:all\()?test\b[^\n]*\n(?:#[^\n]*\n)*mod \w+ \{.*?^\}", "", f.read())
+def live_text(text, imports):
+    """Source text without its test modules, imports and comment lines."""
+    text = re.sub(r"(?ms)^#\[cfg\((?:all\()?test\b[^\n]*\n(?:#[^\n]*\n)*mod \w+ \{.*?^\}", "", text)
     text = re.sub("(?ms)" + imports, lambda m: m.group() if re.search(r"\sas\s", m.group()) else "", text)
     return re.sub(r"(?m)^\s*(//|#(?!\[)|/?\* ).*$", "", text)
 
@@ -1417,22 +1416,25 @@ def cmd_callers(a):
     os.chdir(repo_root())
     base = base_ref(a, load_kojo() if os.path.isfile(CONFIG_NAME) else None)
     try:
-        lines = list(added_removed(base))
+        mb = git("merge-base", base, "HEAD").stdout.strip()
         new = git("ls-files", "--others", "--exclude-standard").stdout.splitlines()
+        changed = git("diff", "--name-only", "--no-renames", mb).stdout.splitlines() + new
         files = [f for f in git("ls-files").stdout.splitlines() + new if os.path.isfile(f) and not NOT_LIVE.search(f)]
     except RuntimeError as e:
         return verdict("callers", 26, [("unknown: %s" % e, "pass a base that exists: git fetch origin && kojo-check.py callers --base origin/<base>")])
     bad = []
     for files_rx, export, imports in LANGS:
-        names = lambda text: {m.group(m.lastindex) for m in export.finditer(text)}
-        texts = {f: live_text(f, imports) for f in files if files_rx.search(f)}
-        gone = names("\n".join(l for _, sign, l in lines if sign == "-"))
-        for path, text in texts.items():
-            added = open(path, encoding="utf-8", errors="replace").read() if path in new else "\n".join(l for f, sign, l in lines if f == path and sign == "+")
-            for name in sorted((names(added) & names(text)) - gone):
+        names = lambda text: {n for m in export.finditer(text) for n in re.findall(  # "a, b as c" exports a and c
+            r"(?<!type )\b(\w+)\$*(?:\s+as\s+default)?\s*(?:,|$)", re.sub(r"//.*|/\*[^*]*\*/", "", m.group(m.lastindex)))}
+        raw = {f: open(f, encoding="utf-8", errors="replace").read() for f in files if files_rx.search(f)}
+        live = {f: live_text(t, imports) for f, t in raw.items()}
+        texts = {f: re.sub(r"(?m)^export\s*\{[^}]*\}(?:\s*from\b[^\n]*)?", lambda m: " ".join(re.findall(r"(\w+)\s+as\s", m.group())), t) for f, t in live.items()}
+        for path in sorted(set(changed) & set(raw)):
+            before = live_text(git("show", "%s:%s" % (mb, path), check=False).stdout, imports)
+            for name in sorted(names(live[path]) - names(before)):
                 use = re.compile(r"(?<!fn )(?<!def )(?<!function )(?<!struct )(?<!class )(?<!enum )(?<!const )\b%s\b" % name)
-                wired = re.search(r"(?im)^\s*(?:#|//)[^\n]*\bwir(?:ed|es|ing)\b[^\n]*\n(?:\s*(?:#|//|@)[^\n]*\n)*[^\n]*\b%s\b" % name, open(path, encoding="utf-8").read())
-                entry = path.endswith(".py") and re.search(r"""^if __name__ == ['"]__main__""", text, re.M)
+                wired = re.search(r"(?im)^\s*(?:#|//)[^\n]*\bwir(?:ed|es|ing)\b[^\n]*\n(?:\s*(?:#|//|@)[^\n]*\n)*[^\n]*\b%s\b" % name, raw[path])
+                entry = path.endswith(".py") and re.search(r"""^if __name__ == ['"]__main__""", live[path], re.M)
                 if not (wired and CARD.search(wired.group())) and not any(use.search(t) for f, t in texts.items() if f != path or entry):
                     bad.append(("%s: %s has no live caller" % (path, name), "call %s from live code, delete it, or put a comment above it: wired by <CARD-ID>" % name))
     return verdict("callers", 26, bad)

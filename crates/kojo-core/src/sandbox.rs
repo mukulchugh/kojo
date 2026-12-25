@@ -258,9 +258,8 @@ impl Sandbox {
             // stdout belongs to the caller's JSON result.
             let argv = ["sh", "-c", &format!("exec 1>&2\n{command}")].map(String::from);
             let step = self.exec(run, &argv, timeout)?;
-            (step.code == Some(0))
-                .then_some(())
-                .ok_or(format!("preWarmCommand failed: {step:?}"))
+            let failed = format!("preWarmCommand failed: {step:?}");
+            (step.code == Some(0)).then_some(()).ok_or(failed)
         };
         let Err(e) = fill() else {
             return Ok(done(true, Some(BootMode::Warm), Some(cache), None));

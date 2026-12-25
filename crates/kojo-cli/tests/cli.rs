@@ -1142,6 +1142,16 @@ fn station_model_and_bundle_cap_follow_the_config() {
             assert_eq!((r.code, r.fixes()), (code, code as usize / 16), "{}", r.out);
         }
     }
+    for n in [2, 3] {
+        let planning = format!("{{\"planning\": {{\"maxInitiativePrs\": {n}}},");
+        write(d.path(), "kojo.json", &text.replacen('{', &planning, 1));
+        assert_eq!(run(d.path(), "config").code, 0);
+        let over = format!("check bundle-cap --prs {}", n + 1);
+        let from_root = format!("{over} --repo-root {}", d.path().display());
+        for r in [run(d.path(), &over), run(test_home(), &from_root)] {
+            assert_eq!((r.code, r.fixes()), (16, 1), "{}", r.out);
+        }
+    }
 }
 
 #[test]

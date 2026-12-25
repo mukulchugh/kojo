@@ -1599,12 +1599,13 @@ pub fn today(utc_offset: Option<&str>) -> Result<String, String> {
     }
 }
 
-/// At most N vertical PRs per initiative. `cap` can tighten the configured limit, never raise it.
+/// At most N vertical PRs per initiative. The lowest of the trusted config, the working tree
+/// config and `cap` wins, so a branch can tighten the limit but not raise it.
 pub fn bundle_cap(ctx: &Ctx, prs: u64, cap: Option<u64>) -> Report {
     let mut r = Report::new();
-    let configured = ctx.cfg.as_ref().map(KojoConfig::max_initiative_prs);
-    let limit = configured.unwrap_or(MAX_INITIATIVE_PRS);
-    let limit = cap.unwrap_or(limit).min(limit);
+    let configs = ctx.cfg.iter().chain(&ctx.local);
+    let limits = configs.map(KojoConfig::max_initiative_prs).chain(cap);
+    let limit = limits.fold(MAX_INITIATIVE_PRS, u64::min);
     if prs <= limit {
         r.out(format!("BUNDLE ok: {prs} of {limit} PRs"));
         return r.done(0);

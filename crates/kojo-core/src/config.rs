@@ -67,15 +67,12 @@ impl KojoConfig {
     }
     /// Vertical PRs one initiative may split into.
     pub fn max_initiative_prs(&self) -> u64 {
-        self.u64("planning.maxInitiativePrs")
-            .unwrap_or(MAX_INITIATIVE_PRS)
-            .clamp(1, MAX_INITIATIVE_PRS)
+        let set = self.u64("planning.maxInitiativePrs");
+        set.map_or(MAX_INITIATIVE_PRS, |n| n.clamp(1, MAX_INITIATIVE_PRS))
     }
     /// Whether reviewers start while CI runs. CI stays mandatory for merge either way.
     pub fn parallel_review_with_ci(&self) -> bool {
-        self.get("review.parallelReviewWithCi")
-            .and_then(Value::as_bool)
-            .unwrap_or(true)
+        self.get("review.parallelReviewWithCi") != Some(&Value::Bool(false))
     }
     /// Team key from repo.issueKeyPattern, for example ABC from ^ABC-[0-9]+$.
     pub fn team_key(&self) -> Option<String> {
@@ -248,10 +245,8 @@ pub fn invariants(cfg: &Value) -> Vec<Diag> {
             format!("set $.repo.maxSliceLines to {MAX_SLICE_LINES} or less"),
         ));
     }
-    if cget(cfg, "planning.maxInitiativePrs")
-        .and_then(Value::as_u64)
-        .is_some_and(|n| n > MAX_INITIATIVE_PRS)
-    {
+    let prs = cget(cfg, "planning.maxInitiativePrs");
+    if prs.and_then(Value::as_u64) > Some(MAX_INITIATIVE_PRS) {
         e.push(Diag::error(
             "$.planning.maxInitiativePrs",
             format!("above the hard cap {MAX_INITIATIVE_PRS}"),

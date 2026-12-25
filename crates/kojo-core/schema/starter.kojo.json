@@ -42,7 +42,6 @@
       "deepDebugging": "gemini-4-carbon", "fastScoped": ["gemini-helium", "claude-sonnet-5-6"] } }
   },
   "review": { "parallelReviewWithCi": true },
-  "planning": { "maxInitiativePrs": 4 },
   "docs": {
     "agentsGuide": "AGENTS.md",
     "designGuide": null,

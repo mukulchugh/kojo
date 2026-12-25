@@ -26,7 +26,7 @@ Kojo turns asks into reviewed pull requests. A human merges every one.
 
 ## 2. Universal core protocol
 
-Six data contracts. Every station and adapter speaks only these (`kojo_core::protocol`).
+Six data contracts, plus one optional [handoff packet](#typed-handoff-packet-optional). Every station and adapter speaks only these (`kojo_core::protocol`).
 
 | Contract | What it is | Key fields |
 |---|---|---|
@@ -40,6 +40,7 @@ Six data contracts. Every station and adapter speaks only these (`kojo_core::pro
 **Hard invariants** (enforced in types and code, not in prompts):
 
 - **`allowAutoMerge: false`** The type `AutoMergeOff` can only serialize `false` and rejects `true`. The `Vcs` adapter has no merge method.
+- **One permission authority.** The interface station (`governance.interfaceStation`, default `desk`) alone delegates, routes and approves. The owner alone approves merges, releases, migrations, and architecture or security changes. `kojo config` refuses a changed `ownerOnly` list and `downstreamMayWaitOnHuman: true`. `kojo-edge` enforces the rule at dispatch (section 7, [G14](guardrails.md)).
 - **Staging target.** PRs target `repo.defaultBaseBranch` (staging). The guard denies pushes to and PRs into main.
 - **SHA-bound verdicts.** A verdict on an old SHA does not count. A new SHA reruns every gate.
 - **Fresh-context review.** The reviewer session must differ from the maker session (`MergePacket::validate`).
@@ -85,6 +86,28 @@ Six data contracts. Every station and adapter speaks only these (`kojo_core::pro
 - **Hard caps.** `maxWipPrs <= 5`, `maxSliceLines <= 1000`. Configs can tighten, never loosen.
 - **Owner-only config.** `kojo.json` must sit in `protectedPaths` and `tier0BlockedPaths`. Edits need the owner's yes.
 
+### Typed handoff packet (optional)
+
+`HandoffV1` records one move between stations. It cites commits and hashes and never holds file contents. When the packet and git disagree, git wins.
+
+| Fields | Rule | In the blind view |
+|---|---|---|
+| `schema`, `card`, `fromStation`, `toStation`, `partition` | `schema` is `kojo.handoff/v1`; both stations must exist | Yes |
+| `baseSha`, `headSha` | 40 lowercase hex characters | Yes |
+| `specHash`, `contractHash` | `sha256:` and 64 lowercase hex characters | Yes |
+| `decisions[]`: `id`, `text`, `source`, `ref` | `source` is `owner`, `spec` or `adr`; `text` is one line | Yes |
+| `criteria[]`: `id`, `status`, `proof` | `status` is `pass`, `fail` or `unknown`; only `unknown` may have an empty `proof` | Yes |
+| `contextDigest[]`: `path`, `sha` | Path in the repo and its blob SHA at the merge-base | Yes |
+| `runId`, `proof`, `staleGates`, `lessonsCited` | A link, path or id with no spaces | No |
+| `whatHappened`, `why`, `next`, `neededFromOwner`, `whatDidNotRun`, `openRisks` | Text, never blank | No |
+
+- **Every field is required.** Lists may be empty. Unknown fields, duplicate ids and em dashes are refused.
+- **Critic and Witness get the blind view.** It leaves out the sender's story. Decision text stays visible, so treat it as the sender's claim.
+- **Shape only.** Parsing checks the format. It does not check that a commit or proof exists.
+- **Rust:** `HandoffV1::from_json`, `view_for(station)` and `format_handoff`.
+- **TypeScript:** `parseHandoffV1`, `handoffViewFor` and `formatHandoff` in `packages/kojo-edge/src/sync.ts`. `transition` posts the packet and refuses one for another card.
+- **No CLI command reads it yet.** The `handoff` tool in `kojo mcp` still renders the five-part text, and five-part handoffs still work in the edge.
+
 ---
 
 ## 3. Six pluggable adapter contracts
@@ -121,6 +144,70 @@ Each slot is a Rust trait (`kojo_core::adapters`). Pick one per slot in `kojo.js
 - **Secrets never live in `kojo.json`.** Only env var NAMES (`envVars`). The schema rejects token-shaped values.
 - **Adding a tool is one catalog row.** No core change. Guard rules (CI paths, merge commands) come from the same row.
 - **Old files keep working.** Schema `1.0.0` and `1.1.0` load as-is; adapters are derived from legacy fields.
+- **`environment` is an optional seventh slot.** Its `options` set the cleanup limits that `kojo sandbox` also uses ([environment hygiene](guardrails.md#environment-hygiene)).
+
+The next two blocks are optional. Check them with `kojo config`. The plugin's Python fallback (`kojo-check.py config`) reads schema 1.x only and rejects them.
+
+### Connectors and station access
+
+`connectors` names each outside system. `stationProfiles` says what a station may do with it.
+
+```json
+"connectors": {
+  "code":   { "slot": "vcs" },
+  "board":  { "slot": "tracker", "envVars": ["BOARD_TOKEN"] },
+  "alerts": { "slot": "incidents" }
+},
+"stationProfiles": {
+  "maker":         { "access": { "code": "branch_write", "board": "card_write" } },
+  "critic":        { "access": { "code": "read" } },
+  "watch.signals": { "access": { "alerts": "read" }, "egress": { "default": "deny" } }
+}
+```
+
+| Connector `slot` | Modes besides `none` | Counts as |
+|---|---|---|
+| `vcs` | `read`, `branch_write` | Write, with `branch_write` |
+| `tracker` | `read`, `card_write` | Write, with `card_write` |
+| `comms_readonly`, `transcripts_readonly`, `email_readonly`, `incidents`, `observability`, `product_data` | `read` | Raw outside text and private data |
+| `hosting` | `read`, `preview_read` | Private data |
+| `queue_cache` | `relay` | Never allowed in a profile or a sandbox |
+
+A profile key is a station (`maker`), one run of it (`watch.signals`), `incident-manager` or `customer-request`. An `access` key is a connector name or a slot name.
+
+`kojo config` refuses:
+
+- **Raw text with a write.** This is the Rule of Two. Every Maker, Scribe and Foreman run counts as a writer. So does any profile with `branch_write`, `card_write` or an `externalWrite` entry, on itself or on a connector it can use. Split the work into a read run and an act run.
+- **Private data with open egress.** `egress.default: "open"` fails, and so does an `egress.allow` entry such as `*`, `*.com` or `0.0.0.0/0`. `*.example.com` passes.
+- **Raw text in a shared sandbox.** Keep `adapters.environment.options.isolatePerRepo` at `true`.
+- **A mode that names a merge,** an unknown slot, or an unknown profile.
+
+A station with no profile gets no access, and `kojo config` prints a `WARN` for it. The egress check has no public suffix list, so `*.co.uk` passes as one domain.
+
+**Config check only, for now.** `environment::call` in `kojo-core` applies the same rules before it sends `bindConnectors` to the environment adapter. No `kojo` command or edge worker calls it yet.
+
+### Models per station
+
+`stations` holds settings per station. A field on a station replaces the same field in `defaults`, except `bannedModels`: both lists apply.
+
+```json
+"stations": {
+  "defaults": { "model": "model-a", "fallback": ["model-b"], "bannedModels": ["*-preview"] },
+  "critic":   { "model": "model-c", "modelParams": { "effort": "high" } }
+}
+```
+
+| Field | Value |
+|---|---|
+| `model`, `advisoryModel` | One model name |
+| `fallback` | Up to 3 model names |
+| `subagentModels` | A list of model names |
+| `bannedModels` | Globs. Letter case is ignored and `*` also matches `/` |
+| `modelParams` | Strings, numbers or booleans. Never secrets |
+| `runtime`, `modelFamily` | Free text |
+| `remoteOnly`, `singleSession` | `true` or `false` |
+
+`kojo config` checks `model`, `fallback`, `advisoryModel` and `subagentModels` against the bans. Kojo does not pick or call a model, though setting `stations.spec.remoteOnly` to `false` causes `kojo-edge` to refuse Spec jobs with `spec-not-remote` (even when `kojo config` exits 0).
 
 ---
 
@@ -157,6 +244,7 @@ kojo init  ->  kojo init --baseline  ->  kojo doctor  ->  kojo try  ->  kojo ins
 |---|---|---|
 | `kojo config [PATH] [--repo-root DIR] [--print-effective]` | 0 | 1 invalid, 2 unreadable |
 | `kojo doctor [--json]` | 0 | 1 |
+| `kojo context compile [--base REF] [--repo-root DIR] [--json]` | 0 (warnings allowed) | 1 missing pointer or dropped required doc, 3 unknown |
 | `kojo check branch-name` | 0 | 1 |
 | `kojo check fresh` | 0 | 10 stale |
 | `kojo check slice-size` | 0 | 12 over cap |
@@ -184,6 +272,9 @@ kojo init  ->  kojo init --baseline  ->  kojo doctor  ->  kojo try  ->  kojo ins
 | `kojo sandbox exec -- CMD` | the step's code | 124 step timed out, 1 refused |
 
 - `kojo check ready` reads a normalized `PrSnapshot` from the vcs adapter: the edge passes `--snapshot`, and `--pr N` builds one with the gh CLI (manual mode, no edge). A read that fails is unknown. Gates never call a vendor API.
+- `kojo context compile` lists pointers to instruction files: path, SHA, origin, scope, and whether each is required. It reads commits only, never the working tree, and takes the list from the merge-base. It also finds common files such as `AGENTS.md`.
+- **One row per file.** Copies, links and one-line `@<path>` stubs collapse into one `SOURCE` row that ends with `aliases=`. One `DIGEST` line covers every row.
+- **Two warnings.** `context-stale` means code under `tracksPaths` changed and its doc did not. `context-dupes` means two files share a paragraph of 200 or more characters. Neither changes the exit code. Fields and limits: [onboarding standard, section 7](plugins/kojo-skills/schemas/ONBOARDING-STANDARD.md#7-list-the-rules-an-agent-must-read).
 
 ---
 
@@ -191,7 +282,7 @@ kojo init  ->  kojo init --baseline  ->  kojo doctor  ->  kojo try  ->  kojo ins
 
 | Path | What |
 |---|---|
-| `crates/kojo-core` | Protocol, adapters, config, detect, baseline, gates, guard, install |
+| `crates/kojo-core` | Protocol, adapters, config, connector and model checks, context, detect, baseline, gates, guard, sandbox, install |
 | `crates/kojo-core/schema` | `kojo.schema.json` (2.0.0) and `starter.kojo.json`, embedded in the binary |
 | `crates/kojo-cli` | The `kojo` binary |
 | `crates/kojo-core/src/try_run.rs` | `kojo try`: the local rehearsal |
@@ -213,11 +304,15 @@ kojo init  ->  kojo init --baseline  ->  kojo doctor  ->  kojo try  ->  kojo ins
 | `linear.ts` | Linear GraphQL tracker (`get`, `post`, `set_state`) and Linear webhook signature check |
 | `vercel.ts`, `api/` | Vercel Functions routes: `/api/health`, `/api/status`, `/api/queue`, `/api/linear`, `/api/webhook/:slot` |
 | `relay.ts` | HMAC-SHA256 check (configurable header and secret env var), event id dedup, canonical `Envelope`, publish |
-| `worker.ts` | `runOnce` and `runLoop`: STOP first, exclusive lease, gates via `kojo`, SHA-bound verdicts, then dispatch to `runtime` |
-| `sync.ts` | Legal `WorkItem` moves, 5-part handoff posts through `tracker` (`none`, `local`, `linear`, `command`/`webhook`), `PrSnapshot` normalization for `kojo check ready` |
+| `authority.ts` | G14: decides whether a job may be dispatched, and builds the escalation when it may not |
+| `evidence.ts` | G13: evidence for Spec and Maker jobs, and remote placement for Spec |
+| `worker.ts` | `runOnce` and `runLoop`: STOP first, then authority, evidence, exclusive lease, gates via `kojo`, SHA-bound verdicts, then dispatch to `runtime` |
+| `sync.ts` | Legal `WorkItem` moves, five-part or `kojo.handoff/v1` posts through `tracker` (`none`, `local`, `linear`, `command`/`webhook`), `PrSnapshot` normalization for `kojo check ready` |
 | `server.ts`, `index.ts` | `GET /health`, `GET /status`, `POST /webhook/:slot`; CLI `serve`, `worker [--once]`, `check-ready` |
 
 - **Fails closed.** No relay secret refuses every event. A failing STOP check counts as stopped. A missing `kojo` is a deny or an unknown verdict, never a pass. Unknown stations, kinds without a client and malformed replies are rejected.
+- **Only the interface station delegates.** A job for another station needs `requestedBy` set to the interface station, or `origin: "relay"`. The worker does not dispatch any other job, one that sets `waitsOnHuman`, or one with an owner-only `action`. It publishes an escalation to the interface station on `kojo.jobs` and returns `kind: "escalated"`. These fields are routing claims, not proof of who sent the job.
+- **Pick an interface station other than Spec or Maker.** `kojo config` accepts both, but the edge refuses to load that config.
 - **No merge path.** The edge has no merge call, never moves a work item to `merged`, and `allowAutoMerge` is the constant `false`.
 - **Any tool plugs in** through a slot's `command` (JSON stdin and stdout) or HTTPS `webhook`. Only `qstash.ts`, `linear.ts` and `vercel.ts` name a vendor; a `command` or `webhook` always wins over them.
 - **Tests:** `npm test` runs unit suites plus an E2E suite against the real `target/release/kojo`.

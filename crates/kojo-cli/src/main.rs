@@ -212,6 +212,15 @@ enum StationWhat {
         #[arg(long)]
         repo_root: Option<PathBuf>,
     },
+    /// Print the model a station runs, from kojo.json or the built-in default. Exit 1 if banned.
+    Model {
+        station: String,
+        /// complex-backend, complex-ui, deep-debugging or fast-scoped.
+        #[arg(long)]
+        use_case: Option<String>,
+        #[arg(long)]
+        repo_root: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -337,6 +346,14 @@ enum Gate {
         /// Day boundary offset like +05:30 (default: local time).
         #[arg(long)]
         utc_offset: Option<String>,
+    },
+    /// At most planning.maxInitiativePrs vertical PRs per initiative. 0 ok, 16 over the cap.
+    BundleCap {
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        prs: u64,
+        /// A lower limit for this initiative. It cannot raise the configured one.
+        #[arg(long)]
+        cap: Option<u64>,
     },
     /// HEAD contains the latest base tip. 0 fresh, 10 stale.
     Fresh {
@@ -477,6 +494,7 @@ fn run_check(a: CheckArgs) -> i32 {
             allowed,
             base,
         } => gates::scope(&ctx, spec.as_deref(), &allowed, base.as_deref()),
+        Gate::BundleCap { prs, cap } => gates::bundle_cap(&ctx, prs, cap),
         Gate::Cap {
             station,
             state,
@@ -572,7 +590,7 @@ fn run_check(a: CheckArgs) -> i32 {
                 (None, Some(p)) => read_snapshot(&p),
                 (None, None) => Err("pass --pr N or --snapshot FILE".into()),
             };
-            gates::ready(
+            let mut r = gates::ready(
                 snap,
                 &gates::ReadyArgs {
                     sha: &sha,
@@ -585,7 +603,12 @@ fn run_check(a: CheckArgs) -> i32 {
                     verdicts: &verdicts,
                     vendor: gates::VendorRule::from_config(ctx.cfg.as_ref().map(|c| &c.raw)),
                 },
-            )
+            );
+            let parallel = ctx.cfg.as_ref().is_none_or(|c| c.parallel_review_with_ci());
+            if r.code != 0 && parallel {
+                r.out("NOTE  reviews may run while CI runs; every CI check must still pass before merge");
+            }
+            r
         }
     };
     emit(&r, a.json)
@@ -991,12 +1014,37 @@ fn run_cmux_runtime(repo_root: Option<&Path>, dry_run: bool) -> i32 {
 }
 
 fn run_station(what: StationWhat) -> i32 {
+    use kojo_core::station_models::{resolve_model, ResolvedModel};
     match what {
         StationWhat::List => {
             for n in kojo_core::stations::names() {
                 println!("{n}");
             }
             0
+        }
+        StationWhat::Model {
+            station,
+            use_case,
+            repo_root,
+        } => {
+            let root = resolve_root(repo_root.as_deref());
+            // A config that is there but cannot be read must not pass for "no config".
+            let cfg = match config::load(&root) {
+                Ok(c) => Some(c.raw),
+                Err(r) if root.join(kojo_core::CONFIG_NAME).exists() => return emit(&r, false),
+                Err(_) => None,
+            };
+            match resolve_model(cfg.as_ref(), &station, use_case.as_deref()) {
+                Ok(m @ ResolvedModel { .. }) => {
+                    println!("{}", m.model);
+                    eprintln!("{}", serde_json::json!(m));
+                    0
+                }
+                Err(e) => {
+                    eprintln!("ERROR {e}\nFIX: name one of {}, and set an allowed model for it under stations in kojo.json", kojo_core::stations::names().join(", "));
+                    1
+                }
+            }
         }
         StationWhat::Print { name, repo_root } => {
             let cfg = cfg_value(&resolve_root(repo_root.as_deref()));

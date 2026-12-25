@@ -83,6 +83,35 @@ fn a_server_started_by_a_step_lives_until_teardown() {
 }
 
 #[test]
+fn warm_fills_the_cache_or_falls_back_or_fails() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("root");
+    let run = |line: &str| kojo(&root, &line.split(' ').collect::<Vec<_>>());
+    let warm = |command: &str, fallback: bool| {
+        let options = serde_json::json!({"warmSnapshotId": "s", "cacheKey": "k", "cachePaths": ["a/b"],
+            "preWarmCommand": command, "fallbackToColdBoot": fallback});
+        let path = config(t.path(), options);
+        run(&format!("warm --run r --config {path}"))
+    };
+    let cached = || run("exec --run r -- sh -c cat<$KOJO_CACHE_DIR/a/b/x").stdout;
+    let out = json(&warm("echo noise; echo hit > $KOJO_CACHE_DIR/a/b/x", false));
+    assert_eq!(out["ok"], true);
+    assert_eq!(out["bootMode"], "warm");
+    assert_eq!(cached(), b"hit\n");
+    for (fallback, code, mode) in [(true, 0, "cold-fallback".into()), (false, 1, Value::Null)] {
+        let out = warm("exit 3", fallback);
+        assert_eq!(out.status.code(), Some(code), "{out:?}");
+        assert_eq!(json(&out)["bootMode"], mode);
+        assert_ne!(cached(), b"hit\n", "a failed cache is not offered");
+    }
+    // An unsafe command is refused, not treated as a failed warm start.
+    assert_eq!(warm("git push", true).status.code(), Some(1));
+    config(t.path(), serde_json::json!({}));
+    let out = run("warm --run r2");
+    assert_eq!(json(&out)["bootMode"], "cold", "{out:?}");
+}
+
+#[test]
 fn a_step_over_its_timeout_exits_124() {
     let t = tempfile::tempdir().unwrap();
     let root = t.path().join("root");

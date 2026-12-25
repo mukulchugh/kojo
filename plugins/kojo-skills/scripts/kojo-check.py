@@ -49,6 +49,16 @@ v2.0.0 (D-037, D-038):
                                         boundaries.forbiddenPatterns and design allowlists from
                                         kojo.json; values written in the design doc are allowed (D-038)
 
+Drift gates. Card IDs are checked by shape, not looked up.
+  trace FILE                            0 every R1..Rn maps to a card, 23 not
+  parent-diff FILE                      0 every parent design row is same, or narrower with a card, 24 not
+  deferrals FILE                        0 every deferred item outside the contract block cites a card, 25 not
+  callers [--base REF] [--repo-root DIR]
+                                        0 every new export has a live caller outside its file, tests, docs,
+                                        harnesses, imports and comments, 26 not
+  pre-push [--spec FILE] [--base REF] [--repo-root DIR]
+                                        all of these, scope and ratchet: 0 clean, else the first failing code
+
 Every failing gate prints a "FIX:" line with the exact next step (#30).
 
 Unknown is never a pass: any error in a gate returns the failing code.
@@ -1272,6 +1282,175 @@ def cmd_tokens(a):
     return 0
 
 
+# ---------- drift gates ----------
+
+CARD = re.compile(r"(?<![\w-])(?!(?:UTF|SHA|ISO|RFC|CVE|TLS|AES|GPT|HTTP)-)[A-Z][A-Z0-9]{1,9}-[1-9][0-9]*(?![\w-])")
+UNMAPPED = re.compile(r"(?i)\b(none|tbd|todo|n/?a)\b|\?")
+NOT_PROSE = re.compile(r"(?ms)^ {0,3}(```+|~~~+).*?^ {0,3}\1[^\n]*$|<!--.*?-->")
+CONTRACT = re.compile(r"(?s)<!-- contract:begin -->.*?<!-- contract:end -->")
+DEFER = re.compile(r"(?i)\b(deferred|deferring|defer (it|this|that|to|until)|follow[- ]?ups?|post[- ]merge|punted|(in|for) a (later|future|separate) (card|pr|slice|phase|release))\b")
+LATER = re.compile(r"(?i)\b(later|for now|future|eventually|not yet|next (card|pr|slice|phase)|after (the |this )?(merge|launch|release))\b")
+NO_DEFER = re.compile(r"(?i)\b(no|zero|0|none|never|not|without)( [\w-]+)? (deferred|follow[- ]?ups?|post[- ]merge)\b")
+
+
+def read_spec(a):
+    try:
+        with open(a.file, encoding="utf-8") as f:
+            return f.read()
+    except (OSError, ValueError) as e:
+        out("UNKNOWN %s" % e)
+        fix("pass the frozen spec file: kojo-check.py %s" % (a.cmd + (" --spec spec.md" if a.cmd == "pre-push" else " spec.md")))
+        sys.exit({"parent-diff": 24, "deferrals": 25}.get(a.cmd, 23))
+
+
+def spec_blocks(text):
+    """Yield (section, kind, text): table rows as cell lists, bullets and paragraphs joined over their lines."""
+    section, kind, block = "", None, []
+    for l in NOT_PROSE.sub("", text).splitlines() + [""]:
+        s = l.strip()
+        head = re.match(r"(#+)\s+(.*)", s)
+        new = "row" if s.startswith("|") else "item" if re.match(r"([-*+]|\d+[.)])\s", s) else None
+        if block and (new or head or not s):
+            yield section, kind, " ".join(block)
+            block = []
+        if head and (len(head.group(1)) < 3 or re.search(r"(?i)non-goals|deferral|parent", s)):
+            section = head.group(2).lower()
+        elif new == "row":
+            cells = re.split(r"(?<!\\)\|", re.sub(r"\]\([^)]*\)", "]", s[1:-1] if s.endswith("|") else s[1:]))
+            yield section, "row", [c.strip(" `*[]") for c in cells]
+        elif s and not head:
+            kind = kind if block else new or "text"
+            block.append(s)
+        if new != "row":
+            yield section, "end", ""
+
+
+def spec_tables(a):
+    """Yield (section, header, rows) for each table in the spec."""
+    rows = []
+    for section, kind, cells in spec_blocks(read_spec(a)):
+        if kind == "row":
+            rows.append(cells + [""] * (len(rows[0]) - len(cells) if rows else 0))
+        elif rows:
+            yield section, [c.lower() for c in rows[0]], rows[2:]
+            rows = []
+
+
+def column(head, *words):
+    return next((i for i, c in enumerate(head) if any(w in c for w in words)), None)
+
+
+def verdict(name, code, problems):
+    for why, step in problems:
+        out("%s  %s" % (name.upper(), why))
+        fix(step)
+    if not problems:
+        out("OK    %s" % name)
+    return code if problems else 0
+
+
+def cmd_trace(a):
+    rows, bad = [], []
+    for _, head, body in spec_tables(a):
+        req, card = column(head, "requirement"), column(head, "card", "owner")
+        if req is not None and card is not None:
+            rows += [(r[req], r[card]) for r in body]
+    ids = [i for i, _ in rows]
+    for i, card in rows:
+        if not CARD.search(card) or UNMAPPED.search(card):
+            bad.append(("%s maps to %s, not a card ID" % (i or "a row", card or "nothing"), "put the owner card ID (like KJO-76) in the %s row" % (i or "unnamed")))
+    if not rows:
+        bad.append(("no requirement-to-card table", "add a table with the columns Requirement and Owner card, one row per R1..Rn"))
+    elif sorted(ids) != sorted("R%d" % n for n in range(1, len(ids) + 1)):
+        bad.append(("IDs are not R1..R%d, each once: %s" % (len(ids), ", ".join(ids)), "number the rows R1..R%d with no gap and no repeat" % len(ids)))
+    return verdict("trace", 23, bad)
+
+
+def cmd_parent_diff(a):
+    rows, bad = 0, []
+    for section, head, body in spec_tables(a):
+        status, card = column(head, "status"), column(head, "card", "citation")
+        if status is None or not ("parent" in section or "design" in head[0]):
+            continue
+        rows += len(body)
+        for r in body:
+            s = r[status].lower()
+            if s == "narrower" and not CARD.search(" ".join(r) if card is None else r[card]):
+                bad.append(("%s: narrower without a card ID" % r[0], "cite the card that covers the rest of '%s'" % r[0]))
+            elif s not in ("same", "narrower"):
+                bad.append(("%s: status is %s" % (r[0], s or "blank"), "make '%s' match the parent design (same), or narrower with a card ID; a contradiction goes back to the owner" % r[0]))
+    if not rows:
+        bad.append(("no parent-design table", "add a 'Parent-Design Comparison' table with the columns Design area, Status and Card citation"))
+    return verdict("parent-diff", 24, bad)
+
+
+def cmd_deferrals(a):
+    bad, table = [], 0
+    for section, kind, text in spec_blocks(CONTRACT.sub("", read_spec(a))):
+        table = table + 1 if kind == "row" else 0
+        text = " | ".join(text) if kind == "row" else text
+        words = NO_DEFER.sub("", re.sub(r"`[^`]*`", "", text))
+        tracked = "deferral" in section and (kind == "item" or table > 2) and not re.fullmatch(r"\W*(none|n/a)\W*", words, re.I)
+        if (tracked or DEFER.search(words) or "non-goal" in section and LATER.search(words)) and not CARD.search(text):
+            bad.append(("no card ID: %s" % text[:120], "cite the card that tracks it, or say it is out of scope for good"))
+    return verdict("deferrals", 25, bad)
+
+
+LANGS = (  # files, exported names, imports (an alias is a use, so it stays; a plain export list is not)
+    (re.compile(r"\.rs$"), re.compile(r"^\s*pub\s+(?:(?:async|const|unsafe)\s+)*(?:(?:fn|struct|enum|trait|type|static)\s+(\w+)|(?<=const )([A-Z]\w*)\s*:)", re.M), r"^\s*(?:pub\s+)?use\s[^;]*;"),
+    (re.compile(r"\.py$"), re.compile(r"^(?:async\s+)?def\s+([A-Za-z]\w*)", re.M), r'^\s*(?:from\s+\S+\s+)?import\s+(?:\([^)]*\)|[^\n]*)|""".*?"""'),
+    (re.compile(r"\.[cm]?[jt]sx?$"), re.compile(r"^export\s+(?:default\s+)?(?:async\s+)?(?:function\*?|const|let|class|enum)\s+(\w+)|^export\s*\{([^}]*)\}", re.M), r"^(?:import\b|export\s*(?:\*|type\b))[\w$*,\s]*(?:\{[^}]*\})?\s*from\b[^\n]*"),
+)
+NOT_LIVE = re.compile(TEST_FILE.pattern + r"|(^|/)(docs?|examples?|fixtures?|evals?|benches|e2e)/|(^|/)[^/]*(harness|proof|mock|fixture)[^/]*(/|$)|(^|/)tests?\.rs$|\.d\.ts$")
+
+
+def live_text(text, imports):
+    """Source text without its test modules, imports and comment lines."""
+    text = re.sub(r"(?ms)^#\[cfg\((?:all\()?test\b[^\n]*\n(?:#[^\n]*\n)*mod \w+ \{.*?^\}", "", text)
+    text = re.sub("(?ms)" + imports, lambda m: m.group() if re.search(r"\sas\s", m.group()) else "", text)
+    return re.sub(r"(?m)^\s*(//|#(?!\[)|/?\* ).*$", "", text)
+
+
+def cmd_callers(a):
+    os.chdir(a.repo_root or ".")
+    os.chdir(repo_root())
+    base = base_ref(a, load_kojo() if os.path.isfile(CONFIG_NAME) else None)
+    try:
+        mb = git("merge-base", base, "HEAD").stdout.strip()
+        new = git("ls-files", "--others", "--exclude-standard").stdout.splitlines()
+        changed = git("diff", "--name-only", "--no-renames", mb).stdout.splitlines() + new
+        files = [f for f in git("ls-files").stdout.splitlines() + new if os.path.isfile(f) and not NOT_LIVE.search(f)]
+    except RuntimeError as e:
+        return verdict("callers", 26, [("unknown: %s" % e, "pass a base that exists: git fetch origin && kojo-check.py callers --base origin/<base>")])
+    bad = []
+    for files_rx, export, imports in LANGS:
+        names = lambda text: {n for m in export.finditer(text) for n in re.findall(  # "a, b as c" exports a and c
+            r"(?<!type )\b(\w+)\$*(?:\s+as\s+default)?\s*(?:,|$)", re.sub(r"//.*|/\*[^*]*\*/", "", m.group(m.lastindex)))}
+        raw = {f: open(f, encoding="utf-8", errors="replace").read() for f in files if files_rx.search(f)}
+        live = {f: live_text(t, imports) for f, t in raw.items()}
+        texts = {f: re.sub(r"(?m)^export\s*\{[^}]*\}(?:\s*from\b[^\n]*)?", lambda m: " ".join(re.findall(r"(\w+)\s+as\s", m.group())), t) for f, t in live.items()}
+        for path in sorted(set(changed) & set(raw)):
+            before = live_text(git("show", "%s:%s" % (mb, path), check=False).stdout, imports)
+            for name in sorted(names(live[path]) - names(before)):
+                use = re.compile(r"(?<!fn )(?<!def )(?<!function )(?<!struct )(?<!class )(?<!enum )(?<!const )\b%s\b" % name)
+                wired = re.search(r"(?im)^\s*(?:#|//)[^\n]*\bwir(?:ed|es|ing)\b[^\n]*\n(?:\s*(?:#|//|@)[^\n]*\n)*[^\n]*\b%s\b" % name, raw[path])
+                entry = path.endswith(".py") and re.search(r"""^if __name__ == ['"]__main__""", live[path], re.M)
+                if not (wired and CARD.search(wired.group())) and not any(use.search(t) for f, t in texts.items() if f != path or entry):
+                    bad.append(("%s: %s has no live caller" % (path, name), "call %s from live code, delete it, or put a comment above it: wired by <CARD-ID>" % name))
+    return verdict("callers", 26, bad)
+
+
+def cmd_pre_push(a):
+    a.file = a.spec = os.path.abspath(a.spec) if a.spec else None
+    a.allowed = None
+    checks = [cmd_trace, cmd_parent_diff, cmd_deferrals, cmd_callers] if a.spec else [cmd_callers]
+    if os.path.isfile(os.path.join(repo_root(a.repo_root), CONFIG_NAME)):
+        checks += [cmd_scope, cmd_ratchet] if a.spec else [cmd_ratchet]
+    first = next((code for code in [check(a) for check in checks] if code), 0)
+    out("%s  pre-push ran %d checks%s" % ("FAIL" if first else "OK  ", len(checks), "" if a.spec else "; pass --spec to check the spec too"))
+    return first
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="kojo-check", description="Deterministic Kojo gates.")
     sp = p.add_subparsers(dest="cmd", required=True)
@@ -1304,6 +1483,11 @@ def main(argv=None):
     s = sp.add_parser("tokens"); s.add_argument("--base")
     s = sp.add_parser("config"); s.add_argument("path", nargs="?"); s.add_argument("--repo-root"); s.add_argument("--schema"); s.add_argument("--print-effective", action="store_true")
     s = sp.add_parser("detect"); s.add_argument("--repo-root"); s.add_argument("--team"); s.add_argument("--base"); s.add_argument("--owner"); s.add_argument("--diff")
+    for name in ("trace", "parent-diff", "deferrals"):
+        sp.add_parser(name).add_argument("file")
+    for name in ("callers", "pre-push"):
+        s = sp.add_parser(name); s.add_argument("--base"); s.add_argument("--repo-root")
+    s.add_argument("--spec")
     s = sp.add_parser("counts"); s.add_argument("--repo-root"); s.add_argument("--json", action="store_true"); s.add_argument("--no-run", dest="run", action="store_false"); s.add_argument("--timeout", type=int, default=900)
     a = p.parse_args(argv)
     if a.cmd == "ready" and not a.sha:
@@ -1311,7 +1495,8 @@ def main(argv=None):
     fn = {"branch-name": cmd_branch_name, "fresh": cmd_fresh, "slice-size": cmd_slice_size, "tier0": cmd_tier0,
           "hash": cmd_hash, "failsig": cmd_failsig, "ready": cmd_ready, "watch": cmd_watch, "pr-body": cmd_pr_body,
           "ratchet": cmd_ratchet, "scope": cmd_scope, "flaky": cmd_flaky, "cap": cmd_cap, "dryrun": cmd_dryrun,
-          "unused": cmd_unused, "tokens": cmd_tokens, "config": cmd_config, "detect": cmd_detect, "counts": cmd_counts}[a.cmd]
+          "unused": cmd_unused, "tokens": cmd_tokens, "config": cmd_config, "detect": cmd_detect, "counts": cmd_counts,
+          "trace": cmd_trace, "parent-diff": cmd_parent_diff, "deferrals": cmd_deferrals, "callers": cmd_callers, "pre-push": cmd_pre_push}[a.cmd]
     return fn(a)
 
 

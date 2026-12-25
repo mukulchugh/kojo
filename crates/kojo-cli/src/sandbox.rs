@@ -4,9 +4,9 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
 use clap::{Args, Subcommand};
-use kojo_core::environment::{CleanupPolicy, Reason, Remaining};
+use kojo_core::environment::{CleanupPolicy, Reason, Remaining, WarmPolicy};
 use kojo_core::post_guard::overlaps_state;
-use kojo_core::sandbox::{default_root, Sandbox};
+use kojo_core::sandbox::{default_root, Sandbox, WarmResult};
 use serde_json::{json, Value};
 
 #[derive(Args)]
@@ -33,6 +33,15 @@ pub struct Run {
 pub enum SandboxWhat {
     /// Create (or reuse) the run's scratch folder and print its path.
     Open(Run),
+    /// Fill the run's warm cache and print the result as JSON. Exit: 0 warm, cold or an allowed
+    /// cold fallback, 1 when warming failed and fallbackToColdBoot is false.
+    Warm {
+        #[command(flatten)]
+        run: Run,
+        /// A preWarmCommand over this many seconds counts as failed.
+        #[arg(long, default_value_t = 1800)]
+        timeout_seconds: u64,
+    },
     /// Run one step, then stop every process it left. Exit: the step's code, 124 on timeout.
     Exec {
         #[command(flatten)]
@@ -76,6 +85,17 @@ fn dispatch(what: SandboxWhat) -> Result<i32, String> {
             println!("{}", sandbox.open(&run.id)?.display());
             Ok(0)
         }
+        SandboxWhat::Warm {
+            run,
+            timeout_seconds,
+        } => {
+            let (sandbox, _, cfg) = open_with_config(&run.scope)?;
+            let warm = WarmPolicy::from_config(&cfg)?;
+            let timeout = Duration::from_secs(timeout_seconds);
+            let done: WarmResult = sandbox.prepare_warm(&run.id, warm.as_ref(), timeout)?;
+            println!("{}", json!(done));
+            Ok(i32::from(!done.ok))
+        }
         SandboxWhat::Exec {
             run,
             timeout_seconds,
@@ -114,6 +134,10 @@ fn dispatch(what: SandboxWhat) -> Result<i32, String> {
 
 /// The policy comes from `--config`, else the repo's kojo.json, else the defaults.
 fn open(scope: &Scope) -> Result<(Sandbox, CleanupPolicy), String> {
+    open_with_config(scope).map(|(sandbox, policy, _)| (sandbox, policy))
+}
+
+fn open_with_config(scope: &Scope) -> Result<(Sandbox, CleanupPolicy, Value), String> {
     let path = scope
         .config
         .clone()
@@ -135,7 +159,7 @@ fn open(scope: &Scope) -> Result<(Sandbox, CleanupPolicy), String> {
             root.display()
         ));
     }
-    Ok((Sandbox::new(&root, policy)?, policy))
+    Ok((Sandbox::new(&root, policy)?, policy, cfg))
 }
 
 fn report(policy: &CleanupPolicy, left: Remaining, mut why: Vec<String>, mut out: Value) -> i32 {

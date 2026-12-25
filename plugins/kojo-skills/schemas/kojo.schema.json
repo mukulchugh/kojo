@@ -23,10 +23,11 @@
     "schemaVersion": {
       "enum": [
         "1.0.0",
-        "1.1.0"
+        "1.1.0",
+        "2.0.0"
       ],
       "default": "1.1.0",
-      "description": "Config contract version. 1.1.0 adds optional design allowlists and warn patterns. Bump only with a migration note."
+      "description": "Config contract version. 1.1.0 adds optional design allowlists and warn patterns. 2.0.0 adds adapters, stations and planning. Bump only with a migration note."
     },
     "notes": {
       "type": "array",
@@ -882,6 +883,43 @@
         }
       }
     },
+    "adapters": { "type": "object", "additionalProperties": false,
+      "description": "The 7 pluggable adapter slots (schemaVersion 2.0.0). Core never depends on a vendor; every peripheral lives here.",
+      "properties": {
+        "runtime": {"$ref": "#/$defs/adapter"}, "vcs": {"$ref": "#/$defs/adapter"}, "tracker": {"$ref": "#/$defs/adapter"}, "preview": {"$ref": "#/$defs/adapter"}, "queue": {"$ref": "#/$defs/adapter"},
+        "signals": {"$ref": "#/$defs/adapter"},
+        "environment": { "$ref": "#/$defs/adapter", "description": "Sandbox per repo. options holds the saved environment id and the cleanup policy every adapter enforces.",
+          "allOf": [{ "properties": { "options": { "properties": {
+            "environmentId": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$", "description": "Opaque id of the saved sandbox."},
+            "isolatePerRepo": {"type": "boolean", "default": true}, "remote": {"type": "boolean"}, "os": {"type": "string"}, "repo": {"type": "string"},
+            "idleTtlMinutes": {"type": "integer", "minimum": 1, "maximum": 10080, "default": 30, "description": "Idle time after which a run is torn down."},
+            "maxDiskPercent": {"type": "integer", "minimum": 10, "maximum": 95, "default": 80, "description": "Disk use teardown must get back under."},
+            "maxScratchDirs": {"type": "integer", "minimum": 0, "maximum": 100, "default": 3, "description": "Scratch checkouts that may stay after teardown."},
+            "killGraceSeconds": {"type": "integer", "minimum": 0, "maximum": 300, "default": 10, "description": "Wait between the stop signal and the forced kill."},
+            "warmSnapshotId": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$", "description": "Opaque id of a saved warm snapshot. The adapter boots from it."},
+            "cacheKey": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$", "description": "Names the build and dependency cache that runs share."},
+            "cachePaths": {"type": "array", "maxItems": 20, "uniqueItems": true, "items": {"$ref": "#/$defs/relPath"}, "description": "Folders kept in the cache between runs."},
+            "preWarmCommand": {"$ref": "#/$defs/command", "description": "Fills the cache before the first step. Its failure is a failed warm start."},
+            "fallbackToColdBoot": {"type": "boolean", "default": true, "description": "true: a failed warm start boots cold. false: it stops the run."}
+          } } } }] }
+      }
+    },
+    "stations": { "type": "object", "additionalProperties": false,
+      "description": "Optional model and run settings. A station field wins over the same field in defaults.",
+      "properties": {
+        "defaults": {"$ref": "#/$defs/stationModel"}, "critic": {"$ref": "#/$defs/stationModel"}, "desk": {"$ref": "#/$defs/stationModel"}, "foreman": {"$ref": "#/$defs/stationModel"},
+        "inquiry": {"$ref": "#/$defs/stationModel"}, "maker": {"$ref": "#/$defs/stationModel"}, "recorder": {"$ref": "#/$defs/stationModel"}, "scribe": {"$ref": "#/$defs/stationModel"},
+        "sentinel": {"$ref": "#/$defs/stationModel"}, "spec": {"$ref": "#/$defs/stationModel"}, "watch": {"$ref": "#/$defs/stationModel"}, "witness": {"$ref": "#/$defs/stationModel"}
+      }
+    },
+    "planning": { "type": "object", "additionalProperties": false,
+      "description": "Evidence-driven planning and Spec placement. Absent means the defaults.",
+      "properties": {
+        "evidence": {"type": "object", "additionalProperties": false, "properties": {"required": {"const": true, "default": true, "x-kojo-invariant": "Every card needs attached evidence before Spec freezes or Maker builds. No exception for small or urgent fixes."}, "kinds": {"const": ["prod-signal", "telemetry", "metrics", "benchmark", "bug-repro", "inquiry-brief"], "default": ["prod-signal", "telemetry", "metrics", "benchmark", "bug-repro", "inquiry-brief"], "x-kojo-invariant": "Only real data or research evidence counts."}}},
+        "specPlacement": {"type": "object", "additionalProperties": false, "properties": {"remoteOnly": {"const": true, "default": true, "x-kojo-invariant": "Spec planning and freezing run only in the configured remote sandbox through the runtime adapter, never locally."}}},
+        "maxInitiativePrs": {"type": "integer", "minimum": 1, "maximum": 4, "default": 4, "description": "Vertical PRs one initiative may split into. Hard cap 4."}
+      }
+    },
     "review": {
       "type": "object",
       "additionalProperties": false,
@@ -906,7 +944,8 @@
           ],
           "default": "fresh-context-different-prompt",
           "description": "What replaces vendor separation while waived: each reviewer runs in a fresh context with a different prompt from the writer."
-        }
+        },
+        "parallelReviewWithCi": { "type": "boolean", "default": true, "description": "Reviewers start while CI runs. Every CI check must still pass before merge." }
       }
     },
     "stationOverrides": {
@@ -1030,6 +1069,28 @@
           "description": "Extra runnable checks. They add gates and never replace core ones."
         }
       }
-    }
+    },
+    "adapter": { "type": "object", "additionalProperties": false, "required": ["kind"], "description": "One pluggable adapter. kind names a catalog adapter, or custom with a command or webhook escape hatch.",
+      "properties": {
+        "kind": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,39}$", "description": "Adapter name from the catalog, none, or custom."},
+        "command": {"$ref": "#/$defs/command", "description": "Custom adapter CLI. Receives one JSON request on stdin, answers one JSON line on stdout."},
+        "webhook": {"type": ["string", "null"], "pattern": "^https://[^\\s]+$", "description": "Custom adapter HTTPS endpoint. Same JSON contract as command."},
+        "envVars": {"type": "array", "uniqueItems": true, "default": [], "items": {"type": "string", "pattern": "^[A-Z][A-Z0-9_]{1,63}$"}, "description": "NAMES of env vars the adapter reads. Never values."},
+        "options": {"type": "object", "default": {}, "propertyNames": {"pattern": "^[A-Za-z][A-Za-z0-9_.-]{0,62}$"}, "additionalProperties": {"type": ["string", "number", "boolean", "null", "array"], "items": {"type": "string", "maxLength": 300}}, "description": "Adapter settings. Plain values and lists of strings only, never secrets."}
+      }
+    },
+    "stationModel": { "type": "object", "additionalProperties": false,
+      "properties": {
+        "runtime": {"type": "string", "minLength": 1, "maxLength": 200}, "model": {"type": "string", "minLength": 1, "maxLength": 200, "x-kojo-model": true},
+        "fallback": {"type": "array", "maxItems": 3, "items": {"type": "string", "minLength": 1, "maxLength": 200, "x-kojo-model": true}},
+        "modelFamily": {"type": "string", "minLength": 1, "maxLength": 200}, "modelParams": {"type": "object", "additionalProperties": {"type": ["string", "number", "boolean"]}},
+        "bannedModels": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 200}},
+        "maxParallelMakers": {"type": "integer", "minimum": 1, "maximum": 10, "default": 10, "description": "Maker sessions that may build file-disjoint PRs at once."},
+        "routing": {"type": "object", "additionalProperties": false, "description": "Model per kind of PR. In a list the first model wins and the rest are fallbacks.", "properties": {"complexBackend": {"$ref": "#/$defs/modelRoute"}, "complexUi": {"$ref": "#/$defs/modelRoute"}, "deepDebugging": {"$ref": "#/$defs/modelRoute"}, "fastScoped": {"$ref": "#/$defs/modelRoute"}}},
+        "remoteOnly": {"type": "boolean"}, "advisoryModel": {"type": "string", "minLength": 1, "maxLength": 200, "x-kojo-model": true}, "singleSession": {"type": "boolean"},
+        "subagentModels": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 200, "x-kojo-model": true}}
+      }
+    },
+    "modelRoute": {"type": ["string", "array"], "minLength": 1, "maxLength": 200, "minItems": 1, "maxItems": 4, "items": {"type": "string", "minLength": 1, "maxLength": 200, "x-kojo-model": true}, "x-kojo-model": true}
   }
 }

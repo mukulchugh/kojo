@@ -39,8 +39,24 @@
     },
     "signals": {
       "kind": "none"
+    },
+    "environment": {
+      "kind": "custom",
+      "command": "sandbox-bridge",
+      "options": {
+        "warmSnapshotId": "team-base-1", "cacheKey": "team-deps-v1",
+        "cachePaths": ["target", "node_modules"], "fallbackToColdBoot": true
+      }
     }
   },
+  "stations": {
+    "spec": { "model": "chatgpt-astra" }, "critic": { "model": "chatgpt-sol" },
+    "sentinel": { "model": "claude-opus-5-6" }, "scribe": { "model": "claude-sonnet-5-6" },
+    "maker": { "maxParallelMakers": 10, "routing": {
+      "complexBackend": "claude-opus-5-6", "complexUi": "gemini-4-neon",
+      "deepDebugging": "gemini-4-carbon", "fastScoped": ["gemini-helium", "claude-sonnet-5-6"] } }
+  },
+  "review": { "parallelReviewWithCi": true },
   "docs": {
     "agentsGuide": "AGENTS.md",
     "designGuide": null,

@@ -1040,6 +1040,12 @@ fn gate_ready_from_snapshot() {
         ],
     );
     assert_eq!(ready(&["--verdicts", "v3.json"]).code, 0);
+    let mut pending = snap.clone();
+    pending["checks"][0]["state"] = "pending".into();
+    write(d.path(), "snap.json", &pending.to_string());
+    let r = ready(&["--verdicts", "v.json"]);
+    assert_eq!(r.code, 1, "parallel review never waives CI: {}", r.out);
+    assert!(r.out.contains("reviews may run while CI runs"));
     write(d.path(), "snap.json", &snap.to_string());
     write_v(
         "old.json",
@@ -1107,6 +1113,45 @@ fn gate_ready_from_snapshot() {
         .code,
         3
     );
+}
+
+#[test]
+fn station_model_and_bundle_cap_follow_the_config() {
+    let team = repo_root().join("examples/team-kjo/kojo.json");
+    let d = repo_with_config(Some(&team));
+    let run = |d: &Path, line: &str| kojo(d, &line.split(' ').collect::<Vec<_>>());
+    let model = |line: &str| run(d.path(), &format!("station model {line}"));
+    assert_eq!(model("maker --use-case complex-ui").out, "gemini-4-neon\n");
+    assert_eq!(model("critic").out, "chatgpt-sol\n");
+    let text = std::fs::read_to_string(&team).unwrap();
+    for banned in "gemini-3-pro gemini-2.5-pro gemini-4-hydrogen gemini-4-argon fable".split(' ') {
+        write(d.path(), "kojo.json", &text.replace("chatgpt-sol", banned));
+        let r = run(d.path(), "config");
+        assert_eq!((r.code, r.fixes()), (1, 1), "{}", r.out);
+        let r = model("critic");
+        assert_eq!((r.code, r.out.as_str()), (1, ""));
+        assert!(r.err.contains("FIX: "), "{}", r.err);
+    }
+    write(d.path(), "kojo.json", "{");
+    assert_eq!(model("critic").code, 1, "unreadable is not absent");
+    for cfg in example_configs() {
+        let d = repo_with_config(Some(&cfg));
+        // --cap can only tighten.
+        for (args, code) in [("4", 0), ("5", 16), ("5 --cap 9", 16), ("3 --cap 2", 16)] {
+            let r = run(d.path(), &format!("check bundle-cap --prs {args}"));
+            assert_eq!((r.code, r.fixes()), (code, code as usize / 16), "{}", r.out);
+        }
+    }
+    for n in [2, 3] {
+        let planning = format!("{{\"planning\": {{\"maxInitiativePrs\": {n}}},");
+        write(d.path(), "kojo.json", &text.replacen('{', &planning, 1));
+        assert_eq!(run(d.path(), "config").code, 0);
+        let over = format!("check bundle-cap --prs {}", n + 1);
+        let from_root = format!("{over} --repo-root {}", d.path().display());
+        for r in [run(d.path(), &over), run(test_home(), &from_root)] {
+            assert_eq!((r.code, r.fixes()), (16, 1), "{}", r.out);
+        }
+    }
 }
 
 #[test]

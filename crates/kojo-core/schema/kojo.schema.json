@@ -207,7 +207,12 @@
                       "maximum": 300,
                       "default": 10,
                       "description": "Wait between the stop signal and the forced kill."
-                    }
+                    },
+                    "warmSnapshotId": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$", "description": "Opaque id of a saved warm snapshot. The adapter boots from it." },
+                    "cacheKey": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$", "description": "Names the build and dependency cache that runs share." },
+                    "cachePaths": { "type": "array", "maxItems": 20, "uniqueItems": true, "items": { "$ref": "#/$defs/relPath" }, "description": "Folders kept in the cache between runs." },
+                    "preWarmCommand": { "$ref": "#/$defs/command", "description": "Fills the cache before the first step. Its failure is a failed warm start." },
+                    "fallbackToColdBoot": { "type": "boolean", "default": true, "description": "true: a failed warm start boots cold. false: it stops the run." }
                   }
                 }
               }
@@ -978,7 +983,8 @@
           ],
           "default": "fresh-context-different-prompt",
           "description": "What replaces vendor separation while waived: each reviewer runs in a fresh context with a different prompt from the writer."
-        }
+        },
+        "parallelReviewWithCi": { "type": "boolean", "default": true, "description": "Reviewers start while CI runs. Every CI check must still pass before merge." }
       }
     },
     "stations": {
@@ -1131,7 +1137,8 @@
               "x-kojo-invariant": "Spec planning and freezing run only in the configured remote sandbox through the runtime adapter, never locally."
             }
           }
-        }
+        },
+        "maxInitiativePrs": { "type": "integer", "minimum": 1, "maximum": 4, "default": 4, "description": "Vertical PRs one initiative may split into. Hard cap 4." }
       }
     },
     "connectors": {
@@ -1329,10 +1336,12 @@
               "string",
               "number",
               "boolean",
-              "null"
-            ]
+              "null",
+              "array"
+            ],
+            "items": { "type": "string", "maxLength": 300 }
           },
-          "description": "Adapter settings. Plain values only, never secrets."
+          "description": "Adapter settings. Plain values and lists of strings only, never secrets."
         }
       }
     },
@@ -1341,16 +1350,20 @@
       "additionalProperties": false,
       "properties": {
         "runtime": { "type": "string", "minLength": 1, "maxLength": 200 },
-        "model": { "type": "string", "minLength": 1, "maxLength": 200 },
-        "fallback": { "type": "array", "maxItems": 3, "items": { "type": "string", "minLength": 1, "maxLength": 200 } },
+        "model": { "type": "string", "minLength": 1, "maxLength": 200, "x-kojo-model": true },
+        "fallback": { "type": "array", "maxItems": 3, "items": { "type": "string", "minLength": 1, "maxLength": 200, "x-kojo-model": true } },
         "modelFamily": { "type": "string", "minLength": 1, "maxLength": 200 },
         "modelParams": { "type": "object", "additionalProperties": { "type": ["string", "number", "boolean"] } },
         "bannedModels": { "type": "array", "items": { "type": "string", "minLength": 1, "maxLength": 200 } },
+        "maxParallelMakers": { "type": "integer", "minimum": 1, "maximum": 10, "default": 10, "description": "Maker sessions that may build file-disjoint PRs at once." },
+        "routing": { "type": "object", "additionalProperties": false, "description": "Model per kind of PR. In a list the first model wins and the rest are fallbacks.",
+          "properties": { "complexBackend": { "$ref": "#/$defs/modelRoute" }, "complexUi": { "$ref": "#/$defs/modelRoute" }, "deepDebugging": { "$ref": "#/$defs/modelRoute" }, "fastScoped": { "$ref": "#/$defs/modelRoute" } } },
         "remoteOnly": { "type": "boolean" },
-        "advisoryModel": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "advisoryModel": { "type": "string", "minLength": 1, "maxLength": 200, "x-kojo-model": true },
         "singleSession": { "type": "boolean" },
-        "subagentModels": { "type": "array", "items": { "type": "string", "minLength": 1, "maxLength": 200 } }
+        "subagentModels": { "type": "array", "items": { "type": "string", "minLength": 1, "maxLength": 200, "x-kojo-model": true } }
       }
-    }
+    },
+    "modelRoute": { "type": ["string", "array"], "minLength": 1, "maxLength": 200, "minItems": 1, "maxItems": 4, "items": { "type": "string", "minLength": 1, "maxLength": 200, "x-kojo-model": true }, "x-kojo-model": true }
   }
 }

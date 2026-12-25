@@ -7,6 +7,7 @@ and in the plugin as scripts/kojo_config.py (behind kojo-check.py config, schema
 Zero external dependencies. Implements the JSON Schema 2020-12 subset the Kojo
 schemas use, plus these Kojo keywords:
   x-kojo-glob       value must be a well-formed repo-relative glob
+  x-kojo-model      value must not name a model Kojo never runs (same rules as station_models.rs)
   x-kojo-regex      value must compile and stay portable across regex engines
   x-kojo-command    value must not push, merge, tag, skip hooks, or carry secrets
   x-kojo-invariant  a const that is a safety invariant (clearer message)
@@ -53,6 +54,9 @@ class Err:
 
     def lines(self):
         return ["%s %s: %s" % (self.level, self.path, self.msg), "FIX: %s" % self.fix]
+
+
+BANNED_MODEL = re.compile(r"gemini[^a-z0-9]*(3([^0-9]|$)|2[^a-z0-9]?5([^0-9]|$)|(4[^a-z0-9]*)?(hydrogen|argon))|(^|[^a-z])fable")
 
 
 def is_int(v):
@@ -169,6 +173,10 @@ def secret_problem(s):
     return None
 
 
+def banned_model_problem(m):
+    return "Gemini 3, Gemini 2.5, Gemini 4 hydrogen and argon, and Fable are not allowed" if BANNED_MODEL.search(m.lower()) else None
+
+
 def validate(inst, sch, path, root, errs):
     if "$ref" in sch:
         target = resolve(sch["$ref"], root)
@@ -214,6 +222,10 @@ def validate(inst, sch, path, root, errs):
             p = glob_problem(inst)
             if p:
                 errs.append(Err(path, "bad glob %s: %s" % (json.dumps(inst), p), "rewrite %s as a valid repo-relative glob, for example src/**/*.ts" % path))
+        if sch.get("x-kojo-model"):
+            p = banned_model_problem(inst)
+            if p:
+                errs.append(Err(path, "model %s is banned: %s" % (json.dumps(inst), p), "set %s to an allowed model, for example claude-opus-5-6" % path))
         if sch.get("x-kojo-regex"):
             p = regex_problem(inst)
             if p:

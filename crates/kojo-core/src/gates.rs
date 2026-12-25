@@ -19,7 +19,7 @@
 
 use crate::adapters;
 use crate::baseline::tree_counts;
-use crate::config::{cget, KojoConfig};
+use crate::config::{cget, KojoConfig, MAX_INITIATIVE_PRS};
 use crate::git::{git, git_ok};
 use crate::glob::GlobSet;
 use crate::protocol::{GateVerdict, PrSnapshot};
@@ -1597,6 +1597,21 @@ pub fn today(utc_offset: Option<&str>) -> Result<String, String> {
                 .to_string())
         }
     }
+}
+
+/// At most N vertical PRs per initiative. `cap` can tighten the configured limit, never raise it.
+pub fn bundle_cap(ctx: &Ctx, prs: u64, cap: Option<u64>) -> Report {
+    let mut r = Report::new();
+    let configured = ctx.cfg.as_ref().map(KojoConfig::max_initiative_prs);
+    let limit = configured.unwrap_or(MAX_INITIATIVE_PRS);
+    let limit = cap.unwrap_or(limit).min(limit);
+    if prs <= limit {
+        r.out(format!("BUNDLE ok: {prs} of {limit} PRs"));
+        return r.done(0);
+    }
+    r.out(format!("BUNDLE too many PRs: {prs}, limit {limit}"));
+    r.fix(format!("merge slices until the initiative has {limit} vertical PRs or fewer, or split it into two initiatives"));
+    r.done(EXIT_CAP)
 }
 
 /// At most N proactive cards per station per day.

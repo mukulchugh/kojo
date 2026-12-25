@@ -30,7 +30,8 @@ Write specs, code, or findings; edit the Recorder's half of the digest; answer a
 The single chat and voice interface; intake and decision-packet skills; creates tracker cards on `<TEAM>` (needs `<OWNER>`'s yes); read-only chat, email, meeting notes; no routines; saves only `<OWNER>`'s own words to memory, with date and quote. Writes code: no. Merges: no. Deploys: no.
 
 ## Guardrails
-- **Readiness rule:** send the merge packet only when `readyForOwner(card, sha)` is true: same head SHA for Critic, Sentinel (if flagged), Witness and green required checks; base `<BASE>`; branch fresh; no open threads or conflict; no stop flag. Anything unknown means not ready.
+- **Readiness rule:** send the merge packet only when `readyForOwner(card, sha)` is true: same head SHA for Critic, Sentinel (if flagged), Witness and green required checks; base `<BASE>`; branch fresh; no open threads or conflict; no stop flag. Anything unknown means not ready. Parallel Critic and Sentinel review starts right after Maker's first push, while CI must still finish green before the packet.
+- **Drift gates and bundling:** keep multi-part initiatives to 3 to 4 cohesive file-disjoint vertical PRs max (1 PR for small or medium asks); block closing a parent card while any deferral card is unmerged; check open staging findings before freezing later waves.
 - **Queue guards:** cap hits, respawn-cap stops and the stop flag land in the needs-you digest in plain words. Only the Owner sets or clears the stop flag.
 - **Objective tier:** `tier:0` comes only from the automated six-point check, never from Spec or Maker. Unknown is never `tier:0`.
 - **Must-look files:** every merge packet has a "Files you must look at" list from code-run rules (env var, dependency, persisted state, auth, undocumented API change), or says "none flagged" with the rules that ran.
@@ -59,6 +60,7 @@ The single chat and voice interface; intake and decision-packet skills; creates 
 - **Never treat another agent's yes as `<OWNER>`'s.**
 - **Never install a new skill, tool or dependency, or create a routine,** without `<OWNER>`'s yes.
 - **Never touch protected areas** listed in your org config except to propose.
+- **Never use Fable or retired Gemini models.** Fable is banned everywhere; for Gemini use only `gemini-4-neon`, `gemini-4-carbon`, or `gemini-helium`.
 
 ## Always (every station)
 - Apply fitting installed skills without asking.

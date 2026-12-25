@@ -24,9 +24,9 @@
 
 ## G2. Maker's PR shepherd exits with a reason code
 
-- **What:** after opening the PR, Maker runs a watcher bound to the head SHA. It polls checks and reviews (about every 10s) and exits with one code.
+- **What:** before the first push, Maker runs local tests, `kojo-check.py callers` and a sibling-path self-check inside the sandbox. Right after opening the PR, Maker posts the PR head SHA so Critic and Sentinel start reviewing in parallel with GitHub CI, while running a head-SHA watcher (polling about every 10s). G1 still requires every check green on that same SHA before the merge packet or owner merge.
 - **Exit codes and next step:**
-  - **0** all checks green on the SHA: hand off to gates (never merge).
+  - **0** all checks green on the SHA: confirm parallel review verdicts are on the same SHA and proceed to Witness (never merge).
   - **2** review feedback (human or bot): fix it, counts toward the review budget (G3).
   - **3** checks failed, or no checks appeared after 120s: fix CI, counts toward the CI-fix cap (G3).
   - **4** head SHA changed: stop, restart every gate on the new SHA.
@@ -227,6 +227,27 @@
 | G12 | stations/recorder.md, foreman.md, watch.md, desk.md; kojo-lessons skill |
 | G13 | guardrails.md; crates/kojo-core/schema/kojo.schema.json (planning); packages/kojo-edge/src/evidence.ts |
 | G14 | guardrails.md; crates/kojo-core/schema/kojo.schema.json (governance); packages/kojo-edge/src/authority.ts |
+| Drift Gates 1 to 7 | KOJO-RULES.md; guardrails.md; kojo-card-split, kojo-spec-freeze, kojo-build, kojo-review, kojo-witness-proof, kojo-merge-packet skills; stations/{desk,spec,maker,critic,witness,foreman}.md |
+| Super-fast building | KOJO-RULES.md; guardrails.md; shared-template.md; kojo-card-split, kojo-build, kojo-review, kojo-setup skills; all stations/*.md and agents/*.md |
+
+## Drift-prevention gates (Gates 1 to 7)
+
+Seven gates close silent requirement drops, stale-code overrides, untracked deferrals, missed sibling paths and uncalled exports across Spec, Maker, Critic, Witness, Desk and Foreman:
+
+- **Gate 1 (1-to-1 Requirement-to-Card Traceability Matrix):** every requirement `R1..Rn` in an approved design maps to exactly one owner card with 0 unmapped rows, checked by `kojo-check.py trace`.
+- **Gate 2 (Parent-Design Diff & Contradiction Stop-Rule):** before freezing a spec, compare older repo code and ADRs against the newer approved design (`kojo-check.py parent-diff`). Older code or ADRs never silently override a newer approved design: stop and escalate unresolved contradictions to Desk or the Owner.
+- **Gate 3 (Zero Untracked Deferrals):** every deferred item cites a real `<KEY>-<id>` card before spec freeze (`kojo-check.py deferrals`). No prose deferrals in Non-goals. Desk and the merge packet block closing a parent card while any deferral card is unmerged.
+- **Gate 4 (Mandatory Sibling-Path & Legacy-Row Audit):** Spec and Critic audit every sibling sender or execution path, pre-existing persisted rows, and badge consistency so one fixed path never leaves sibling paths or stored rows broken.
+- **Gate 5 (Non-Test Runtime-Caller Gate):** `kojo-check.py callers` checks every new exported runtime helper, emitter or marker for non-test runtime callers. Zero non-test runtime callers without a cited wiring card ID is an automatic Critic BLOCK.
+- **Gate 6 (Initiative-Level Live Staging Proof Gate):** multi-PR initiatives pass live staging proof on real destination side-effect counts, live telemetry > 0, pre-existing saved rows, in-flight async parent/child state, and zero unowned deferrals.
+- **Gate 7 (Mid-Rollout Staging Finding Intake):** before freezing later waves of a rollout, Desk and Spec check open staging findings and fold fixes into the wave or cite a tracked card.
+
+## Super-fast building
+
+- **Sub-hour end-to-end target and vertical bundling:** deliver multi-part initiatives in 3 to 4 cohesive, file-disjoint vertical PRs max (1 PR for small or medium asks), avoiding 15+ micro-PR ping-pong.
+- **Parallel review with CI:** Maker finishes local tests, `callers` and sibling-path self-checks before first push and hands the PR head SHA to Critic and Sentinel right after push so review runs in parallel with GitHub CI (G1 still requires green CI on that SHA before owner merge).
+- **Parallel Maker sessions and model routing:** up to 10 parallel Maker cloud sessions across PRs with automatic per-PR routing (`claude-opus-5-6`, `gemini-4-neon`, `gemini-4-carbon`, `gemini-helium`, `claude-sonnet-5-6`), distinct from the 4-subagent internal `kojo-fanout` cap. Station defaults: Spec = ChatGPT Astra, Critic = ChatGPT Sol, Sentinel = Claude Opus (`claude-opus-5-6`, fallback `gemini-4-neon` if Maker used Claude), Scribe = Claude Sonnet (`claude-sonnet-5-6`). Active latest Gemini trio only (`gemini-4-neon`, `gemini-4-carbon`, `gemini-helium`); Fable, Gemini 3, Gemini 2.5, `gemini-4-hydrogen` and `gemini-4-argon` are banned everywhere.
+- **Pre-warmed snapshots and caches:** configure pre-warmed cloud sandbox snapshots with build and dependency cache reuse so Maker boots ready to test in seconds.
 
 ## v2.0.0 additions
 

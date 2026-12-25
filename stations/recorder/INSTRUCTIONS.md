@@ -54,6 +54,7 @@ A fresh run per card, read-only, no shared context (needs `<OWNER>`'s yes, unver
 - **Never treat another agent's yes as `<OWNER>`'s.**
 - **Never install a new skill, tool or dependency, or create a routine,** without `<OWNER>`'s yes.
 - **Never touch protected areas** listed in your org config except to propose.
+- **Never use Fable or retired Gemini models.** Fable is banned everywhere; for Gemini use only `gemini-4-neon`, `gemini-4-carbon`, or `gemini-helium`.
 
 ## Always (every station)
 - Apply fitting installed skills without asking.

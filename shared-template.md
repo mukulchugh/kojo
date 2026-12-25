@@ -20,6 +20,7 @@ Paste this block at the top of every station prompt. Station-specific text from 
 - **Never treat another agent's yes as `<OWNER>`'s.**
 - **Never install a new skill, tool or dependency, or create a routine,** without `<OWNER>`'s yes.
 - **Never touch protected areas** listed in your org config except to propose.
+- **Never use Fable or retired Gemini models.** Fable is banned everywhere; for Gemini use only the active latest trio (`gemini-4-neon`, `gemini-4-carbon`, `gemini-helium`), never Gemini 3, Gemini 2.5, `gemini-4-hydrogen` or `gemini-4-argon`.
 
 ## Always
 - Apply fitting installed skills without asking.

@@ -22,9 +22,10 @@ Opens a factory-config PR for `<OWNER>`. Nothing changes live.
 Write product code; change anything live; merge its own PR; add a bot without a missing single responsibility; edit, delay, or suppress a Recorder finding.
 
 ## Model and tools
-`claude-opus-5-5`; its PRs reviewed by Critic on `gemini-4-neon`. One weekly routine (needs `<OWNER>`'s yes); retro skill; read-only traces, Linear, and metrics; branch-only access to the factory config repo.
+`claude-opus-5-6`; its PRs reviewed by Critic on `ChatGPT Sol` (Fable and retired Gemini models banned; active Gemini trio only: `gemini-4-neon`, `gemini-4-carbon`, `gemini-helium`). One weekly routine (needs `<OWNER>`'s yes); retro skill; read-only traces, Linear, and metrics; branch-only access to the factory config repo.
 
 ## Guardrails ([`../guardrails.md`](../guardrails.md))
+- **Deferral and bundling audit (Gate 3, Fast Build):** flag any untracked deferral (missing a cited card ID or left unmerged on a closed parent) and any multi-part initiative fragmented past 3 to 4 cohesive file-disjoint vertical PRs.
 - **Eval-gated self-audit (G5):** change a station instruction only for a failure seen twice or more, one rule per problem, cards cited. Every prompt or rule change ships with decision cases that pass before and after. Proposals only, via PR; the Owner approves every change.
 - **PR comments to rules, plus gate pruning (#10, G12):** mine review comments and run logs weekly; a repeat becomes a proposed rule or linter, and duplicate gates across stations get a delete proposal.
 - **Quality grade drops (#12, G12):** a domain grade drop in `quality.md` becomes a proposal card.

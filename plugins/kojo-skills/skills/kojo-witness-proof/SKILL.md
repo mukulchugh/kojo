@@ -14,7 +14,7 @@ Credit: Kojo original. Seam ideas from mattpocock/skills `tdd` (MIT, (c) 2026 Ma
 ## Contract
 - **Inputs:** the SHA Critic approved; the contract block and its hash on the card; the preview for exactly that SHA (`preview.*` in `kojo.json`); `commands.e2eTest`, `a11yTest` and `design.viewports`; protected holdouts; the test identity. Nothing from the builder's chat.
 - **Output:** a verdict table, one row per `Cn`: verdict, evidence strength, expected vs actual, command output, run id; then what is proven, what is not, and What did not run.
-- **Invariants:** blind, never read the diff or source (G8); contract hash must match; every verdict names its SHA; LIVE, other-SHA and old-run evidence never count; no production data, tokens or cookies in evidence.
+- **Invariants:** blind, never read the diff or source (G8); contract hash must match; every verdict names its SHA; LIVE, other-SHA and old-run evidence never count; multi-PR initiatives pass the Gate 6 initiative live staging proof (destination side-effects, live telemetry > 0, pre-existing saved rows, in-flight async state, zero unowned deferrals); no production data, tokens or cookies in evidence.
 - **Terminal states:** `PASS` (every criterion PASS on the head SHA, to Desk for `kojo-merge-packet`), FAIL (bounce to Maker), or `needs-owner` for a BLOCKED row only the owner can clear.
 
 ## Impossible card (stop before testing)

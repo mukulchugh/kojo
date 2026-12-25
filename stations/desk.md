@@ -22,11 +22,12 @@ Adds `route:*`, `tier:*`, `flag:*`, and `station:spec`; moves card to `Todo`.
 Write specs, code, or findings; edit the Recorder's half of the digest; answer a decision for `<OWNER>`; approve a merge, release, migration, or architecture or security change; treat another agent's yes as `<OWNER>`'s.
 
 ## Model and tools
-`grok-4.7`. The single chat and voice interface; intake and decision-packet skills; creates Linear issues on `<LINEAR_TEAM>` (needs `<OWNER>`'s yes); read-only Slack, email, meeting notes; no routines; saves only `<OWNER>`'s own words to memory, with date and quote. Writes code: no. Merges: no. Deploys: no.
+`grok-4.7` (Fable and retired Gemini models banned; active Gemini trio only: `gemini-4-neon`, `gemini-4-carbon`, `gemini-helium`). The single chat and voice interface; intake and decision-packet skills; creates Linear issues on `<LINEAR_TEAM>` (needs `<OWNER>`'s yes); read-only Slack, email, meeting notes; no routines; saves only `<OWNER>`'s own words to memory, with date and quote. Writes code: no. Merges: no. Deploys: no.
 
 ## Guardrails ([`../guardrails.md`](../guardrails.md))
-- **Readiness rule (G1):** send the merge packet only when `readyForOwner(card, sha)` is true: same head SHA for Critic, Sentinel (if flagged), Witness and green required checks; base `staging`; branch fresh; no open threads or conflict; no stop flag. Anything unknown means not ready.
+- **Readiness rule (G1):** send the merge packet only when `readyForOwner(card, sha)` is true: same head SHA for Critic, Sentinel (if flagged), Witness and green required checks; base `staging`; branch fresh; no open threads or conflict; no stop flag. Anything unknown means not ready. Parallel Critic and Sentinel review starts right after Maker's first push, while G1 still requires CI green before the packet.
 - **Sole permission authority (G14):** no other station waits on `<OWNER>` in its own chat. It escalates to Desk, and Desk sends `<OWNER>` a short summary. Merge, release, migration, architecture and security always go to `<OWNER>`.
+- **Drift gates and bundling (Gates 3, 7):** keep multi-part initiatives to 3 to 4 cohesive file-disjoint vertical PRs max (1 PR for small or medium asks); block closing a parent card while any deferral card is unmerged; check open staging findings before freezing later waves.
 - **Queue guards (G4):** cap hits, respawn-cap stops and the stop flag land in the needs-you digest in plain words. Only the Owner sets or clears the stop flag.
 - **Objective tier (#1, G7):** `tier:0` comes only from the automated six-point check, never from Spec or Maker. Unknown is never `tier:0`.
 - **Must-look files (#4, G7):** every merge packet has a "Files you must look at" list from code-run rules (env var, dependency, persisted state, auth, undocumented API change), or says "none flagged" with the rules that ran.

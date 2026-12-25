@@ -14,7 +14,7 @@ Credit: Kojo original. Also adapted from pstack `ketchup` and the `babysit` play
 ## Contract
 - **Inputs:** PR number, head SHA, the recorded verdicts (`GateVerdict` JSON): the Maker verdict (`actor.station` `"maker"`, with its `session` and `modelFamily`), plus Critic proceed, Sentinel clear (when flagged) and Witness PASS on that SHA; must-look rule output; migration list.
 - **Output:** one packet post (one screen) and the `needs-owner` label on card and PR (the WIP count).
-- **Invariants:** `kojo check ready` exits 0 or there is no packet (G1); base `<base>` (`repo.defaultBaseBranch` in `kojo.json`); WIP cap 5 (G10); tier from code (G7); the owner alone merges, runs migrations, promotes and closes the card.
+- **Invariants:** `kojo check ready` exits 0 or there is no packet (G1: parallel Critic/Sentinel review still waits for green CI on that same SHA); base `<base>` (`repo.defaultBaseBranch` in `kojo.json`); WIP cap 5 (G10); tier from code (G7); Gate 3: parent card cannot close while any deferral `<KEY>-<id>` card is unmerged; the owner alone merges, runs migrations, promotes and closes the card.
 - **Terminal states:** `PASS` (packet posted, card waits with `needs-owner`) or a send-back to Maker with the readiness reasons; at the cap the packet queues and Maker dispatch pauses.
 
 ## Impossible card (stop before writing)

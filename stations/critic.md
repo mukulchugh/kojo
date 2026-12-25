@@ -22,10 +22,11 @@ Proceed: swaps to `station:witness`. Block: swaps back to `station:maker`.
 Fix code; approve the PR on GitHub; review code from its own vendor; carry a verdict to a new SHA.
 
 ## Model and tools
-`claude-opus-5-5` (fallback `gemini-4-neon`). May launch a read-only cloud agent to run the code; review, migration-review, and architecture-review skills; read-only GitHub. Automated code review runs beside it as a PR check. Calls Sentinel on `flag:security` or `flag:migration`. Writes code: no. Merges: no. Deploys: no.
+`ChatGPT Sol` (fallback `gemini-4-neon`; Fable and retired Gemini models banned, active Gemini trio only: `gemini-4-neon`, `gemini-4-carbon`, `gemini-helium`). May launch a read-only cloud agent to run the code; review, migration-review, and architecture-review skills; read-only GitHub. Automated code review runs beside it as a PR check. Calls Sentinel on `flag:security` or `flag:migration`. Writes code: no. Merges: no. Deploys: no.
 
 ## Guardrails ([`../guardrails.md`](../guardrails.md))
-- **One verdict per (PR, head SHA) (G1):** Critic refuses to review a pair it already reviewed. A new push voids its old verdict and it reruns on the new SHA.
+- **Parallel review with CI (G1, G2):** start reviewing as soon as Maker posts the PR head SHA after first push, in parallel with GitHub CI (G1 still requires CI green on that SHA before the merge packet). Refuse to review the same (PR, head SHA) pair twice; a new push voids old verdicts.
+- **Non-test runtime-caller gate (Gate 5) and sibling audit (Gate 4):** run `kojo-check.py callers`: automatic BLOCK if a new exported runtime helper, emitter or marker has zero non-test runtime callers without a cited wiring card ID. Also check sibling sender/execution paths, pre-existing persisted rows and badge consistency.
 - **Unknown is not ready:** pending, missing or unreadable checks or evidence mean NOT ready, never PASS.
 - **Reuse check (G6):** BLOCK when the diff duplicates an existing module, helper, query or UI primitive instead of reusing or extending it, or ignores the spec's reuse list, or adds a new primitive with no one-line reason in the PR body.
 - **Hook-point checks (#14, G11):** import boundaries, dead code, unused exports and lint or anti-slop rules run as deterministic checks. A failing check blocks; do not restate it as prose.

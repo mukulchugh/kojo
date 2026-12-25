@@ -14,8 +14,8 @@ Credit: adapted from mattpocock/skills `implement`, `tdd`, `resolving-merge-conf
 ## Contract
 - **Inputs:** a frozen spec with both hashes, allowed paths, seams, proving commands and the reuse list; `kojo.json` at the repo root (`commands.*`, `boundaries.*`, `ratchet.*`).
 - **Output:** one PR into the base branch (`repo.defaultBaseBranch` in `kojo.json`, written `<base>` below) from `kojo/<KEY>-<id>-<slug>` plus a card post: PR link, base and head SHA, tests run, blast radius, primitive search run, What did not run.
-- **Invariants:** latest `origin/<base>` base; inside allowed paths; reuse before new (G6); under 1,000 lines (G9); pasted output and Before/After table (G8); `agent-authored` label and footer (G11); ratchet clean; never merge.
-- **Terminal states:** `PASS` (shepherd exit 0 on the head SHA, `station:critic` set) or `needs-owner` at a cap (3 review rounds or 3 `[ci-fix]` commits) with tries and links.
+- **Invariants:** latest `origin/<base>` base; inside allowed paths; reuse before new (G6); under 1,000 lines (G9); local tests, `callers` and sibling self-checks pass before first push; pasted output and Before/After table (G8); `agent-authored` label and footer (G11); ratchet clean; never merge.
+- **Terminal states:** `PASS` (PR head SHA handed to `station:critic` right after first push for parallel review with CI, and shepherd exit 0 on that SHA before merge packet) or `needs-owner` at a cap (3 review rounds or 3 `[ci-fix]` commits) with tries and links.
 
 ## Impossible card (stop before editing)
 No frozen spec or hashes, a criterion with no proving command, a needed path outside allowed paths, or a spec that contradicts `AGENTS.md`: post BLOCKED to Spec with the exact gap. Do not start a branch.
@@ -46,11 +46,11 @@ A second `[ci-fix]` on the same signature. A file outside allowed paths in the d
 
 ## Checks
 ```bash
-KC="kojo check"; PYKC="python3 $KOJO_PLUGIN_ROOT/scripts/kojo-check.py"   # PYKC: gates not yet in the CLI (watch)
+KC="kojo check"; PYKC="python3 $KOJO_PLUGIN_ROOT/scripts/kojo-check.py"   # PYKC: gates not yet in the CLI (watch, callers)
 kojo config && $KC branch-name "$(git branch --show-current)"   # key from repo.issueKeyPattern in kojo.json
 $KC fresh --base <base> && $KC slice-size --base origin/<base> && $KC ratchet --base origin/<base>
-$KC scope --spec spec.md --base origin/<base>   # 15 = outside allowed paths or a kojo.json protected path
-$KC pr-body pr-body.md && $PYKC watch --pr <n>     # G2 shepherd; exit codes in the procedure
+$KC scope --spec spec.md --base origin/<base> && $PYKC callers --base origin/<base>   # Gate 5: non-test runtime callers
+$KC pr-body pr-body.md && $PYKC watch --pr <n>     # G2 shepherd; post head SHA right after push for parallel review with CI
 $KC failsig --card <KEY>-<id> --sha <sha> --check <name> --status failure --log ci.log   # G3: 20 = already sent
 ```
 
@@ -58,7 +58,7 @@ $KC failsig --card <KEY>-<id> --sha <sha> --check <name> --status failure --log 
 Card post in the five-part shape plus **What did not run** (tests skipped, platforms not checked, why) and the diff size at the first review and now.
 
 ## Failure modes
-- Treating pending or missing CI as green, or handing off before exit 0.
+- Treating pending or missing CI as green, or skipping pre-push local tests, `callers` and sibling self-checks.
 - Writing a parallel helper because the reuse list was not read.
 - Calling an API from memory that the installed version does not have.
 - Looping past 3 rounds instead of posting `needs-owner`.

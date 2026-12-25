@@ -19,7 +19,7 @@ Kojo turns an ask into a reviewed PR on `staging`. It never ships. The owner alo
 
 ## Guardrails
 - G1 Ready = `kojo check ready --pr N --sha S --verdicts F` exit 0 on the PR head SHA. F holds the Maker's verdict (its session and model family) and a PASS from Critic, Witness and (when flagged) Sentinel, each from its own fresh session, never the Maker's. Pending or unknown is not ready. A new push voids verdicts.
-- G2 Maker shepherds with `kojo-check.py watch` exit codes. No merge step.
+- G2 Maker runs local tests, `callers` and sibling self-checks before first push, hands the PR head SHA to Critic and Sentinel for parallel review alongside CI, and shepherds with `kojo-check.py watch`. No merge step.
 - G3 Send each failure once (`failsig`). Caps: 3 review rounds, 3 `[ci-fix]` commits.
 - G4 Queue: backoff 10 s to 5 min, stall kill 5 min, respawn cap 3, stop flag owner-only.
 - G5 Rule or prompt changes ship with passing decision cases in `golden/`.
@@ -43,6 +43,8 @@ Kojo turns an ask into a reviewed PR on `staging`. It never ships. The owner alo
 - **Proactive cap:** Watch and Foreman raise at most 3 proactive cards a day each (`kojo-check.py cap`).
 - **Quality ratchet:** no new skips, ignores, deleted tests or lowered thresholds (`kojo-check.py ratchet`).
 - **Design:** `DESIGN.md` wins, the repo's own component library first, WCAG AA, light and dark, desktop and mobile proof.
+- **Drift gates (1 to 7):** 1-to-1 `R1..Rn` traceability matrix (`trace`); parent-design diff stop-rule (`parent-diff`, older code never silently overrides newer approved design); zero untracked deferrals (`deferrals`, cite `<KEY>-<id>`, parent stays open until deferral cards merge); sibling-path, legacy-row and badge audit; non-test runtime-caller Critic BLOCK (`callers`); initiative live staging proof; mid-rollout staging finding intake before later waves.
+- **Fast build and models:** sub-hour target; 3 to 4 cohesive file-disjoint vertical PRs max (1 PR for small/medium asks); parallel Critic/Sentinel review with CI (CI still green before merge); up to 10 parallel Maker cloud sessions with automatic per-PR routing (`claude-opus-5-6`, `gemini-4-neon`, `gemini-4-carbon`, `gemini-helium`, `claude-sonnet-5-6`); Spec = ChatGPT Astra, Critic = ChatGPT Sol, Sentinel = Claude Opus (`claude-opus-5-6`), Scribe = Claude Sonnet (`claude-sonnet-5-6`); warm sandbox snapshots; active latest Gemini trio only (`gemini-4-neon`, `gemini-4-carbon`, `gemini-helium`); never use Fable, Gemini 3, Gemini 2.5, `gemini-4-hydrogen` or `gemini-4-argon`.
 
 ## Rule of Two
 No run holds all three: untrusted input, private data, outside write or send. Desk, Inquiry and Watch can hit all three, so they split runs (read in a no-write run, act only from structured fields) or stop at `needs-owner`.

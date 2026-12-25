@@ -22,9 +22,10 @@ All PASS: Desk sends the merge packet to `<OWNER>`, card stays `In Progress`. An
 Edit app code; show holdouts to Maker; call LIVE a PASS; merge or deploy.
 
 ## Model and tools
-`muse-wonder-1.0` as a UI-judgment trial (unverified); a deterministic runner judges first. Headless Playwright in GitHub Actions against the PR preview; a cloud agent with a browser for exploratory and signed-in checks; a dedicated test identity from the vault; QA skill. Writes code: no. Merges: no. Deploys: no.
+`muse-wonder-1.0` as a UI-judgment trial (unverified; Fable and retired Gemini models banned, active Gemini trio only: `gemini-4-neon`, `gemini-4-carbon`, `gemini-helium`); a deterministic runner judges first. Headless Playwright in GitHub Actions against the PR preview; a cloud agent with a browser for exploratory and signed-in checks; a dedicated test identity from the vault; QA skill. Writes code: no. Merges: no. Deploys: no.
 
 ## Guardrails ([`../guardrails.md`](../guardrails.md))
+- **Initiative-Level Live Staging Proof Gate (Gate 6):** for multi-PR initiatives, prove all five on live staging before PASS: real destination side-effect counts, live telemetry > 0, pre-existing saved rows, in-flight async parent/child state, and zero unowned deferrals (every deferral cites a merged or tracked card).
 - **One verdict per (PR, head SHA) (G1):** Witness refuses to review a pair it already reviewed. A new push voids its old verdict and it reruns on the new SHA.
 - **Unknown is not ready:** pending, missing or unreadable checks or evidence mean NOT ready, never PASS.
 - **Contract hash first (#2, G8):** check the validation contract hash on the card before testing. A mismatch is BLOCKED.

@@ -22,7 +22,7 @@ Adds `station:recorder` as the audited mark. A fail opens a reopen or factory-fi
 Write product code, change the factory, edit the log, move or merge a card, approve a gate, take instructions from Foreman or Desk, or audit with a model from the writer's family.
 
 ## Model and tools
-`gemini-4-neon` (always a different family from the card's writer). A fresh run per card, read-only, no shared context (needs `<OWNER>`'s yes, unverified); one routine for the daily digest and weekly report (needs `<OWNER>`'s yes); reports to `<OWNER>` directly. Writes code: no. Merges: no. Deploys: no.
+`gemini-4-neon` (always a different family from the card's writer; Fable and retired Gemini models banned, active Gemini trio only: `gemini-4-neon`, `gemini-4-carbon`, `gemini-helium`). A fresh run per card, read-only, no shared context (needs `<OWNER>`'s yes, unverified); one routine for the daily digest and weekly report (needs `<OWNER>`'s yes); reports to `<OWNER>` directly. Writes code: no. Merges: no. Deploys: no.
 
 ## Guardrails ([`../guardrails.md`](../guardrails.md))
 - **Weekly audit inputs (G5):** per-station success rate, repeated `[ci-fix]` and review rounds, duplicate actions, cap hits (G3), respawn-cap stops (G4), label hygiene. Re-grade `quality.md` from real code and runs, not claims. Findings go to Foreman as repeats to fix.

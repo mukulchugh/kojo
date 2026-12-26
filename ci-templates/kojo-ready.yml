@@ -1,0 +1,123 @@
+name: Kojo ready
+
+# Posts one Check Run, kojo-ready, on the live PR head. It never checks out or runs PR code.
+# The job is named kojo-ready-eval on purpose: a green job must never look like a green kojo-ready.
+on:
+  push:
+  check_run:
+    types: [completed]
+  check_suite:
+    types: [completed]
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, edited]
+  pull_request_review:
+
+concurrency:
+  group: kojo-ready-${{ github.event.pull_request.head.sha || github.event.check_run.head_sha || github.event.check_suite.head_sha || github.sha }}
+  cancel-in-progress: false
+
+permissions:
+  checks: write
+  contents: read
+  pull-requests: read
+  statuses: read
+
+jobs:
+  kojo-ready-eval:
+    name: kojo-ready-eval
+    if: ${{ !github.event.deleted && !startsWith(github.event.check_run.name, 'kojo-ready') }}
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 5
+    steps:
+      - name: Evaluate the live head and post kojo-ready
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          EVENT_SHA: ${{ github.event.check_run.head_sha || github.event.check_suite.head_sha || github.sha }}
+        run: |
+          set -euo pipefail
+          R="$GITHUB_REPOSITORY"
+          # Same rules as kojo-check.py stack-check. Keep this function identical in both Kojo workflows.
+          stack_ok() {
+            local base="$1" seen=" " depth=0 up
+            while [ "$base" != "staging" ]; do
+              case "$base" in kojo/*) ;; *) echo "$base is neither staging nor a kojo/* branch"; return 1 ;; esac
+              case "$seen" in *" $base "*) echo "$base is in a stack cycle"; return 1 ;; esac
+              if [ "$depth" -ge 5 ]; then echo "$base makes the stack deeper than 5"; return 1; fi
+              up=$(gh pr list -R "$GITHUB_REPOSITORY" --head "$base" --state open --json baseRefName,isCrossRepository \
+                --jq '.[] | select(.isCrossRepository | not) | .baseRefName') || { echo "$base has an unreadable parent PR"; return 1; }
+              if [ "$(printf '%s' "$up" | grep -c '')" -ne 1 ]; then echo "$base needs exactly 1 open PR to reach staging"; return 1; fi
+              seen="$seen$base " depth=$((depth + 1)) base="$up"
+            done
+          }
+
+          view() {
+            gh pr view "$1" -R "$R" --json state,isDraft,mergeable,baseRefName,headRefOid \
+              --jq '[.state, .isDraft, .mergeable, .baseRefName, .headRefOid] | map(tostring) | join(" ")'
+          }
+
+          # The latest run of a check counts. An older run in another suite still blocks when it is
+          # unfinished or failed, unless it was cancelled or is a Kojo check, which is judged anew each time.
+          CHECKS='if .total_count > 100 then "NOT more than 100 check runs" else
+            [.check_runs[] | select(.name | IN("kojo-ready", "kojo-ready-eval") | not)] | group_by([.app.slug, .name])[] | sort_by(.started_at)
+            | (last | if .status == "completed" and .conclusion == "success" then "PASS \(.name)" else empty end),
+              ((last | select(.status != "completed" or (.conclusion | IN("success", "neutral", "skipped") | not))),
+               (.[:-1][] | select(.status != "completed" or ((.name | startswith("kojo") | not) and (.conclusion | IN("success", "neutral", "skipped", "cancelled", "stale") | not))))
+               | "NOT check \(.name) is \(.conclusion // .status)")
+            end'
+          STATUSES='if .total_count > 100 then "more than 100 commit statuses" else .statuses[] | select(.state != "success") | "status \(.context) is \(.state)" end'
+          THREADS='.data.repository.pullRequest.reviewThreads | (select(.pageInfo.hasNextPage) | "more than 100 review threads"),
+            ([.nodes[] | select(.isResolved | not)] | length | select(. > 0) | "\(.) unresolved review thread(s)")'
+          # shellcheck disable=SC2016  # GraphQL variables, not shell ones
+          QUERY='query($o:String!,$n:String!,$p:Int!){repository(owner:$o,name:$n){pullRequest(number:$p){reviewThreads(first:100){pageInfo{hasNextPage} nodes{isResolved}}}}}'
+
+          # Prints one reason per line. No output means ready. Anything unreadable is a reason.
+          why_not() {
+            local pr="$1" state="$2" draft="$3" mergeable="$4" base="$5" sha="$6" why checks files file station docs=yes
+            [ "$state" = OPEN ] || echo "PR is $state"
+            [ "$draft" = false ] || echo "PR is a draft"
+            [ "$mergeable" = MERGEABLE ] || echo "mergeable is $mergeable"
+            why=$(stack_ok "$base") || echo "base $why"
+            checks=$(gh api "repos/$R/commits/$sha/check-runs?per_page=100&filter=latest" --jq "$CHECKS") || echo "check runs are unreadable"
+            printf '%s\n' "$checks" | sed -n 's/^NOT //p'
+            gh api "repos/$R/commits/$sha/status?per_page=100" --jq "$STATUSES" || echo "commit statuses are unreadable"
+            gh api graphql -f query="$QUERY" -f o="${R%%/*}" -f n="${R#*/}" -F p="$pr" --jq "$THREADS" || echo "review threads are unreadable"
+            files=$(gh api --paginate "repos/$R/pulls/$pr/files?per_page=100" --jq '.[] | .filename, (.previous_filename // empty)') || files=unreadable
+            while IFS= read -r file; do
+              case "$file" in *.md | *.mdx | docs/*.png | docs/*.jpg | docs/*.gif | docs/*.svg) ;; *) docs=no ;; esac
+            done <<< "$files"
+            for station in critic sentinel witness; do
+              if [ "$station" = witness ] && [ "$docs" = yes ]; then continue; fi
+              printf '%s\n' "$checks" | grep -qxF "PASS kojo/$station" || echo "kojo/$station is not a success on this commit"
+            done
+            return 0
+          }
+
+          post() {
+            local sha="$1" why="$2" result=failure title="Not ready" id
+            if [ -z "$why" ]; then result=success title=Ready why="Every kojo-ready rule holds on $sha."; fi
+            printf '%s on %s\n%s\n' "$title" "$sha" "$why"
+            id=$(gh api "repos/$R/commits/$sha/check-runs?check_name=kojo-ready&filter=latest" \
+              --jq 'first(.check_runs[] | select(.app.slug == "github-actions") | .id) // empty') || id=""
+            set -- -f status=completed -f conclusion="$result" -f "output[title]=$title" -f "output[summary]=$why"
+            if [ -n "$id" ]; then
+              gh api -X PATCH "repos/$R/check-runs/$id" "$@" --jq .html_url
+            else
+              gh api -X POST "repos/$R/check-runs" -f name=kojo-ready -f head_sha="$sha" "$@" --jq .html_url
+            fi
+          }
+
+          prs="$PR_NUMBER"
+          [ -n "$prs" ] || prs=$(gh api "repos/$R/commits/$EVENT_SHA/pulls" --jq '.[] | select(.state == "open") | .number')
+          [ -n "$prs" ] || echo "No open PR for $EVENT_SHA."
+          for pr in $prs; do
+            for _ in 1 2 3; do
+              before=$(view "$pr")
+              read -r state draft mergeable base sha <<< "$before"
+              why=$(why_not "$pr" "$state" "$draft" "$mergeable" "$base" "$sha") || why="the evaluation itself failed"
+              after=$(view "$pr") || after="unreadable $sha"
+              if [ "$before" = "$after" ]; then break; fi
+              why="the PR changed while it was being evaluated"
+            done
+            post "${after##* }" "$why"
+          done

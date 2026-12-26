@@ -1,0 +1,81 @@
+name: Kojo gates
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited, ready_for_review]
+
+concurrency:
+  group: kojo-gates-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  kojo-gates:
+    name: kojo-gates
+    if: >-
+      !(github.event.pull_request.head.repo.full_name == github.repository &&
+        github.event.pull_request.head.ref == 'staging' &&
+        github.event.pull_request.base.ref == 'main')
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 5
+    steps:
+      - name: Gate (a), PR base must be staging or a kojo/* stack that ends at staging
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Same rules as kojo-check.py stack-check. Keep this function identical in both Kojo workflows.
+          stack_ok() {
+            local base="$1" seen=" " depth=0 up
+            while [ "$base" != "staging" ]; do
+              case "$base" in kojo/*) ;; *) echo "$base is neither staging nor a kojo/* branch"; return 1 ;; esac
+              case "$seen" in *" $base "*) echo "$base is in a stack cycle"; return 1 ;; esac
+              if [ "$depth" -ge 5 ]; then echo "$base makes the stack deeper than 5"; return 1; fi
+              up=$(gh pr list -R "$GITHUB_REPOSITORY" --head "$base" --state open --json baseRefName,isCrossRepository \
+                --jq '.[] | select(.isCrossRepository | not) | .baseRefName') || { echo "$base has an unreadable parent PR"; return 1; }
+              if [ "$(printf '%s' "$up" | grep -c '')" -ne 1 ]; then echo "$base needs exactly 1 open PR to reach staging"; return 1; fi
+              seen="$seen$base " depth=$((depth + 1)) base="$up"
+            done
+          }
+          if ! WHY=$(stack_ok "$BASE_REF"); then
+            echo "::error::PR base branch is '$BASE_REF'. Kojo PRs target 'staging' or a kojo/* parent whose open PRs end at 'staging': $WHY."
+            exit 1
+          fi
+          echo "PR base branch '$BASE_REF' is valid."
+
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+
+      - name: Gate (b), Head branch must contain the latest base branch
+        if: startsWith(github.head_ref, 'kojo/')
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
+          if ! git merge-base --is-ancestor "origin/${BASE_REF}" HEAD; then
+            BEHIND=$(git rev-list --count "HEAD..origin/${BASE_REF}")
+            echo "::error::Head branch is $BEHIND commit(s) behind origin/${BASE_REF}. Merge or rebase the latest origin/${BASE_REF} and push."
+            exit 1
+          fi
+          echo "Head branch contains the latest origin/${BASE_REF}."
+
+      # Run the guard script from trusted origin/staging once present there so a PR
+      # cannot modify scripts/kojo-db-guard.sh to bypass Gate (c).
+      - name: "Gate (c) \u2014 No staging/prod DB URLs, secrets, or non-preview migrations in workflows/scripts"
+        run: |
+          set -euo pipefail
+          if git cat-file -e origin/staging:scripts/kojo-db-guard.sh 2>/dev/null; then
+            GUARD=$(mktemp)
+            trap 'rm -f "$GUARD"' EXIT
+            git show origin/staging:scripts/kojo-db-guard.sh > "$GUARD"
+            bash "$GUARD" --base origin/staging --head HEAD
+          else
+            bash scripts/kojo-db-guard.sh --base origin/staging --head HEAD
+          fi

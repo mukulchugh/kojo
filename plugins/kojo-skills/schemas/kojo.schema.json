@@ -295,6 +295,8 @@
         }
       }
     },
+    "prePushChecks": { "type": "array", "uniqueItems": true, "items": { "type": "string", "minLength": 1, "x-kojo-command": true },
+      "description": "Commands kojo-check.py pre-push runs in order from the repo root, as argv lists and never through a shell. The first failure fails pre-push." },
     "boundaries": {
       "type": "object",
       "additionalProperties": false,

@@ -146,10 +146,10 @@ class FakeGh(unittest.TestCase):
                 import json, os, sys
                 d = json.load(open(os.environ["FAKE_GH"]))
                 a = " ".join(sys.argv[1:])
-                key = "graphql" if "graphql" in a else "compare" if "compare" in a else "run" if "check-runs" in a else "repo" if a.startswith("repo view") else "pr"
+                key = next((k for k in ("graphql", "compare", "contents", "statuses", "logs", "jobs", "runs") if k in a), "repo" if a.startswith("repo view") else "pr")
                 if key not in d:
                     sys.exit(1)
-                print(json.dumps(d[key]))
+                print(d[key] if isinstance(d[key], str) else json.dumps(d[key]))
                 """))
         os.chmod(gh, os.stat(gh).st_mode | stat.S_IXUSR)
         self.env = dict(os.environ, PATH=self.tmp + os.pathsep + os.environ["PATH"], FAKE_GH=os.path.join(self.tmp, "d.json"))
@@ -163,7 +163,10 @@ class FakeGh(unittest.TestCase):
                                     {"name": "ci", "status": "COMPLETED", "conclusion": "FAILURE", "completedAt": "1"}]}
         pr.update(over.pop("pr", {}))
         d = {"pr": pr, "repo": {"nameWithOwner": "o/r"}, "compare": {"behind_by": 0},
-             "run": {"name": "kojo-ready", "status": "completed", "conclusion": "success", "head_sha": SHA},
+             "contents": {"content": "eyJ0cnVzdGVkVmVyZGljdExvZ2luIjogInQifQ=="},  # {"trustedVerdictLogin": "t"}
+             "statuses": "\n".join(json.dumps({"id": 1, "context": "kojo/" + s, "state": "success", "login": "t"}) for s in ("critic", "sentinel", "witness")),
+             "jobs": {"id": 1, "run_id": 2, "name": "kojo-ready", "status": "completed"}, "logs": "kojo-ready success pr=1 sha=" + SHA,
+             "runs": {"path": ".github/workflows/kojo-ready.yml", "event": "status"},
              "graphql": {"data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": [{"isResolved": True}]}}}}}}
         d.update(over)
         with open(self.env["FAKE_GH"], "w") as f:
@@ -171,7 +174,7 @@ class FakeGh(unittest.TestCase):
 
     def ready(self, *extra):
         return run(["ready", "--pr", "1", "--sha", SHA, "--critic-sha", SHA, "--witness-sha", SHA,
-                    "--ready-run", "https://github.com/o/r/runs/1", *extra], env=self.env)
+                    "--ready-run", "https://github.com/o/r/actions/runs/2/job/1", *extra], env=self.env)
 
     def test_ready_true_only_when_everything_holds(self):
         self.fixture()

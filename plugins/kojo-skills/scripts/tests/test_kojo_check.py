@@ -146,7 +146,7 @@ class FakeGh(unittest.TestCase):
                 import json, os, sys
                 d = json.load(open(os.environ["FAKE_GH"]))
                 a = " ".join(sys.argv[1:])
-                key = "graphql" if "graphql" in a else "compare" if "compare" in a else "repo" if a.startswith("repo view") else "pr"
+                key = "graphql" if "graphql" in a else "compare" if "compare" in a else "run" if "check-runs" in a else "repo" if a.startswith("repo view") else "pr"
                 if key not in d:
                     sys.exit(1)
                 print(json.dumps(d[key]))
@@ -163,13 +163,15 @@ class FakeGh(unittest.TestCase):
                                     {"name": "ci", "status": "COMPLETED", "conclusion": "FAILURE", "completedAt": "1"}]}
         pr.update(over.pop("pr", {}))
         d = {"pr": pr, "repo": {"nameWithOwner": "o/r"}, "compare": {"behind_by": 0},
+             "run": {"name": "kojo-ready", "status": "completed", "conclusion": "success", "head_sha": SHA},
              "graphql": {"data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": [{"isResolved": True}]}}}}}}
         d.update(over)
         with open(self.env["FAKE_GH"], "w") as f:
             json.dump(d, f)
 
     def ready(self, *extra):
-        return run(["ready", "--pr", "1", "--sha", SHA, "--critic-sha", SHA, "--witness-sha", SHA, *extra], env=self.env)
+        return run(["ready", "--pr", "1", "--sha", SHA, "--critic-sha", SHA, "--witness-sha", SHA,
+                    "--ready-run", "https://github.com/o/r/runs/1", *extra], env=self.env)
 
     def test_ready_true_only_when_everything_holds(self):
         self.fixture()

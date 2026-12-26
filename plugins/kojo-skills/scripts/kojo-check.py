@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""kojo-check: deterministic Kojo gates (v2.1.0). Standard library only. Read-only.
+"""kojo-check: deterministic Kojo gates (v2.1.0). Standard library only.
 
 Every subcommand prints plain lines and exits with a fixed code, so a station
-can branch on the code instead of judging prose. Nothing here merges, pushes,
-labels or writes to Linear.
+can branch on the code instead of judging prose. Nothing here merges, labels or
+writes to Linear. Only stack-open (push, open a PR) and verdict (one Check Run) write to GitHub.
 
   branch-name NAME [--key KEY]          0 valid, 1 invalid           (naming rule)
   fresh [--base staging] [--no-fetch]   0 contains latest base, 10 stale (G1)
@@ -12,8 +12,9 @@ labels or writes to Linear.
   hash spec|contract FILE               0, prints sha256              (G8)
   failsig --card C --sha S --check N --status X [--log F] [--state F] [--record]
                                         0 new, 20 already sent        (G3)
-  ready --pr N --sha S [--critic-sha S] [--witness-sha S] [--sentinel-sha S]
-                                        0 ready, 1 not ready, 3 unknown (G1)
+  ready --pr N --sha S --ready-run URL [--critic-sha S] [--witness-sha S] [--sentinel-sha S]
+                                        0 ready, 1 not ready, 3 unknown (G1). URL is a green
+                                        kojo-ready Check Run on the live head
   watch --pr N [--interval 10] [--no-checks-after 120] [--timeout 3600]
                                         0 green, 2 review, 3 checks failed or none,
                                         4 head changed, 5 conflict, 6 timeout,
@@ -56,8 +57,18 @@ Drift gates. Card IDs are checked by shape, not looked up.
   callers [--base REF] [--repo-root DIR]
                                         0 every new export has a live caller outside its file, tests, docs,
                                         harnesses, imports and comments, 26 not
-  pre-push [--spec FILE] [--base REF] [--repo-root DIR]
-                                        all of these, scope and ratchet: 0 clean, else the first failing code
+  pre-push [--spec FILE] [--base REF] [--repo-root DIR] [--depends-on PARENT]
+                                        all of these, scope and ratchet, then the stack, then prePushChecks in
+                                        kojo.json: 0 clean, else the first failing code, 27 bad stack, 28 not
+                                        stacked on its dependsOn, 29 a prePushChecks command could not start
+
+Stacked PRs. A base is the root, or a kojo/* branch whose open parent PRs reach it. Merge commits are fine.
+  stack-open --branch B [--depends-on PARENT] [--spec FILE] [--title T] [--body-file F] [--dry-run]
+                                        cuts B from its base, pushes, opens one ready-for-review PR: 0, or 27
+  stack-check --base B [--root staging] [--max-depth 5] [--chain JSON]
+                                        0 valid, 27 wrong base, cycle, too deep or no open path to the root
+  verdict --station critic|sentinel|witness --result PASS|BLOCK --sha S [--repo R] [--pr N] [--dry-run]
+                                        0 Check Run kojo/<station> posted on S, 30 not posted
 
 Every failing gate prints a "FIX:" line with the exact next step (#30).
 
@@ -68,6 +79,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -108,8 +120,8 @@ def git(*args, check=True):
     return r
 
 
-def gh_json(args):
-    r = subprocess.run(["gh", *args], capture_output=True, text=True)
+def gh_json(args, data=None):
+    r = subprocess.run(["gh", *args], input=data, capture_output=True, text=True)
     if r.returncode != 0:
         raise RuntimeError("gh %s failed: %s" % (" ".join(args[:3]), r.stderr.strip()[:200]))
     return json.loads(r.stdout or "null")
@@ -297,7 +309,163 @@ def cmd_failsig(a):
     return 0
 
 
+# ---------- stacked PRs ----------
+
+ROOT = "staging"
+MAX_DEPTH = 5
+
+
+def run_step(cmd):
+    """Run one argv list, never a shell string, and raise with its own words when it fails."""
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError("%s failed: %s" % (shlex.join(cmd[:3]), (r.stderr or r.stdout).strip()[:300]))
+
+
+def open_prs(*args, repo=None):
+    """Open PRs from this repo. A fork can reuse a kojo/* branch name, so forks never count as parents."""
+    rows = gh_json(["pr", "list", *args, "--state", "open", "--json", "baseRefName,headRefName,number,isCrossRepository"] + (["-R", repo] if repo else []))
+    return [r for r in rows if not r.get("isCrossRepository")]
+
+
+def stack_walk(base, root=ROOT, max_depth=MAX_DEPTH, chain=None, repo=None):
+    """The one stack walker: ([(kojo/* base, its open PR number)] from base down to root, problem or None).
+    The bash copy in ci-templates (stack_ok) follows the same rules; one fixture table tests both."""
+    walked = []
+    while base != root:
+        if not base.startswith("kojo/"):
+            return walked, "%s is neither %s nor a kojo/* branch" % (base, root)
+        if base in [b for b, _ in walked]:
+            return walked, "%s is in a stack cycle" % base
+        if len(walked) == max_depth:
+            return walked, "%s makes the stack deeper than %d" % (base, max_depth)
+        try:
+            up = [(p["base"], None) for p in chain if p["head"] == base] if chain is not None else [
+                (p["baseRefName"], p.get("number")) for p in open_prs("--head", base, repo=repo)]
+        except (RuntimeError, OSError, ValueError, KeyError, TypeError) as e:
+            return walked, "%s has an unreadable parent PR: %s" % (base, e)
+        if len(up) != 1:
+            return walked, "%s has %d open PRs, so the stack does not reach %s (need exactly 1)" % (base, len(up), root)
+        walked.append((base, up[0][1]))
+        base = up[0][0]
+    return walked, None
+
+
+def cmd_stack_check(a):
+    try:
+        text = a.chain and (a.chain if a.chain.lstrip().startswith("[") else open(a.chain, encoding="utf-8").read())
+        walked, problem = stack_walk(a.base, a.root, a.max_depth, json.loads(text) if text else None)
+    except (OSError, ValueError) as e:
+        walked, problem = [], "chain is unreadable: %s" % e
+    if problem:
+        out("STACK %s" % problem)
+        fix("gh pr edit <n> --base %s, or open the parent PR first: kojo-check.py stack-open --branch <parent>" % a.root)
+        return 27
+    out("OK    depth %d: %s" % (len(walked), " -> ".join([b for b, _ in walked] + [a.root])))
+    return 0
+
+
+def depends_on(a):
+    """The parent from --depends-on, else the spec's **dependsOn:** line, else None."""
+    value = a.depends_on
+    if value is None and a.spec:
+        with open(a.spec, encoding="utf-8") as f:
+            m = re.search(r"(?mi)^[ \t]*(?:[-*][ \t]+)?\*\*dependsOn:\*\*(.*)$", f.read())
+        value = m.group(1) if m else ""
+    value = (value or "").strip(" \t`*")
+    if re.match(r"(?i)(none\b|n/a\b|-?$)", value):
+        return None
+    found = set(re.findall(r"kojo/[^\s`,;)]+|\b[A-Z][A-Z0-9]{1,9}-[0-9]+\b", value))
+    if len(found) != 1:
+        raise ValueError("dependsOn must name one kojo/* branch or one card key, got: %s" % value)
+    return found.pop()
+
+
+def parent_branch(dep):
+    """A kojo/* branch is its own answer; a card key is the head of its one open PR."""
+    if dep.startswith("kojo/"):
+        return dep
+    heads = [p["headRefName"] for p in open_prs("--limit", "1000") if p["headRefName"].startswith("kojo/%s-" % dep)]
+    if len(heads) != 1:
+        raise ValueError("%s has %d open PRs, need exactly 1%s" % (dep, len(heads), ": " + ", ".join(heads) if heads else ""))
+    return heads[0]
+
+
+def cmd_stack_open(a):
+    if cmd_branch_name(argparse.Namespace(name=a.branch, key=None)):
+        return 1
+    try:
+        dep = depends_on(a)
+        base = parent_branch(dep) if dep else ROOT
+        if base == a.branch:
+            raise ValueError("%s cannot depend on itself" % a.branch)
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError) as e:
+        out("STACK %s" % e)
+        fix("open the parent PR first, or pass its branch: kojo-check.py stack-open --branch %s --depends-on kojo/<KEY>-<id>-<slug>" % a.branch)
+        return 27
+    b, m = a.branch, re.match(BRANCH, a.branch)
+    title = a.title or "%s-%s: %s" % (m["key"], m["id"], b.split("-", 2)[2].replace("-", " "))
+    fetch = lambda ref: ["git", "fetch", "--no-tags", "origin", "+refs/heads/%s:refs/remotes/origin/%s" % (ref, ref)]
+    cut = [fetch(base), ["git", "switch", "--no-track", "-c", b, "origin/" + base]]
+    push = [["git", "config", "branch.%s.kojoStackBase" % b, base], ["git", "push", "-u", "origin", "refs/heads/%s:refs/heads/%s" % (b, b)]]
+    create = ["gh", "pr", "create", "--base", base, "--head", b, "--title", title] + (
+        ["--body-file", a.body_file] if a.body_file else ["--body", "Base: %s" % base])
+    out("base=%s" % base)
+    if a.dry_run:
+        for cmd in cut + push + [create]:
+            out(shlex.join(cmd))
+        out("draft: false")
+        return 0
+    try:
+        pr = next(iter(open_prs("--head", b)), None)
+        if git("rev-parse", "--verify", "--quiet", "refs/heads/" + b, check=False).returncode == 0:
+            cut = [fetch(base)]
+        elif git("ls-remote", "--heads", "origin", "refs/heads/" + b).stdout.strip():
+            cut = [fetch(base), fetch(b), ["git", "switch", "-c", b, "origin/" + b]]
+        for cmd in cut + push + ([] if pr else [create]):
+            run_step(cmd)
+    except (RuntimeError, OSError, ValueError, KeyError, TypeError) as e:
+        out("FAIL  %s" % e)
+        fix("commit on %s if it has no commits yet, then rerun the same stack-open command (it never opens a second branch or PR)" % b)
+        return 1
+    if pr and pr["baseRefName"] != base:
+        out("STACK PR #%s is on %s, not %s" % (pr["number"], pr["baseRefName"], base))
+        fix("gh pr edit %s --base %s" % (pr["number"], base))
+        return 27
+    out("OK    %s on %s, draft: false" % ("PR #%s already open" % pr["number"] if pr else "opened a PR for " + b, base))
+    return 0
+
+
+# ---------- verdicts ----------
+
+def cmd_verdict(a):
+    """Post one Check Run on one exact SHA. A commit status is never a fallback."""
+    name = "kojo/" + a.station
+    body = {"name": name, "head_sha": a.sha, "status": "completed", "conclusion": "success" if a.result == "PASS" else "failure",
+            "output": {"title": "%s %s" % (a.station, a.result), "summary": "%s on %s" % (a.result, a.sha)}}
+    if a.dry_run:
+        out(json.dumps(body, indent=2))
+        return 0
+    try:
+        repo = a.repo or gh_json(["repo", "view", "--json", "nameWithOwner"])["nameWithOwner"]
+        head = gh_json(["pr", "view", str(a.pr), "--json", "headRefOid", "-R", repo])["headRefOid"] if a.pr else a.sha
+        if head != a.sha:
+            out("STALE %s is not the head of PR %s (%s). Nothing was posted." % (a.sha[:12], a.pr, head[:12]))
+            fix("review the live head, then rerun with --sha %s" % head)
+            return 30
+        run = gh_json(["api", "-X", "POST", "repos/%s/check-runs" % repo, "--input", "-"], json.dumps(body))
+        out("OK    %s %s on %s %s" % (name, a.result, a.sha[:12], run.get("html_url") or ""))
+        return 0
+    except (RuntimeError, OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+        out("FAIL  %s was not posted: %s" % (name, e))
+        fix("set GH_TOKEN to a GitHub App token with checks: write, then rerun. Never post a commit status instead.")
+        return 30
+
+
 # ---------- PR readiness and shepherd ----------
+
+READY_CHECK = "kojo-ready"
+
 
 def dedupe_checks(rollup):
     latest = {}
@@ -345,9 +513,10 @@ def unresolved_threads(a):
 READY_FIXES = [
     ("PR is", "reopen or pick the open PR for this card"),
     ("SHA", "rerun every gate on the current head: gh pr view {pr} --json headRefOid"),
-    ("base is", "gh pr edit {pr} --base {base}"),
-    ("branch is", "git fetch origin {base} && git rebase origin/{base} && git push --force-with-lease"),
-    ("mergeable", "rebase on origin/{base} and resolve conflicts by intent"),
+    ("base ", "gh pr edit {pr} --base {root}, or stack it on an open parent PR: kojo-check.py stack-check --base {base}"),
+    ("branch is", "git fetch origin {base} && git merge origin/{base} && git push"),
+    ("mergeable", "merge origin/{base} into the branch and resolve conflicts by intent"),
+    ("kojo-ready", "wait for a green kojo-ready on the live head, then pass its URL: --ready-run <url>"),
     ("no checks", "kojo-check.py watch --pr {pr} (wait for checks; none after 120s is a failure)"),
     ("check ", "kojo-check.py watch --pr {pr}, then fix the failing check (3 [ci-fix] cap)"),
     ("unresolved", "resolve or answer each review thread, then rerun ready"),
@@ -358,11 +527,45 @@ READY_FIXES = [
 ]
 
 
-def ready_fix(reason, a):
+def ready_fix(reason, a, base):
     for prefix, f in READY_FIXES:
         if reason.startswith(prefix):
-            return f.format(pr=a.pr, base=a.base)
+            return f.format(pr=a.pr, base=base, root=a.base)
     return "rerun kojo-check.py ready after fixing: " + reason
+
+
+def ready_run_problem(url, repo, head):
+    """Why url is not a green kojo-ready Check Run on head, or None."""
+    m = re.search(r"check_run_id=(\d+)|/check-runs/(\d+)|/job/(\d+)|(?<!/actions)/runs/(\d+)", url or "")
+    if not m:
+        return "kojo-ready run is %s" % ("not a Check Run URL" if url else "missing (--ready-run)")
+    try:
+        run = gh_json(["api", "repos/%s/check-runs/%s" % (repo, next(filter(None, m.groups())))])
+        name, state, sha = run["name"], run.get("conclusion") or run["status"], run["head_sha"]
+    except (RuntimeError, KeyError, TypeError, ValueError) as e:
+        return "kojo-ready run is unreadable: %s" % e
+    if name != READY_CHECK:
+        return "kojo-ready run is a different check: %s" % name
+    if sha != head:
+        return "kojo-ready run is on %s, not the head" % sha[:12]
+    return None if (run["status"], state) == ("completed", "success") else "kojo-ready run is %s" % state
+
+
+def ready_green(number, repo):
+    """True when the latest kojo-ready check on the PR's live head is a success."""
+    rollup = gh_json(["pr", "view", str(number), "--json", "statusCheckRollup", "-R", repo]).get("statusCheckRollup")
+    return (dedupe_checks(rollup).get(READY_CHECK, {}).get("conclusion") or "").upper() == "SUCCESS"
+
+
+def merge_command(pr, root, parents, whole):
+    """The owner's one command: the lowest parent lands first, then its child moves to the root."""
+    order = [str(n) for _, n in reversed(parents)] + [str(pr)]
+    steps = ["gh pr merge %s --merge" % order[0]]
+    for child in order[1:] if whole else order[1:2]:
+        steps.append("gh pr edit %s --base %s" % (child, root))
+        if whole:
+            steps.append("gh pr merge %s --merge" % child)
+    return " && ".join(steps)
 
 
 def cmd_ready(a):
@@ -370,7 +573,10 @@ def cmd_ready(a):
     try:
         pr = pr_view(a)
         repo, open_threads = unresolved_threads(a)
-        behind = gh_json(["api", "repos/%s/compare/%s...%s" % (repo, a.base, a.sha)]).get("behind_by")
+        base = pr["baseRefName"]
+        behind = gh_json(["api", "repos/%s/compare/%s...%s" % (repo, base, a.sha)]).get("behind_by")
+        parents, stack_problem = stack_walk(base, a.base, repo=repo)
+        unready = [str(n) for _, n in parents if not stack_problem and not ready_green(n, repo)]
     except (RuntimeError, KeyError, TypeError, ValueError) as e:
         out("UNKNOWN %s. Unknown counts as not ready." % e)
         fix("gh auth status && gh pr view %s --json headRefOid,state" % a.pr)
@@ -379,10 +585,10 @@ def cmd_ready(a):
         reasons.append("PR is %s" % pr.get("state"))
     if pr.get("headRefOid") != a.sha:
         reasons.append("SHA %s is not the head (%s)" % (a.sha[:12], (pr.get("headRefOid") or "?")[:12]))
-    if pr.get("baseRefName") != a.base:
-        reasons.append("base is %s, not %s" % (pr.get("baseRefName"), a.base))
+    if stack_problem:
+        reasons.append("base " + stack_problem)
     if behind != 0:
-        reasons.append("branch is %s commits behind %s" % (behind, a.base))
+        reasons.append("branch is %s commits behind %s" % (behind, base))
     if pr.get("mergeable") != "MERGEABLE":
         reasons.append("mergeable is %s" % pr.get("mergeable"))
     checks = dedupe_checks(pr.get("statusCheckRollup"))
@@ -405,14 +611,20 @@ def cmd_ready(a):
                                 ("Sentinel clear", a.sentinel_sha, flagged)):
         if required and val != a.sha:
             reasons.append("%s is on %s, not the head" % (gate, (val or "none")[:12]))
+    run_problem = ready_run_problem(a.ready_run, repo, pr.get("headRefOid"))
+    if run_problem:
+        reasons.append(run_problem)
     if reasons:
         out("NOT READY")
         for r in reasons:
             out("  - " + r)
         for r in reasons:
-            fix(ready_fix(r, a))
+            fix(ready_fix(r, a, base))
         return 1
-    out("READY %s on %s: head, base, fresh, green, no threads, no conflict, no stop flag, gates on SHA" % (a.sha[:12], a.base))
+    out("READY %s on %s: head, base, fresh, green, no threads, no conflict, no stop flag, gates on SHA" % (a.sha[:12], base))
+    if unready:
+        out("note  no green kojo-ready on parent PR %s: run ready on each parent before the owner merges it" % ", ".join(unready))
+    out(merge_command(a.pr, a.base, parents, not unready))
     return 0
 
 
@@ -450,6 +662,7 @@ def cmd_watch(a):
             fix("gh pr view %s --comments, fix each finding, push, rerun watch" % a.pr)
             return 2
         checks = dedupe_checks(pr.get("statusCheckRollup"))
+        checks.pop(READY_CHECK, None)  # red until the reviewers post, so it is not a CI failure
         states = {n: check_state(c) for n, c in checks.items()}
         failed = sorted(n for n, s in states.items() if s == "fail")
         if failed:
@@ -1440,13 +1653,61 @@ def cmd_callers(a):
     return verdict("callers", 26, bad)
 
 
+def stack_gate(want, given, branch, recorded):
+    """0 when the PR sits on its parent and the stack reaches the root, else 27 or 28."""
+    step = "kojo-check.py stack-open --branch %s --depends-on %s" % (branch or "<branch>", want)
+    try:
+        pr = next(iter(open_prs("--head", branch)), None) if branch else None
+    except (RuntimeError, OSError, ValueError, KeyError, TypeError) as e:
+        return verdict("stack", 27, [("the PR base is unreadable: %s" % e, "gh auth status, then rerun kojo-check.py pre-push")])
+    base = pr["baseRefName"] if pr else re.sub(r"^origin/", "", given or "") or recorded
+    if base != want:
+        return verdict("stack", 28, [("dependsOn is %s but the PR base is %s" % (want, base or "not set"),
+                                      step + (", and gh pr edit %s --base %s" % (pr["number"], want) if pr else ""))])
+    problem = stack_walk(base)[1]
+    return verdict("stack", 27, [(problem, "kojo-check.py stack-check --base %s, then fix the parent PR it names" % base)] if problem else [])
+
+
+def run_pre_push_checks(root):
+    """prePushChecks from kojo.json, in order, as argv lists. The first failure is the answer."""
+    cfg = load_kojo(root) if os.path.isfile(os.path.join(root, CONFIG_NAME)) else {}
+    commands = cget(cfg or {}, "prePushChecks", [])
+    if not isinstance(commands, list) or not all(isinstance(c, str) for c in commands):
+        return verdict("prePushChecks", 29, [("it is not a list of commands", "kojo-check.py config   (prints the exact FIX)")])
+    for cmd in commands:
+        out("RUN   %s" % cmd)
+        sys.stdout.flush()
+        try:
+            argv = shlex.split(cmd)
+            code = subprocess.run(argv, cwd=root, shell=False).returncode
+        except (OSError, ValueError, IndexError) as e:
+            return verdict("prePushChecks", 29, [("could not start %r: %s" % (cmd, e), "install the command, or fix it in prePushChecks in kojo.json (no shell syntax)")])
+        if code:
+            return verdict("prePushChecks", code if code > 0 else 128 - code, [("%s exited %d" % (cmd, code), "fix what it reports, then rerun kojo-check.py pre-push")])
+    return 0
+
+
 def cmd_pre_push(a):
     a.file = a.spec = os.path.abspath(a.spec) if a.spec else None
     a.allowed = None
+    a.repo_root = root = repo_root(a.repo_root)
+    os.chdir(root)
     checks = [cmd_trace, cmd_parent_diff, cmd_deferrals, cmd_callers] if a.spec else [cmd_callers]
-    if os.path.isfile(os.path.join(repo_root(a.repo_root), CONFIG_NAME)):
+    if os.path.isfile(os.path.join(root, CONFIG_NAME)):
         checks += [cmd_scope, cmd_ratchet] if a.spec else [cmd_ratchet]
-    first = next((code for code in [check(a) for check in checks] if code), 0)
+    branch = _git_in(root, "branch", "--show-current")
+    recorded = _git_in(root, "config", "branch.%s.kojoStackBase" % branch) if branch else ""
+    given = a.base
+    try:
+        dep = depends_on(a) or (recorded if recorded.startswith("kojo/") else None)
+        want = dep and parent_branch(dep)
+        if want:
+            a.base = a.base or "origin/" + want  # a stacked PR is diffed against its parent, not the root
+            checks.append(lambda _: stack_gate(want, given, branch, recorded))
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError) as e:
+        why = str(e)
+        checks.append(lambda _: verdict("stack", 27, [(why, "open the parent PR first, then name it: --depends-on kojo/<KEY>-<id>-<slug>")]))
+    first = next((code for code in [check(a) for check in checks] if code), 0) or run_pre_push_checks(root)
     out("%s  pre-push ran %d checks%s" % ("FAIL" if first else "OK  ", len(checks), "" if a.spec else "; pass --spec to check the spec too"))
     return first
 
@@ -1469,6 +1730,7 @@ def main(argv=None):
         if name == "ready":
             s.add_argument("--base", default="staging"); s.add_argument("--stop-label", default="kojo:stop")
             s.add_argument("--critic-sha"); s.add_argument("--witness-sha"); s.add_argument("--sentinel-sha")
+            s.add_argument("--ready-run", help="URL of the green kojo-ready Check Run on the live head")
             s.add_argument("--flagged", action="store_true", help="force a Sentinel gate; a flag:* label on the PR already does")
         else:
             s.add_argument("--interval", type=float, default=10); s.add_argument("--no-checks-after", type=float, default=120)
@@ -1487,7 +1749,13 @@ def main(argv=None):
         sp.add_parser(name).add_argument("file")
     for name in ("callers", "pre-push"):
         s = sp.add_parser(name); s.add_argument("--base"); s.add_argument("--repo-root")
-    s.add_argument("--spec")
+    s.add_argument("--spec"); s.add_argument("--depends-on")
+    s = sp.add_parser("stack-open"); s.add_argument("--branch", required=True); s.add_argument("--dry-run", action="store_true")
+    for f in ("--depends-on", "--spec", "--title", "--body-file"):
+        s.add_argument(f)
+    s = sp.add_parser("stack-check"); s.add_argument("--base", required=True); s.add_argument("--root", default=ROOT); s.add_argument("--max-depth", type=int, default=MAX_DEPTH); s.add_argument("--chain")
+    s = sp.add_parser("verdict"); s.add_argument("--station", required=True, choices=["critic", "sentinel", "witness"]); s.add_argument("--result", required=True, choices=["PASS", "BLOCK"])
+    s.add_argument("--sha", required=True); s.add_argument("--repo"); s.add_argument("--pr"); s.add_argument("--dry-run", action="store_true")
     s = sp.add_parser("counts"); s.add_argument("--repo-root"); s.add_argument("--json", action="store_true"); s.add_argument("--no-run", dest="run", action="store_false"); s.add_argument("--timeout", type=int, default=900)
     a = p.parse_args(argv)
     if a.cmd == "ready" and not a.sha:
@@ -1496,7 +1764,8 @@ def main(argv=None):
           "hash": cmd_hash, "failsig": cmd_failsig, "ready": cmd_ready, "watch": cmd_watch, "pr-body": cmd_pr_body,
           "ratchet": cmd_ratchet, "scope": cmd_scope, "flaky": cmd_flaky, "cap": cmd_cap, "dryrun": cmd_dryrun,
           "unused": cmd_unused, "tokens": cmd_tokens, "config": cmd_config, "detect": cmd_detect, "counts": cmd_counts,
-          "trace": cmd_trace, "parent-diff": cmd_parent_diff, "deferrals": cmd_deferrals, "callers": cmd_callers, "pre-push": cmd_pre_push}[a.cmd]
+          "trace": cmd_trace, "parent-diff": cmd_parent_diff, "deferrals": cmd_deferrals, "callers": cmd_callers, "pre-push": cmd_pre_push,
+          "stack-open": cmd_stack_open, "stack-check": cmd_stack_check, "verdict": cmd_verdict}[a.cmd]
     return fn(a)
 
 

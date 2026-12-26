@@ -378,6 +378,8 @@
     },
     "prePushChecks": { "type": "array", "uniqueItems": true, "items": { "type": "string", "minLength": 1, "x-kojo-command": true },
       "description": "Commands kojo-check.py pre-push runs in order from the repo root, as argv lists and never through a shell. The first failure fails pre-push." },
+    "trustedVerdictLogin": { "type": "string", "minLength": 1,
+      "description": "The one GitHub login whose kojo/critic, kojo/sentinel and kojo/witness commit statuses count. Never github-actions[bot]. Read from the default branch." },
     "boundaries": {
       "type": "object",
       "additionalProperties": false,

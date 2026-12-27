@@ -1648,8 +1648,8 @@ SKIP_WORD = re.compile(RATCHET_RULES[0][1].pattern + r"|(?i:\bskip(?:if|unless|t
 # Stricter than ANY_TEST, which keeps the ratchet broad: only a test in a language code_shape reads can be a companion.
 TEST_FILE = re.compile(r"^(?!(?:.*/)?conftest\.py$)(?:(?:.*/)?(?:tests?|__tests__)/.*|.*(?:\.test|\.spec|_test)|(?:.*/)?test_[^/]*(?=\.py$))\.(?:py|go|rs|[cm]?[jt]sx?)$")
 NEVER_COMPANION = re.compile(r"(?i)(^|/)((\.github|migrations)/|kojo\.json$)")
-KEYWORD = re.compile(r"assert|in|is|and|or|not|if|elif|else|while|for|switch|case|catch|match|with|return|yield|await|throw|raise|del|lambda|typeof|void|new|[|&?]")
-STEERS = re.compile(r"(?i)skip|xfail|ignore|range|exit")  # calls whose literals decide whether a test runs
+KEYWORD = re.compile(r"assert|in|is|and|or|not|if|elif|else|while|for|switch|case|catch|match|with|return|yield|await|throw|raise|del|lambda|typeof|void|new|from|import|[|&?]")
+STEERS = re.compile(r"(?i)skip|xfail|ignore|range|exit|require|import|eval|exec")  # calls whose literals decide whether a test runs
 GROW = r"(?:(?: ,|(?<=[(\[{])) (?:\w+ = |0 : )?(?:- )?0)*"  # more literals at the end of a list
 
 

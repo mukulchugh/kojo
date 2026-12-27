@@ -228,17 +228,19 @@ class Step2(unittest.TestCase):
 
     def test_companions(self):  # C6
         old = {"tests/test_app.py": 'from app import run\n\n\ndef test_run():\n    for n in (1, 2):\n        d = {"n": n}\n        assert run("x", n) == 1\n\n\ndef test_other():\n    assert run("y") == 2\n',
-               "tests/app.rs": "use app::run;\n#[test]\nfn runs() {\n    assert_eq!(run(1), 1);\n}\n", "tests/other.test.ts": 'import { y } from "./y";\n', "tests/helper.sh": "# app.py\n", "protected/app.test.ts": 'import { run } from "../app";\n'}
+               "tests/app.rs": "use app::run;\n#[test]\nfn runs() {\n    assert_eq!(run(1), 1);\n}\n", "tests/x.test.ts": 'import { run } from "../src/app";\nimport "../src/app";\nrequire("../src/app");\neval("run()");\nexpect(run(1)).toBe(1);\n',
+               "tests/other.test.ts": 'import { y } from "./y";\n', "tests/helper.sh": "# app.py\n", "protected/app.test.ts": 'import { run } from "../app";\n'}
         self.sh("mkdir", "src", "tests", "protected")
         for name, text in dict(old, **{"src/app.py": "def run(x, n=0):\n    return 1\n", "kojo.json": json.dumps({"boundaries": {"protectedPaths": ["protected/**"]}}), "spec.md": "# Spec\n**Allowed paths:** `src/app.py`\n"}).items():
             self.write_file(name, text)
         self.commit("staging", "base.txt")
-        found = "COMPANION tests/app.rs\nCOMPANION tests/test_app.py\n"
+        found = "COMPANION tests/app.rs\nCOMPANION tests/test_app.py\nCOMPANION tests/x.test.ts\n"
         self.assertTrue(self.expect(0, "companions", "--spec", "spec.md").startswith(found + "OK"))
         self.write_file("src/app.py", "def run(x, n=0, z=1):\n    return 2\n")
         self.assertTrue(self.expect(0, "companions", "--spec", "spec.md").startswith(found + "OK"))
-        py, rs = "tests/test_app.py", "tests/app.rs"
-        for code, name, *swap in ((0, py, "== 1", "== 2"), (0, py, 'run("y")', 'run("y", z=3)'), (0, py, "(1, 2)", "(1, 2, 3)"), (15, py, 'run("y")', "2"), (15, py, 'run("y")', 'run("y") or 2'), (0, rs, "run(1), 1", "run(1, 5), 2"),
+        py, rs, ts = "tests/test_app.py", "tests/app.rs", "tests/x.test.ts"
+        steer = [(15, ts, word + '"../src/app"', word + '"../src/other"') for word in ("from ", "import ", "require(")] + [(15, ts, "run()", "0"), (0, ts, "toBe(1)", "toBe(2)")]
+        for code, name, *swap in (*steer, (0, py, "== 1", "== 2"), (0, py, 'run("y")', 'run("y", z=3)'), (0, py, "(1, 2)", "(1, 2, 3)"), (15, py, 'run("y")', "2"), (15, py, 'run("y")', 'run("y") or 2'), (0, rs, "run(1), 1", "run(1, 5), 2"),
                                   (15, py, "(1, 2)", "(1,)"), (15, py, '"n": n', ""), (15, py, 'assert run("y") == 2', "return"), (15, py, "def test_other", "def other"), (15, py, "def test_run", "@unittest.skip\ndef test_run"),
                                   (15, py, "(1, 2)", '(1, pytest.param(2, marks=pytest.mark.xfail))'), (15, py, '\n\n\ndef test_other():\n    assert run("y") == 2', ""), (15, py, None), (15, rs, "#[test]", "#[test]\n#[ignore]"),
                                   (15, rs, "#[test]\n", ""), (15, "tests/other.test.ts", '"./y"', '"./z"'), (15, "protected/app.test.ts", "../app", "../b"), (15, "tests/test_new.py", None, "import app\n"), (15, "src/b.py", None, "x = 1\n")):

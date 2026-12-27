@@ -4,7 +4,8 @@
 Every subcommand prints plain lines and exits with a fixed code, so a station
 can branch on the code instead of judging prose. Nothing here merges, pushes,
 labels or writes to Linear.
-Two exceptions: stack-open pushes a branch and opens its PR, and verdict posts one commit status.
+Exceptions: stack-open pushes a branch and opens its PR, verdict posts one commit status, loop and heartbeat
+keep one PR comment, and on-merge moves one Linear card to Done.
 
   branch-name NAME [--key KEY]          0 valid, 1 invalid           (naming rule)
   fresh [--base staging] [--no-fetch]   0 contains latest base, 10 stale (G1)
@@ -66,10 +67,28 @@ Drift gates. Card IDs are checked by shape, not looked up.
 Stacked PRs. A base is the root, or a kojo/* branch whose open parent PRs reach it. Merge commits are fine.
   stack-open --branch B [--depends-on PARENT] [--spec FILE] [--title T] [--body-file F] [--dry-run]
                                         cuts B from its base, pushes, opens one ready-for-review PR: 0, or 27
-  stack-check --base B [--root staging] [--max-depth 5] [--chain JSON]
+  The root is --root (on stack-open, stack-check, ready, on-merge and docs-gate), else repo.defaultBaseBranch in
+  kojo.json, else staging when origin has it, else the remote default branch.
+  stack-check --base B [--root R] [--max-depth 5] [--chain JSON]
                                         0 valid, 27 wrong base, cycle, too deep or no open path to the root
   verdict --station critic|sentinel|witness --result PASS|BLOCK --sha S [--repo R] [--pr N] [--dry-run]
                                         0 commit status kojo/<station> posted on S by the trusted login, 30 not
+
+Review loop. State is one PR comment that starts with <!-- kojo-loop -->. It never holds a verdict.
+  loop start --pr N --card C [--maker-session ID] [--dry-run]
+                                        0 prints LAUNCH for Critic and for Sentinel, 3 unknown
+  loop tick --pr N [--now T] [--dry-run]
+                                        0 prints one of LAUNCH, FIX, RETRY, ESCALATE, PACKET, WAIT; 3 unknown
+  heartbeat --pr N --station maker|critic|sentinel|witness --run URL [--queued] [--now T] [--dry-run]
+                                        0 recorded, 3 unknown. Limits in minutes: queued 10, Critic and
+                                        Sentinel 15, Witness 30, Maker 45
+  on-merge --pr N --card C [--root R] [--dry-run]
+                                        0 child retargets printed and the card is Done (by hand without
+                                        LINEAR_API_KEY), 27 a child stack is bad, 31 PR N is not merged
+  companions --spec FILE [--base REF]   0 lists the existing tests that use what the spec changes, 15 unknown.
+                                        scope --spec lets those change literal values, nothing else
+  docs-gate --pr N [--root R]           0 not the stack top, or the stack has a docs change or a
+                                        "Guide changes: None: checked <paths>" line; 32 neither
 
 Every failing gate prints a "FIX:" line with the exact next step (#30).
 
@@ -85,6 +104,7 @@ import shlex
 import subprocess
 import sys
 import time
+from datetime import datetime, timezone
 
 EM = "\u2014"
 BRANCH = r"^kojo/(?P<key>[A-Z][A-Z0-9]{1,9})-(?P<id>[0-9]+)-(?:proto-)?[a-z0-9]+(?:-[a-z0-9]+)*$"
@@ -116,7 +136,7 @@ def fix(cmd):
 
 
 def git(*args, check=True):
-    r = subprocess.run(["git", *args], capture_output=True, text=True)
+    r = subprocess.run(["git", *args], capture_output=True, text=True, errors="replace")
     if check and r.returncode != 0:
         raise RuntimeError("git %s failed: %s" % (" ".join(args), r.stderr.strip()))
     return r
@@ -318,7 +338,50 @@ def cmd_failsig(a):
 
 # ---------- stacked PRs and verdicts ----------
 
-ROOT, MAX_DEPTH = "staging", 5
+MAX_DEPTH = 5
+
+
+def remote_config(repo):
+    """kojo.json on the default branch of repo, so a PR cannot change it. {} when the repo has none."""
+    try:
+        return json.loads(base64.b64decode(gh_json(["api", "repos/%s/contents/%s" % (repo, CONFIG_NAME)])["content"]))
+    except RuntimeError as e:
+        if "HTTP 404" not in str(e):
+            raise
+        return {}
+
+
+def remote_root(repo):
+    root = cget(remote_config(repo), "repo.defaultBaseBranch")
+    try:
+        return root or (gh_json(["api", "repos/%s/branches/staging" % repo]) and "staging")
+    except RuntimeError as e:
+        if "HTTP 404" not in str(e):
+            raise
+        return gh_json(["api", "repos/%s" % repo])["default_branch"]
+
+
+def stack_root(flag=None, repo=None):
+    """The branch every stack ends on: --root, else repo.defaultBaseBranch in kojo.json, else staging when origin
+    has it, else the remote default branch. A checkout of another repo says nothing about this one, so GitHub answers."""
+    if flag:
+        return flag
+    top = repo_root()
+    here = re.search(r"^(?:\w+://|[\w.-]+@).*?([^/:]+/[^/]+?)(?:\.git)?/?$", _git_in(top, "remote", "get-url", "origin"))
+    if repo and here and here[1].lower() != repo.lower():
+        return remote_root(repo)
+    cfg = load_kojo(top) if os.path.isfile(os.path.join(top, CONFIG_NAME)) else {}
+    if cfg is None:
+        raise ValueError("kojo.json is unreadable, so the stack root is unknown")
+    if cget(cfg, "repo.defaultBaseBranch"):
+        return cfg["repo"]["defaultBaseBranch"]
+    if _git_in(top, "rev-parse", "--verify", "--quiet", "refs/remotes/origin/staging"):
+        return "staging"
+    head = re.search(r"refs/remotes/origin/(\S+)", _git_in(top, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD")) or \
+        re.search(r"ref: refs/heads/(\S+)\s+HEAD", _git_in(top, "ls-remote", "--symref", "origin", "HEAD"))
+    if not head:
+        raise ValueError("no stack root: set repo.defaultBaseBranch in kojo.json, or pass --root")
+    return head[1]
 
 
 def open_prs(*args, repo=None):
@@ -327,7 +390,7 @@ def open_prs(*args, repo=None):
     return [r for r in rows if not r.get("isCrossRepository")]
 
 
-def stack_walk(base, root=ROOT, max_depth=MAX_DEPTH, chain=None, repo=None):
+def stack_walk(base, root, max_depth=MAX_DEPTH, chain=None, repo=None):
     """The one stack walker: ([(kojo/* base, its open PR number)] from base down to root, problem or None).
     The bash copy in ci-templates (stack_ok) follows the same rules; one fixture table tests both."""
     walked = []
@@ -352,13 +415,14 @@ def stack_walk(base, root=ROOT, max_depth=MAX_DEPTH, chain=None, repo=None):
 
 def cmd_stack_check(a):
     try:
+        a.root = stack_root(a.root)
         text = a.chain and (a.chain if a.chain.lstrip().startswith("[") else open(a.chain, encoding="utf-8").read())
         walked, problem = stack_walk(a.base, a.root, a.max_depth, json.loads(text) if text else None)
     except (OSError, ValueError) as e:
-        walked, problem = [], "chain is unreadable: %s" % e
+        walked, problem = [], "the chain or the root is unreadable: %s" % e
     if problem:
         out("STACK %s" % problem)
-        fix("gh pr edit <n> --base %s, or open the parent PR first: kojo-check.py stack-open --branch <parent>" % a.root)
+        fix("gh pr edit <n> --base %s, or open the parent PR first: kojo-check.py stack-open --branch <parent>" % (a.root or "<root>"))
         return 27
     out("OK    depth %d: %s" % (len(walked), " -> ".join([b for b, _ in walked] + [a.root])))
     return 0
@@ -394,7 +458,7 @@ def cmd_stack_open(a):
         return 1
     try:
         dep = depends_on(a)
-        base = parent_branch(dep) if dep else ROOT
+        base = parent_branch(dep) if dep else stack_root(a.root)
         if base == a.branch:
             raise ValueError("%s cannot depend on itself" % a.branch)
     except (OSError, RuntimeError, ValueError, KeyError, TypeError) as e:
@@ -441,33 +505,37 @@ STATIONS = ("critic", "sentinel", "witness")
 
 def trusted_login(repo):
     """The one login whose verdict statuses count, from the default branch, so a PR cannot change it."""
-    try:
-        cfg = json.loads(base64.b64decode(gh_json(["api", "repos/%s/contents/%s" % (repo, CONFIG_NAME)])["content"]))
-    except RuntimeError as e:
-        if "HTTP 404" not in str(e):
-            raise
-        cfg = {}
-    login = cget(cfg, "trustedVerdictLogin") or DEFAULT_VERDICT_LOGIN
+    login = cget(remote_config(repo), "trustedVerdictLogin") or DEFAULT_VERDICT_LOGIN
     if not isinstance(login, str) or login.lower() == "github-actions[bot]":
         raise ValueError("trustedVerdictLogin cannot be %s, because any PR workflow can post as it" % login)
     return login
 
 
+def trusted_verdicts(repo, sha):
+    """(the trusted login, {station: its newest status on sha}). Every reader of a verdict uses this one source."""
+    login = trusted_login(repo)
+    rows = run_step(["gh", "api", "--paginate", "repos/%s/commits/%s/statuses?per_page=100" % (repo, sha),
+                    "--jq", ".[] | {id, context, state, created_at, login: .creator.login}"]).split("\n")
+    rows = sorted((json.loads(r) for r in rows if r.strip()), key=lambda r: r["id"])
+    return login, {r["context"][len("kojo/"):]: r for r in rows if r["login"] == login and r["context"].startswith("kojo/")}
+
+
+def docs_only(repo, number):
+    """True when the PR changes only docs, so it needs no Witness."""
+    files = run_step(["gh", "api", "--paginate", "repos/%s/pulls/%s/files?per_page=100" % (repo, number),
+                     "--jq", ".[] | .filename, (.previous_filename // empty)"]).split("\n")
+    return any(files) and all(re.fullmatch(r".*\.mdx?|docs/.*\.(png|jpg|gif|svg)", f) for f in files if f)
+
+
 def verdict_problems(repo, number, sha):
     """Why the trusted verdicts on sha are not all green. kojo-ready.yml applies the same rule in bash."""
     try:
-        login = trusted_login(repo)
-        rows = run_step(["gh", "api", "--paginate", "repos/%s/commits/%s/statuses?per_page=100" % (repo, sha),
-                        "--jq", ".[] | {id, context, state, login: .creator.login}"]).split("\n")
-        rows = sorted((json.loads(r) for r in rows if r.strip()), key=lambda r: r["id"])
-        newest = {r["context"]: r["state"] for r in rows if r["login"] == login}
-        bad = [s for s in STATIONS if newest.get("kojo/" + s) != "success"]
-        if "witness" in bad:
-            files = run_step(["gh", "api", "--paginate", "repos/%s/pulls/%s/files?per_page=100" % (repo, number),
-                             "--jq", ".[] | .filename, (.previous_filename // empty)"]).split("\n")
-            if any(files) and all(re.fullmatch(r".*\.mdx?|docs/.*\.(png|jpg|gif|svg)", f) for f in files if f):
-                bad.remove("witness")
-        return ["kojo/%s is %s from %s on the head" % (s, newest.get("kojo/" + s, "missing"), login) for s in bad]
+        login, newest = trusted_verdicts(repo, sha)
+        state = {s: newest[s]["state"] if s in newest else "missing" for s in STATIONS}
+        bad = [s for s in STATIONS if state[s] != "success"]
+        if "witness" in bad and docs_only(repo, number):
+            bad.remove("witness")
+        return ["kojo/%s is %s from %s on the head" % (s, state[s], login) for s in bad]
     except (RuntimeError, OSError, ValueError, KeyError, TypeError) as e:
         return ["kojo verdicts are unreadable: %s" % e]
 
@@ -505,6 +573,8 @@ def cmd_verdict(a):
 
 READY_CHECK, READY_PATH = "kojo-ready", ".github/workflows/kojo-ready.yml"
 READY_EVENTS = ("workflow_run", "status", "workflow_dispatch")
+READY_RED = "kojo-ready log does not end in success"
+STOP_LABEL = "kojo:stop"
 
 
 def dedupe_checks(rollup):
@@ -607,7 +677,9 @@ def ready_run_problem(url, repo, number, head):
         return 1, "kojo-ready log is unreadable: %s" % e
     # pr=invalid means the job refused its own input, which the log echoes, so nothing above it counts.
     results = [word for word, n, sha in lines if (n, sha) == (str(number), head) or (word, n) == ("failure", "invalid")]
-    return (0, None) if results[-1:] == ["success"] else (1, "kojo-ready log does not end in success for PR %s on %s" % (number, head[:12]))
+    if results[-1:] == ["success"]:
+        return 0, None
+    return 1, "%s for PR %s on %s" % (READY_RED if results else "kojo-ready log has no result", number, head[:12])
 
 
 def pr_green(number, repo):
@@ -632,7 +704,7 @@ def cmd_ready(a):
     try:
         pr = pr_view(a)
         repo, open_threads = unresolved_threads(a)
-        a.root, a.base = a.base, pr["baseRefName"]  # a stacked PR is judged against its own base
+        a.root, a.base = stack_root(a.root, repo), pr["baseRefName"]  # a stacked PR is judged against its own base
         behind = gh_json(["api", "repos/%s/compare/%s...%s" % (repo, a.base, a.sha)]).get("behind_by")
         parents, stack_problem = stack_walk(a.base, a.root, repo=repo)
         unready = [str(n) for _, n in parents if not stack_problem and not pr_green(n, repo)]
@@ -739,6 +811,295 @@ def cmd_watch(a):
             fix("post a needs-owner note naming the pending checks: gh pr checks %s" % a.pr)
             return 6
         time.sleep(a.interval)
+
+
+# ---------- review loop, watchdog, merge listener and docs gate ----------
+
+LOOP_MARK = "<!-- kojo-loop -->"
+MAX_ROUNDS = 2
+QUEUE_LIMIT, LIMITS = 10, {"maker": 45, "critic": 15, "sentinel": 15, "witness": 30}  # minutes
+PHASES, SESSION, RUN_URL = ("build", "review", "fix", "packet"), r"bc-[A-Za-z0-9_-]+", r"https://[!-~]+"
+UNREADABLE = (RuntimeError, OSError, ValueError, KeyError, TypeError, AttributeError)
+
+
+def utc(text=None):
+    """An ISO time, or now, in the form GitHub uses, so times compare as text."""
+    t = datetime.fromisoformat(text.replace("Z", "+00:00")) if text else datetime.now(timezone.utc)
+    return (t if t.tzinfo else t.replace(tzinfo=timezone.utc)).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def minutes(start, end):
+    a, b = (datetime.strptime(t, "%Y-%m-%dT%H:%M:%SZ") for t in (start, end))
+    return (b - a).total_seconds() / 60
+
+
+def repo_name(a):
+    return a.repo or gh_json(["repo", "view", "--json", "nameWithOwner"])["nameWithOwner"]
+
+
+def run_id(url):
+    """The Cursor Cloud session in a run link, else the link itself."""
+    return (re.search(r"\bbc-[\w-]+", url) or [url])[0]
+
+
+def loop_check(st):
+    """Raise unless every field is exactly what this script writes, because these values reach an action line."""
+    printable = all(v is None or str(v).isprintable() for v in [st["escalated"]] + [v for r in st["runs"] for v in r.values()])
+    if not (printable and set(st) == {"round", "head", "maker_session", "runs", "phase", "escalated"} and st["phase"] in PHASES
+            and type(st["round"]) is int and 1 <= st["round"] <= MAX_ROUNDS + 1 and re.fullmatch("[0-9a-f]{40}", st["head"])
+            and (st["maker_session"] in (None, "") or re.fullmatch(SESSION, st["maker_session"]))
+            and len({r["station"] for r in st["runs"]}) == len(st["runs"])
+            and all(set(r) == {"station", "run", "started", "last_heartbeat", "misses"} and r["station"] in LIMITS
+                    and (r["run"] in (None, "") or re.fullmatch(RUN_URL, r["run"])) and type(r["misses"]) is int and 0 <= r["misses"] <= 2
+                    and all(t == utc(t) for t in (r["last_heartbeat"], r["started"] or r["last_heartbeat"])) for r in st["runs"])):
+        raise ValueError("the loop state, --run or --maker-session has a value that is not allowed")
+
+
+def loop_open(a):
+    """(repo, PR, comment or None, state on the live head). A new head is the next round and starts with no runs."""
+    repo = repo_name(a)
+    pr = gh_json(["pr", "view", str(a.pr), "--json", "headRefOid,headRefName,state,labels", "-R", repo])
+    pr["paused"] = pr["state"] != "OPEN" or STOP_LABEL in [l["name"] for l in pr["labels"]]
+    rows = run_step(["gh", "api", "--paginate", "repos/%s/issues/%s/comments?per_page=100" % (repo, a.pr), "--jq",
+                     '.[] | select(.body | startswith("%s")) | {id, body, login: .user.login}' % LOOP_MARK]).split("\n")
+    login = trusted_login(repo)  # any PR workflow can comment as github-actions[bot], so only this login's comment is state
+    ours = [r for r in map(json.loads, filter(None, rows)) if r["login"] == login]
+    if len(ours) > 1:
+        raise ValueError("PR %s has %d kojo-loop comments from %s" % (a.pr, len(ours), login))
+    st = {"round": 1, "head": pr["headRefOid"], "maker_session": None, "runs": [], "phase": "review", "escalated": None}
+    if ours:
+        st = json.loads(ours[0]["body"][len(LOOP_MARK):])
+        loop_check(st)
+    if st["head"] != pr["headRefOid"]:
+        st["head"] = pr["headRefOid"]
+        if st["phase"] != "build":
+            st.update(round=min(st["round"], MAX_ROUNDS) + 1, runs=[], phase="review", escalated=None)
+    return repo, pr, ours[0] if ours else None, st
+
+
+def loop_save(a, repo, comment, st, lines):
+    """Save first, then print, so an action that was not recorded is never started."""
+    loop_check(st)
+    body = LOOP_MARK + "\n" + json.dumps(st, indent=2)
+    if not a.dry_run and body != (comment or {}).get("body"):
+        path = "repos/%s/issues/%s" % (repo, "comments/%s" % comment["id"] if comment else "%s/comments" % a.pr)
+        saved = gh_json(["api", "-X", "PATCH" if comment else "POST", path, "--input", "-"], json.dumps({"body": body}))
+        if not comment and saved["user"]["login"] != trusted_login(repo):  # nobody would read it, so take it back
+            run_step(["gh", "api", "-X", "DELETE", "repos/%s/issues/comments/%s" % (repo, saved["id"])])
+            raise ValueError("GH_TOKEN does not belong to the trusted login")
+    for l in lines + [body] * a.dry_run:
+        out(l)
+    return 0
+
+
+def put_run(st, station, **new):
+    """Set one station's run. started is empty while the run is queued."""
+    run = next((r for r in st["runs"] if r["station"] == station), None)
+    if run is None:
+        run = {"station": station, "run": None, "started": None, "last_heartbeat": None, "misses": 0}
+        st["runs"].append(run)
+    run.update(new)
+
+
+def launch(st, station, now):
+    put_run(st, station, run=None, started=None, last_heartbeat=now, misses=0)
+    return "LAUNCH %s fresh readonly sha=%s" % (station, st["head"])
+
+
+def overdue(run, now):
+    """True when a run is past its limit. The one retry gets a full limit of its own."""
+    if not run["started"]:
+        return minutes(run["last_heartbeat"], now) > QUEUE_LIMIT * (1 + min(run["misses"], 1))
+    return minutes(max(run["started"], run["last_heartbeat"]), now) > LIMITS[run["station"]]
+
+
+def not_independent(st):
+    """True when a review run is not its own Cursor Cloud session, or belongs to the Maker's."""
+    links = [r["run"] for r in st["runs"] if r["station"] != "maker" and r["run"]]
+    ids = [run_id(l) for l in links]
+    makers = re.compile(r"(?<![\w-])%s(?![0-9A-Za-z])" % re.escape(st["maker_session"] or "no session"))
+    return len(set(ids)) < len(ids) or any(not i.startswith("bc-") for i in ids) or any(makers.search(l) for l in links)
+
+
+def loop_action(a, repo, st, now):
+    """The next action, recorded in st. It is worked out from live data each time, so a second run repeats nothing."""
+    st["escalated"] = None
+
+    def escalate(why):
+        st["escalated"] = why
+        return ["ESCALATE " + why]
+    if st["round"] > MAX_ROUNDS:
+        return escalate("round cap")
+    if a.what == "start":
+        st.update(phase="review", runs=[r for r in st["runs"] if r["station"] == "maker"])
+        return [launch(st, s, now) for s in ("critic", "sentinel")]
+    if not_independent(st):
+        return escalate("reviewer not independent")
+    verdicts, runs, maker = trusted_verdicts(repo, st["head"])[1], {r["station"]: r for r in st["runs"]}, st["maker_session"]
+    result = {s: {"success": "PASS", "failure": "BLOCK", "error": "BLOCK"}.get(verdicts.get(s, {}).get("state")) for s in STATIONS}
+    blocked = [verdicts[s].get("created_at") or "" for s in STATIONS if result[s] == "BLOCK"]
+    if blocked:
+        if st["round"] == MAX_ROUNDS:
+            return escalate("round cap")
+        if st["phase"] != "fix" or max(blocked) > (runs["maker"]["started"] or now):  # a later finding goes to the same Maker
+            if not maker:
+                return escalate("maker session unknown")
+            put_run(st, "maker", started=now, last_heartbeat=now, misses=0)
+            st["phase"] = "fix"
+            return ["FIX maker_session=" + maker]
+    elif st["phase"] != "build":
+        st["phase"] = "review"
+    late = [r for r in st["runs"] if (st["phase"] != "review" if r["station"] == "maker" else not result[r["station"]]) and overdue(r, now)]
+    for r in sorted(late, key=lambda r: r["misses"])[:1]:
+        r["misses"] = min(r["misses"] + 1, 2)
+        if r["misses"] == 1:
+            r["started"] = r["started"] and now
+            return ["RETRY " + r["station"]]
+        return escalate("%s silent %dm run %s" % (r["station"], minutes(r["last_heartbeat"], now), r["run"] or "unknown"))
+    if st["phase"] == "review":
+        for s in ("critic", "sentinel"):
+            if not result[s] and s not in runs:
+                return [launch(st, s, now)]
+        if result["critic"] == result["sentinel"] == "PASS":
+            if not result["witness"] and not docs_only(repo, a.pr):
+                return ["WAIT"] if "witness" in runs else [launch(st, "witness", now)]
+            if kojo_ready_green(repo, a.pr, st["head"]):
+                if not maker:  # without it, nothing shows that the reviewers were independent
+                    return escalate("maker session unknown")
+                st["phase"] = "packet"
+                return ["PACKET"]
+    return ["WAIT"]
+
+
+def kojo_ready_green(repo, number, head):
+    """True when the newest trusted kojo-ready job with a result for this PR on this head says success."""
+    for run in gh_json(["api", "repos/%s/actions/workflows/%s/runs?per_page=30" % (repo, os.path.basename(READY_PATH))])["workflow_runs"]:
+        for job in gh_json(["api", "repos/%s/actions/runs/%s/jobs" % (repo, run["id"])])["jobs"]:
+            why = ready_run_problem(job["html_url"], repo, number, head)[1]
+            if not why or why.startswith(READY_RED):
+                return not why
+    return False
+
+
+def loop_unknown(e, a):
+    out("UNKNOWN %s. Nothing was started." % re.sub(r"[^ -~]+", " ", str(e)))
+    fix("gh auth status && gh pr view %s, then rerun. If the kojo-loop comment is broken or doubled, the owner deletes it" % a.pr)
+    return 3
+
+
+def cmd_loop(a):
+    try:
+        now = utc(a.now)
+        repo, pr, comment, st = loop_open(a)
+        if pr["paused"]:
+            out("WAIT")
+            return 0
+        if a.what == "start":
+            if not pr["headRefName"].startswith("kojo/%s-" % a.card):
+                raise ValueError("PR %s is on %s, which is not a branch for %s" % (a.pr, pr["headRefName"], a.card))
+            st["maker_session"] = a.maker_session or st["maker_session"]
+        return loop_save(a, repo, comment, st, loop_action(a, repo, st, now))
+    except UNREADABLE as e:
+        return loop_unknown(e, a)
+
+
+def cmd_heartbeat(a):
+    try:
+        now = utc(a.now)
+        repo, _, comment, st = loop_open(a)
+        old = next((r for r in st["runs"] if r["station"] == a.station), {"run": None, "started": None, "misses": 0})
+        if not a.queued:
+            same = old["run"] in (None, a.run)
+            put_run(st, a.station, run=a.run, started=same and old["started"] or now, last_heartbeat=now, misses=0)
+        elif old["run"] != a.run or old["misses"]:  # still queued is no news, so it does not extend the limit
+            put_run(st, a.station, run=a.run, started=None, last_heartbeat=now, misses=0)
+        if a.station == "maker":
+            st["maker_session"] = run_id(a.run)
+            st["phase"] = st["phase"] if comment else "build"
+        return loop_save(a, repo, comment, st, ["OK    heartbeat %s %s %s" % (a.station, now, a.run)])
+    except UNREADABLE as e:
+        return loop_unknown(e, a)
+
+
+def linear(query, **variables):
+    """One Linear GraphQL call. The token goes only into the header, and any error text is cleaned of it."""
+    import urllib.request
+    token = os.environ["LINEAR_API_KEY"]
+    req = urllib.request.Request("https://api.linear.app/graphql", json.dumps({"query": query, "variables": variables}).encode(),
+                                 {"Content-Type": "application/json", "Authorization": token})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            answer = json.load(r)
+        if answer.get("errors"):
+            raise RuntimeError(str(answer["errors"])[:300])
+        return answer["data"]
+    except (OSError, ValueError, RuntimeError) as e:
+        raise RuntimeError("Linear refused: %s" % str(e).replace(token, "***")) from None
+
+
+def card_done(card, dry_run):
+    """Move one Linear card to its team's Done state. Returns the line to print."""
+    if not os.environ.get("LINEAR_API_KEY"):
+        return "LINEAR %s -> Done (manual)" % card
+    issue = linear("query($id:String!){issue(id:$id){id state{type} team{states(filter:{type:{eq:\"completed\"}}){nodes{id name position}}}}}", id=card)["issue"]
+    if issue["state"]["type"] == "completed":
+        return "already done: %s" % card
+    done = min(issue["team"]["states"]["nodes"], key=lambda s: (s["name"] != "Done", s["position"]))
+    if not dry_run and not linear("mutation($id:String!,$s:String!){issueUpdate(id:$id,input:{stateId:$s}){success}}", id=issue["id"], s=done["id"])["issueUpdate"]["success"]:
+        raise RuntimeError("Linear did not move %s" % card)
+    return "LINEAR %s -> Done%s" % (card, " (dry run)" if dry_run else "")
+
+
+def cmd_on_merge(a):
+    """After the owner merges PR N: print each child's retarget, check its stack as retargeted, and close the card."""
+    try:
+        repo = repo_name(a)
+        pr = gh_json(["pr", "view", str(a.pr), "--json", "state,headRefName", "-R", repo])
+        if pr["state"] != "MERGED":
+            out("HOLD  PR %s is %s, not merged. Nothing was changed." % (a.pr, pr["state"]))
+            fix("wait for the owner to merge PR %s, then rerun" % a.pr)
+            return 31
+        root, prs = stack_root(a.root, repo), open_prs("--limit", "1000", repo=repo)
+        children = [p for p in prs if p["baseRefName"] == pr["headRefName"]]
+        chain = [{"head": p["headRefName"], "base": root if p in children else p["baseRefName"]} for p in prs]
+        problems = []
+        for p in children:
+            out("gh pr edit %s --base %s" % (p["number"], shlex.quote(root)))
+            why = stack_walk(p["headRefName"], root, chain=chain)[1]
+            if why:
+                problems.append((why, "kojo-check.py stack-check --base %s, then fix the PR it names" % shlex.quote(p["headRefName"])))
+        if not children:
+            out("already done: no open PR is based on %s" % pr["headRefName"])
+        out(card_done(a.card, a.dry_run))
+        for why, step in problems:
+            out("STACK %s" % why)
+            fix(step)
+        return 27 if problems else 0
+    except UNREADABLE as e:
+        out("UNKNOWN %s" % e)
+        fix("check gh auth status and LINEAR_API_KEY, then rerun: a second run repeats nothing")
+        return 3
+
+
+def cmd_docs_gate(a):
+    """Only the top PR of a stack answers for docs, and it answers for the whole stack."""
+    try:
+        repo = repo_name(a)
+        pr = gh_json(["pr", "view", str(a.pr), "--json", "headRefName,headRefOid,body", "-R", repo])
+        if open_prs("--base", pr["headRefName"], repo=repo):
+            return 0
+        root = stack_root(a.root, repo)
+        files = [f["filename"] for f in gh_json(["api", "repos/%s/compare/%s...%s" % (repo, root, pr["headRefOid"])])["files"]]
+        docs = [f for f in files if f.startswith("docs/") or f.endswith(".md") and not re.search(r"(^|/)skills/", f)]
+        note = re.search(r"(?m)^[ \t]*(?:[-*] )?\**Guide changes:\** None: checked (.+)$", NOT_PROSE.sub("", (pr["body"] or "").replace("\r", "")))
+        named = [w for w in re.split(r"[\s,;`]+", note[1]) if re.fullmatch(r"(?!n/a)(?:[\w.-]+/)+[\w.*-]*|[\w-]+\.[a-z]\w*", w.rstrip("."))] if note else []
+        if docs or named:
+            out("OK    %s" % ("docs changed: " + ", ".join(docs[:5]) if docs else "guides checked: " + ", ".join(named)))
+            return 0
+        why = "the stack from %s to PR %s changes no docs in %d files, and the PR body names no checked guide" % (root, a.pr, len(files))
+    except UNREADABLE as e:
+        why = "unknown: %s" % e
+    return verdict("docs", 32, [(why, "update the guide this stack changes, or add this line to the PR body: Guide changes: None: checked <paths>")])
 
 
 # ---------- PR body ----------
@@ -1153,7 +1514,7 @@ def added_removed(base, paths=None):
             yield cur, "-", line[1:]
 
 
-TEST_FILE = re.compile(r"(\.test\.|\.spec\.|_test\.(py|go)$|(^|/)test_[^/]+\.py$|(^|/)(tests?|__tests__)/)")
+ANY_TEST = re.compile(r"(\.test\.|\.spec\.|_test\.(py|go)$|(^|/)test_[^/]+\.py$|(^|/)(tests?|__tests__)/)")
 RATCHET_RULES = [
     ("skip", re.compile(r"\b(it|test|describe|context)\.(skip|todo)\s*\(|\bx(it|describe|test)\s*\(|@pytest\.mark\.skip|\bt\.Skip\(|\.only\s*\(")),
     ("ts-ignore", re.compile(r"@ts-ignore|@ts-nocheck")),
@@ -1192,12 +1553,12 @@ def cmd_ratchet(a):
                 bad.append((key, path, line.strip()[:100]))
     if r.get("blockDeletedTests") is not False:
         for path in deleted:
-            if TEST_FILE.search(path):
+            if ANY_TEST.search(path):
                 bad.append(("deleted-test-file", path, ""))
         case = re.compile(r"^\s*(it|test)\s*\(|^\s*def test_")
         per_file = {}
         for path, sign, line in rows:
-            if TEST_FILE.search(path) and case.search(line):
+            if ANY_TEST.search(path) and case.search(line):
                 per_file[path] = per_file.get(path, 0) + (1 if sign == "+" else -1)
         for path, net in per_file.items():
             if net < 0 and path not in deleted:
@@ -1281,16 +1642,119 @@ def spec_allowed(text):
     return re.findall(r"`([^`\s]+)`", m.group(1))
 
 
+# ---------- companion tests ----------
+
+SKIP_WORD = re.compile(RATCHET_RULES[0][1].pattern + r"|(?i:\bskip(?:if|unless|test)?\b|importorskip|\bxfail|#\[\s*ignore)")
+# Stricter than ANY_TEST, which keeps the ratchet broad: only a test in a language code_shape reads can be a companion.
+TEST_FILE = re.compile(r"^(?!(?:.*/)?conftest\.py$)(?:(?:.*/)?(?:tests?|__tests__)/.*|.*(?:\.test|\.spec|_test)|(?:.*/)?test_[^/]*(?=\.py$))\.(?:py|go|rs|[cm]?[jt]sx?)$")
+NEVER_COMPANION = re.compile(r"(?i)(^|/)((\.github|migrations)/|kojo\.json$)")
+KEYWORD = re.compile(r"assert|in|is|and|or|not|if|elif|else|while|for|switch|case|catch|match|with|return|yield|await|throw|raise|del|lambda|typeof|void|new|from|import|[|&?]")
+STEERS = re.compile(r"(?i)skip|xfail|ignore|range|exit|require|import|eval|exec")  # calls whose literals decide whether a test runs
+GROW = r"(?:(?: ,|(?<=[(\[{])) (?:\w+ = |0 : )?(?:- )?0)*"  # more literals at the end of a list
+
+
+def code_shape(path, text):
+    """The code of a test file with each literal value as 0. Names, calls and operators stay, and so does a literal
+    that holds code or steers it. A closing bracket gets a + when one more literal before it only adds data."""
+    ext = path.rsplit(".", 1)[-1]
+    quote = r"'(?:\\.|[^'\\])'" if ext == "rs" else r"'(?:\\.|[^'\\\n])*'"
+    long = r"""|"(?:\\.|[^"\\])*\"""" if ext == "rs" else r"|`(?:\\.|[^`\\])*`" if ext[-1] in "sx" else ""
+    rx = re.compile(r"""(?P<indent>\n[ \t]*(?=[^\s#]))|(?P<skip>%s)|(?P<const>(?P<q>\"""|\'\'\')[\s\S]*?(?P=q)|"(?:\\.|[^"\\\n])*"|%s%s|\b\d[\w.]*|\b(?:[Tt]rue|[Ff]alse|None|null)\b)|\w+|\S""" % (
+        r"(?<!\S)#[^\n]*" if ext == "py" else r"//[^\n\u2028\u2029]*", quote, long))
+    code, stack, last = [], [], ""
+    for m in rx.finditer(text):
+        t, keyword, steered = m[0], KEYWORD.fullmatch(last), bool(stack and stack[-1][2])
+        if m["skip"] is not None or m["indent"] and (stack or ext != "py"):
+            continue
+        if m["const"]:
+            holds_code = t[0] in "\"'`" and re.search(r"[{$`\\]" if ext == "rs" else r"[{$`]", t[1:-1])
+            t = t if steered or holds_code or keyword and last != "is" else "0"
+        elif t in ("(", "[", "{"):
+            after = not keyword and bool(re.match(r"[\w$)\]]", last)) or t == "(" and (ext, last) == ("rs", "!")  # a call or an index
+            stack.append((len(code) + 1, after, steered or after and t == "[" or bool(STEERS.search(last))))
+        elif t in (")", "]", "}") and stack:
+            start, after, steered = stack.pop()
+            inside = code[start:]
+            if last == "," and (after or t != ")"):  # in (x,) the comma makes a tuple, which is always true
+                code.pop()
+            data = all(x in ("0", ",", "-", ":") for x in inside) and (t != ")" or "," in inside)
+            t += "+" * (not steered and (data or after and t == ")"))
+        code.append(t)
+        last = t
+    return code
+
+
+def edit_problem(mb, path):
+    """Why the change to an existing test is more than new literal values, else None."""
+    if os.path.islink(path) or not os.path.isfile(path):
+        return "the test file is deleted"
+    before = git("show", "%s:%s" % (mb, path)).stdout
+    with open(path, encoding="utf-8", errors="replace") as f:
+        after = f.read()
+    if any(SKIP_WORD.search(l) for l in set(after.splitlines()) - set(before.splitlines())):
+        return "it adds a skip"
+    same = "".join(GROW * (t[1:] == "+") + re.escape(" " + t) for t in code_shape(path, before))
+    return None if re.fullmatch(same, "".join(" " + t for t in code_shape(path, after))) else "it changes more than literal values"
+
+
+def companion_rx(files, spec):
+    """Matches a test that names one of files, imports its module, or runs a kojo-check.py subcommand the spec names."""
+    parts = []
+    for f in files:
+        folder, name = os.path.split(f)
+        stem = name.split(".")[0]
+        if stem in ("mod", "lib", "main", "index", "__init__"):
+            stem, name = os.path.basename(folder), f
+        parts.append(r"(?<![\w.-])%s(?![\w-])" % re.escape(name))
+        if len(stem) > 2:
+            parts.append(r"^\s*(?:pub\s+)?(?:from|import|use|mod)\b.*\b{0}\b|\b{0}::|['\"](?:[^'\"\n]*/)?{0}['\"]".format(re.sub(r"\\?[-_]", "[-_]", re.escape(stem))))
+        if name == os.path.basename(__file__):
+            commands = [n[4:].replace("_", "-") for n in globals() if n.startswith("cmd_")]
+            parts += [r"['\"]%s['\"]" % c for c in commands if re.search(r"`(?:kojo-check\.py )?%s[ `]" % c, spec)]
+    return re.compile("|".join(parts) or r"(?!)", re.M)
+
+
+def companion_tests(cfg, mb, spec, files, among=None):
+    """Existing test files (of among, when given) that use one of files, outside the allowed and protected paths."""
+    skip, rx = [glob_rx(g) for g in spec_allowed(spec)] + globs_rx(cget(cfg, "boundaries.protectedPaths", [])), companion_rx(files, spec)
+    tests = [t for t in git("ls-tree", "-r", "--name-only", mb).stdout.splitlines() if TEST_FILE.search(t) and not NEVER_COMPANION.search(t) and not matches(skip, t) and (among is None or t in among)]
+    return [t for t in tests if rx.search(git("show", "%s:%s" % (mb, t), check=False).stdout)]
+
+
+def cmd_companions(a):
+    try:
+        with open(a.spec, encoding="utf-8") as f:
+            cfg, text = load_kojo(), f.read()
+        mb = git("merge-base", base_ref(a, cfg), "HEAD").stdout.strip()
+        allowed = [glob_rx(g) for g in spec_allowed(text)]
+        if cfg is None or not allowed:
+            raise ValueError("no readable kojo.json" if cfg is None else "the spec has no allowed paths")
+        changed = [f for f in git("diff", "--name-only", mb).stdout.splitlines() if matches(allowed, f)]
+        # Before the first commit nothing has changed, so every allowed path stands in for what the spec will change.
+        files = changed or [f for f in git("ls-tree", "-r", "--name-only", mb).stdout.splitlines() if matches(allowed, f)]
+        found = companion_tests(cfg, mb, text, files)
+    except (OSError, RuntimeError, ValueError) as e:
+        out("COMPANIONS unknown: %s" % e)
+        fix("pass the frozen spec and a base that exists: kojo-check.py companions --spec spec.md --base origin/<base>")
+        return 15
+    for f in found:
+        out("COMPANION " + f)
+    out("OK    %d companion test file(s)" % len(found))
+    return 0
+
+
 def cmd_scope(a):
     cfg = load_kojo()
     if cfg is None:
         out("DRIFT unknown: no readable kojo.json, so protected paths are unknown. Unknown is never in scope.")
         return 15
     base = base_ref(a, cfg)
-    allowed = list(a.allowed or [])
+    allowed, spec = list(a.allowed or []), ""
     if a.spec:
         try:
-            allowed += spec_allowed(open(a.spec, encoding="utf-8").read())
+            with open(a.spec, encoding="utf-8") as f:
+                spec = f.read()
+            allowed += spec_allowed(spec)
         except OSError as e:
             out("DRIFT unknown: %s" % e)
             fix("pass the frozen spec file: --spec spec.md")
@@ -1301,7 +1765,7 @@ def cmd_scope(a):
         return 15
     try:
         mb = git("merge-base", base, "HEAD").stdout.strip()
-        files = set(git("diff", "--name-only", mb).stdout.split())
+        files = set(git("diff", "--name-only", "--no-renames", mb).stdout.split())
         files |= set(git("ls-files", "--others", "--exclude-standard").stdout.split())
     except RuntimeError as e:
         out("DRIFT unknown: %s" % e)
@@ -1318,13 +1782,18 @@ def cmd_scope(a):
     rxs = [glob_rx(g) for g in allowed]
     outside = sorted(f for f in files if not any(r.match(f) for r in rxs))
     out("files %d, allowed patterns %d" % (len(files), len(allowed)))
+    if outside and spec:
+        for f in companion_tests(cfg, mb, spec, sorted(files - set(outside)), outside):
+            why = edit_problem(mb, f)
+            out("COMPANION %s" % f if not why else "note  %s is a companion test, but %s" % (f, why))
+            outside = [o for o in outside if o != f or why]
     if outside:
         out("DRIFT %d file(s) outside allowed paths" % len(outside))
         for f in outside:
             out("  - " + f)
         fix("git checkout %s -- %s   (or ask Spec for an amendment that adds the path)" % (mb[:12], " ".join(outside[:5])))
         return 15
-    out("OK    every changed file is inside allowed paths")
+    out("OK    every changed file is inside allowed paths or is a companion test")
     return 0
 
 
@@ -1525,7 +1994,7 @@ def cmd_tokens(a):
         return 19
     bad, warns = [], []
     for path, sign, line in rows:
-        if sign != "+" or TEST_FILE.search(path):
+        if sign != "+" or ANY_TEST.search(path):
             continue
         for key, rx, hint, where in banned:
             if matches(where, path):
@@ -1672,7 +2141,7 @@ LANGS = (  # files, exported names, imports (an alias is a use, so it stays; a p
     (re.compile(r"\.py$"), re.compile(r"^(?:async\s+)?def\s+([A-Za-z]\w*)", re.M), r'^\s*(?:from\s+\S+\s+)?import\s+(?:\([^)]*\)|[^\n]*)|""".*?"""'),
     (re.compile(r"\.[cm]?[jt]sx?$"), re.compile(r"^export\s+(?:default\s+)?(?:async\s+)?(?:function\*?|const|let|class|enum)\s+(\w+)|^export\s*\{([^}]*)\}", re.M), r"^(?:import\b|export\s*(?:\*|type\b))[\w$*,\s]*(?:\{[^}]*\})?\s*from\b[^\n]*"),
 )
-NOT_LIVE = re.compile(TEST_FILE.pattern + r"|(^|/)(docs?|examples?|fixtures?|evals?|benches|e2e)/|(^|/)[^/]*(harness|proof|mock|fixture)[^/]*(/|$)|(^|/)tests?\.rs$|\.d\.ts$")
+NOT_LIVE = re.compile(ANY_TEST.pattern + r"|(^|/)(docs?|examples?|fixtures?|evals?|benches|e2e)/|(^|/)[^/]*(harness|proof|mock|fixture)[^/]*(/|$)|(^|/)tests?\.rs$|\.d\.ts$")
 
 
 def live_text(text, imports):
@@ -1715,14 +2184,14 @@ def stack_gate(want, given, branch, recorded):
     """0 when the PR sits on its parent and the stack reaches the root, else 27 or 28."""
     step = "kojo-check.py stack-open --branch %s --depends-on %s" % (branch or "<branch>", want)
     try:
-        pr = next(iter(open_prs("--head", branch)), None) if branch else None
+        root, pr = stack_root(), next(iter(open_prs("--head", branch)), None) if branch else None
     except (RuntimeError, OSError, ValueError, KeyError, TypeError) as e:
         return verdict("stack", 27, [("the PR base is unreadable: %s" % e, "gh auth status, then rerun kojo-check.py pre-push")])
     base = pr["baseRefName"] if pr else re.sub(r"^origin/", "", given or "") or recorded
     if base != want:
         return verdict("stack", 28, [("dependsOn is %s but the PR base is %s" % (want, base or "not set"),
                                       step + (", and gh pr edit %s --base %s" % (pr["number"], want) if pr else ""))])
-    problem = stack_walk(base)[1]
+    problem = stack_walk(base, root)[1]
     return verdict("stack", 27, [(problem, "kojo-check.py stack-check --base %s, then fix the parent PR it names" % base)] if problem else [])
 
 
@@ -1785,7 +2254,7 @@ def main(argv=None):
         s = sp.add_parser(name)
         s.add_argument("--pr", required=True); s.add_argument("--repo"); s.add_argument("--sha")
         if name == "ready":
-            s.add_argument("--base", default="staging"); s.add_argument("--stop-label", default="kojo:stop")
+            s.add_argument("--root", "--base", dest="root"); s.add_argument("--stop-label", default=STOP_LABEL)
             s.add_argument("--critic-sha"); s.add_argument("--witness-sha"); s.add_argument("--sentinel-sha")
             s.add_argument("--ready-run", help="URL of the kojo-ready job that succeeded on the live head")
             s.add_argument("--flagged", action="store_true", help="force a Sentinel gate; a flag:* label on the PR already does")
@@ -1809,11 +2278,23 @@ def main(argv=None):
     s.add_argument("--spec")
     s.add_argument("--depends-on")
     s = sp.add_parser("stack-open"); s.add_argument("--branch", required=True); s.add_argument("--dry-run", action="store_true")
-    for f in ("--depends-on", "--spec", "--title", "--body-file"):
+    for f in ("--depends-on", "--spec", "--title", "--body-file", "--root"):
         s.add_argument(f)
-    s = sp.add_parser("stack-check"); s.add_argument("--base", required=True); s.add_argument("--root", default=ROOT); s.add_argument("--max-depth", type=int, default=MAX_DEPTH); s.add_argument("--chain")
+    s = sp.add_parser("stack-check"); s.add_argument("--base", required=True); s.add_argument("--root"); s.add_argument("--max-depth", type=int, default=MAX_DEPTH); s.add_argument("--chain")
     s = sp.add_parser("verdict"); s.add_argument("--station", required=True, choices=STATIONS); s.add_argument("--result", required=True, choices=["PASS", "BLOCK"])
     s.add_argument("--sha", required=True); s.add_argument("--repo"); s.add_argument("--pr"); s.add_argument("--dry-run", action="store_true")
+    for name in ("loop", "heartbeat", "on-merge", "docs-gate"):
+        s = sp.add_parser(name); s.add_argument("--pr", required=True); s.add_argument("--repo")
+        if name == "loop":
+            s.add_argument("what", choices=["start", "tick"]); s.add_argument("--maker-session")
+        if name == "heartbeat":
+            s.add_argument("--station", required=True, choices=list(LIMITS)); s.add_argument("--run", required=True); s.add_argument("--queued", action="store_true")
+        if name in ("loop", "on-merge"):
+            s.add_argument("--card", required=name == "on-merge")
+        s.add_argument(*["--now"] if name in ("loop", "heartbeat") else ["--root"])
+        if name != "docs-gate":
+            s.add_argument("--dry-run", action="store_true")
+    s = sp.add_parser("companions"); s.add_argument("--spec", required=True); s.add_argument("--base")
     s = sp.add_parser("counts"); s.add_argument("--repo-root"); s.add_argument("--json", action="store_true"); s.add_argument("--no-run", dest="run", action="store_false"); s.add_argument("--timeout", type=int, default=900)
     a = p.parse_args(argv)
     if a.cmd == "ready" and not a.sha:
@@ -1823,6 +2304,7 @@ def main(argv=None):
           "ratchet": cmd_ratchet, "scope": cmd_scope, "flaky": cmd_flaky, "cap": cmd_cap, "dryrun": cmd_dryrun,
           "unused": cmd_unused, "tokens": cmd_tokens, "config": cmd_config, "detect": cmd_detect, "counts": cmd_counts,
           "stack-open": cmd_stack_open, "stack-check": cmd_stack_check, "verdict": cmd_verdict,
+          "loop": cmd_loop, "heartbeat": cmd_heartbeat, "on-merge": cmd_on_merge, "companions": cmd_companions, "docs-gate": cmd_docs_gate,
           "trace": cmd_trace, "parent-diff": cmd_parent_diff, "deferrals": cmd_deferrals, "callers": cmd_callers, "pre-push": cmd_pre_push}[a.cmd]
     return fn(a)
 

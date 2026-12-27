@@ -1,6 +1,8 @@
 name: validate-kojo-marketplace
 on:
+  # A kojo/* push already runs through its PR, so push runs only for the long-lived branches.
   push:
+    branches: [main, staging]
   pull_request:
 permissions:
   contents: read

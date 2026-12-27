@@ -61,7 +61,7 @@ jobs:
             login=$(gh api "repos/$R/contents/kojo.json" --jq '.content | gsub("\n"; "") | @base64d | fromjson | .trustedVerdictLogin // ""' 2>&1) ||
               case "$login" in *"HTTP 404"*) login="" ;; *) return 1 ;; esac
             login="${login:-"muku""lchu""gh"}"
-            [ "${login,,}" != "github-actions[bot]" ] && echo "$login"
+            ! grep -qixF "github-actions[bot]" <<< "$login" && echo "$login"
           }
 
           # The latest run of a check counts. An older run in another suite still blocks when it is

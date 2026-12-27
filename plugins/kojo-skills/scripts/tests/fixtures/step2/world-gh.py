@@ -11,13 +11,17 @@ if argv[:2] == ["pr", "view"]:
     answer = next(p for p in w["prs"] if p["number"] == int(argv[2]))
 elif argv[:2] == ["pr", "list"]:
     answer = [p for p in w["prs"] if p["state"] == "OPEN" and opt("--head") in (None, p["headRefName"]) and opt("--base") in (None, p["baseRefName"])]
+elif opt("-X") == "DELETE":
+    answer = w["comments"].pop(int(target.rsplit("/", 1)[1]) - 1)
+    json.dump(w, open(path, "w"))
 elif "--input" in argv:
-    body, answer = json.load(sys.stdin)["body"], {}
+    body = json.load(sys.stdin)["body"]
     if opt("-X") == "POST":
-        w["comments"].append({"id": len(w["comments"]) + 1, "body": body, "author_association": "OWNER", "user": {"type": "User"}})
+        w["comments"].append({"id": len(w["comments"]) + 1, "body": body, "user": {"login": w["login"]}})
     else:
         w["comments"][int(target.rsplit("/", 1)[1]) - 1]["body"] = body
     json.dump(w, open(path, "w"))
+    answer = w["comments"][-1]
 elif "--help" in argv:
     sys.exit(print("--allow-escape-sequences"))
 elif target.endswith("/comments"):

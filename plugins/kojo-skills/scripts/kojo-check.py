@@ -86,7 +86,7 @@ Review loop. State is one PR comment that starts with <!-- kojo-loop -->. It nev
                                         0 child retargets printed and the card is Done (by hand without
                                         LINEAR_API_KEY), 27 a child stack is bad, 31 PR N is not merged
   companions --spec FILE [--base REF]   0 lists the existing tests that use what the spec changes, 15 unknown.
-                                        scope --spec lets those change expectations or arguments, nothing else
+                                        scope --spec lets those change literal values, nothing else
   docs-gate --pr N [--root R]           0 not the stack top, or the stack has a docs change or a
                                         "Guide changes: None: checked <paths>" line; 32 neither
 
@@ -818,6 +818,7 @@ def cmd_watch(a):
 LOOP_MARK = "<!-- kojo-loop -->"
 MAX_ROUNDS = 2
 QUEUE_LIMIT, LIMITS = 10, {"maker": 45, "critic": 15, "sentinel": 15, "witness": 30}  # minutes
+PHASES, SESSION, RUN_URL = ("build", "review", "fix", "packet"), r"bc-[A-Za-z0-9_-]+", r"https://[!-~]+"
 UNREADABLE = (RuntimeError, OSError, ValueError, KeyError, TypeError, AttributeError)
 
 
@@ -841,34 +842,51 @@ def run_id(url):
     return (re.search(r"\bbc-[\w-]+", url) or [url])[0]
 
 
+def loop_check(st):
+    """Raise unless every field is exactly what this script writes, because these values reach an action line."""
+    printable = all(v is None or str(v).isprintable() for v in [st["escalated"]] + [v for r in st["runs"] for v in r.values()])
+    if not (printable and set(st) == {"round", "head", "maker_session", "runs", "phase", "escalated"} and st["phase"] in PHASES
+            and type(st["round"]) is int and 1 <= st["round"] <= MAX_ROUNDS + 1 and re.fullmatch("[0-9a-f]{40}", st["head"])
+            and (st["maker_session"] in (None, "") or re.fullmatch(SESSION, st["maker_session"]))
+            and len({r["station"] for r in st["runs"]}) == len(st["runs"])
+            and all(set(r) == {"station", "run", "started", "last_heartbeat", "misses"} and r["station"] in LIMITS
+                    and (r["run"] in (None, "") or re.fullmatch(RUN_URL, r["run"])) and type(r["misses"]) is int and 0 <= r["misses"] <= 2
+                    and all(t == utc(t) for t in (r["last_heartbeat"], r["started"] or r["last_heartbeat"])) for r in st["runs"])):
+        raise ValueError("the loop state, --run or --maker-session has a value that is not allowed")
+
+
 def loop_open(a):
     """(repo, PR, comment or None, state on the live head). A new head is the next round and starts with no runs."""
     repo = repo_name(a)
     pr = gh_json(["pr", "view", str(a.pr), "--json", "headRefOid,headRefName,state,labels", "-R", repo])
     pr["paused"] = pr["state"] != "OPEN" or STOP_LABEL in [l["name"] for l in pr["labels"]]
     rows = run_step(["gh", "api", "--paginate", "repos/%s/issues/%s/comments?per_page=100" % (repo, a.pr), "--jq",
-                     '.[] | select(.body | startswith("%s")) | {id, body, who: .author_association, type: .user.type}' % LOOP_MARK]).split("\n")
-    # Anyone can comment on a public PR, so an outsider's comment is never the state.
-    ours = [r for r in map(json.loads, filter(None, rows)) if r["type"] == "Bot" or r["who"] in ("OWNER", "MEMBER", "COLLABORATOR")]
+                     '.[] | select(.body | startswith("%s")) | {id, body, login: .user.login}' % LOOP_MARK]).split("\n")
+    login = trusted_login(repo)  # any PR workflow can comment as github-actions[bot], so only this login's comment is state
+    ours = [r for r in map(json.loads, filter(None, rows)) if r["login"] == login]
+    if len(ours) > 1:
+        raise ValueError("PR %s has %d kojo-loop comments from %s" % (a.pr, len(ours), login))
     st = {"round": 1, "head": pr["headRefOid"], "maker_session": None, "runs": [], "phase": "review", "escalated": None}
     if ours:
-        saved = json.loads(ours[0]["body"][len(LOOP_MARK):])
-        if set(saved) != set(st):
-            raise ValueError("the kojo-loop comment does not hold loop state")
-        st = saved
+        st = json.loads(ours[0]["body"][len(LOOP_MARK):])
+        loop_check(st)
     if st["head"] != pr["headRefOid"]:
         st["head"] = pr["headRefOid"]
         if st["phase"] != "build":
-            st.update(round=st["round"] + 1, runs=[], phase="review", escalated=None)
+            st.update(round=min(st["round"], MAX_ROUNDS) + 1, runs=[], phase="review", escalated=None)
     return repo, pr, ours[0] if ours else None, st
 
 
 def loop_save(a, repo, comment, st, lines):
     """Save first, then print, so an action that was not recorded is never started."""
+    loop_check(st)
     body = LOOP_MARK + "\n" + json.dumps(st, indent=2)
     if not a.dry_run and body != (comment or {}).get("body"):
         path = "repos/%s/issues/%s" % (repo, "comments/%s" % comment["id"] if comment else "%s/comments" % a.pr)
-        run_step(["gh", "api", "-X", "PATCH" if comment else "POST", path, "--input", "-"], json.dumps({"body": body}))
+        saved = gh_json(["api", "-X", "PATCH" if comment else "POST", path, "--input", "-"], json.dumps({"body": body}))
+        if not comment and saved["user"]["login"] != trusted_login(repo):  # nobody would read it, so take it back
+            run_step(["gh", "api", "-X", "DELETE", "repos/%s/issues/comments/%s" % (repo, saved["id"])])
+            raise ValueError("GH_TOKEN does not belong to the trusted login")
     for l in lines + [body] * a.dry_run:
         out(l)
     return 0
@@ -964,8 +982,8 @@ def kojo_ready_green(repo, number, head):
 
 
 def loop_unknown(e, a):
-    out("UNKNOWN %s. Nothing was started." % e)
-    fix("gh auth status && gh pr view %s, then rerun. If the kojo-loop comment is broken, the owner deletes it" % a.pr)
+    out("UNKNOWN %s. Nothing was started." % re.sub(r"[^ -~]+", " ", str(e)))
+    fix("gh auth status && gh pr view %s, then rerun. If the kojo-loop comment is broken or doubled, the owner deletes it" % a.pr)
     return 3
 
 
@@ -988,8 +1006,6 @@ def cmd_loop(a):
 def cmd_heartbeat(a):
     try:
         now = utc(a.now)
-        if not re.fullmatch(r"https://\S+", a.run):
-            raise ValueError("--run must be the https link of the run")
         repo, _, comment, st = loop_open(a)
         old = next((r for r in st["runs"] if r["station"] == a.station), {"run": None, "started": None, "misses": 0})
         if not a.queued:
@@ -1048,10 +1064,10 @@ def cmd_on_merge(a):
         chain = [{"head": p["headRefName"], "base": root if p in children else p["baseRefName"]} for p in prs]
         problems = []
         for p in children:
-            out("gh pr edit %s --base %s" % (p["number"], root))
+            out("gh pr edit %s --base %s" % (p["number"], shlex.quote(root)))
             why = stack_walk(p["headRefName"], root, chain=chain)[1]
             if why:
-                problems.append((why, "kojo-check.py stack-check --base %s, then fix the PR it names" % p["headRefName"]))
+                problems.append((why, "kojo-check.py stack-check --base %s, then fix the PR it names" % shlex.quote(p["headRefName"])))
         if not children:
             out("already done: no open PR is based on %s" % pr["headRefName"])
         out(card_done(a.card, a.dry_run))
@@ -1498,7 +1514,7 @@ def added_removed(base, paths=None):
             yield cur, "-", line[1:]
 
 
-TEST_FILE = re.compile(r"(\.test\.|\.spec\.|_test\.(py|go)$|(^|/)test_[^/]+\.py$|(^|/)(tests?|__tests__)/)")
+ANY_TEST = re.compile(r"(\.test\.|\.spec\.|_test\.(py|go)$|(^|/)test_[^/]+\.py$|(^|/)(tests?|__tests__)/)")
 RATCHET_RULES = [
     ("skip", re.compile(r"\b(it|test|describe|context)\.(skip|todo)\s*\(|\bx(it|describe|test)\s*\(|@pytest\.mark\.skip|\bt\.Skip\(|\.only\s*\(")),
     ("ts-ignore", re.compile(r"@ts-ignore|@ts-nocheck")),
@@ -1537,12 +1553,12 @@ def cmd_ratchet(a):
                 bad.append((key, path, line.strip()[:100]))
     if r.get("blockDeletedTests") is not False:
         for path in deleted:
-            if TEST_FILE.search(path):
+            if ANY_TEST.search(path):
                 bad.append(("deleted-test-file", path, ""))
         case = re.compile(r"^\s*(it|test)\s*\(|^\s*def test_")
         per_file = {}
         for path, sign, line in rows:
-            if TEST_FILE.search(path) and case.search(line):
+            if ANY_TEST.search(path) and case.search(line):
                 per_file[path] = per_file.get(path, 0) + (1 if sign == "+" else -1)
         for path, net in per_file.items():
             if net < 0 and path not in deleted:
@@ -1629,61 +1645,56 @@ def spec_allowed(text):
 # ---------- companion tests ----------
 
 SKIP_WORD = re.compile(RATCHET_RULES[0][1].pattern + r"|(?i:\bskip(?:if|unless|test)?\b|importorskip|\bxfail|#\[\s*ignore)")
-COMMENT = {"py": r"(?<!\S)#[^\n]*", "sh": r"(?<!\S)#[^\n]*"}
+# Stricter than ANY_TEST, which keeps the ratchet broad: only a test in a language code_shape reads can be a companion.
+TEST_FILE = re.compile(r"^(?!(?:.*/)?conftest\.py$)(?:(?:.*/)?(?:tests?|__tests__)/.*|.*(?:\.test|\.spec|_test)|(?:.*/)?test_[^/]*(?=\.py$))\.(?:py|go|rs|[cm]?[jt]sx?)$")
+NEVER_COMPANION = re.compile(r"(?i)(^|/)((\.github|migrations)/|kojo\.json$)")
+KEYWORD = re.compile(r"assert|in|is|and|or|not|if|elif|else|while|for|switch|case|catch|match|with|return|yield|await|throw|raise|del|lambda|typeof|void|new|[|&?]")
+STEERS = re.compile(r"(?i)skip|xfail|ignore|range|exit")  # calls whose literals decide whether a test runs
+GROW = r"(?:(?: ,|(?<=[(\[{])) (?:\w+ = |0 : )?(?:- )?0)*"  # more literals at the end of a list
 
 
 def code_shape(path, text):
-    """(code, sizes): the code of a test file with every constant and every argument left out, and how many
-    arguments each list had. Two versions with one code differ only in expectations and arguments."""
+    """The code of a test file with each literal value as 0. Names, calls and operators stay, and so does a literal
+    that holds code or steers it. A closing bracket gets a + when one more literal before it only adds data."""
     ext = path.rsplit(".", 1)[-1]
     quote = r"'(?:\\.|[^'\\])'" if ext == "rs" else r"'(?:\\.|[^'\\\n])*'"
-    long = r"""|"(?:\\.|[^"\\])*\"""" if ext == "rs" else r"|`(?:\\.|[^`\\])*`" if re.fullmatch("[cm]?[jt]sx?", ext) else ""
-    rx = re.compile(r"(?P<indent>\n[ \t]*(?=[^\s#]))|(?P<skip>%s)|(?P<const>%s|%s%s|\b\d[\w.]*|\b(?:[Tt]rue|[Ff]alse|None|null)\b)|\w+|\S" % (
-        COMMENT.get(ext, r"//[^\n]*"), r'"""[\s\S]*?"""|"(?:\\.|[^"\\\n])*"', quote, long))
-    code, sizes, stack, last, block = [], [], [], "", "" if ext == "py" else "{}"  # Python braces are data
+    long = r"""|"(?:\\.|[^"\\])*\"""" if ext == "rs" else r"|`(?:\\.|[^`\\])*`" if ext[-1] in "sx" else ""
+    rx = re.compile(r"""(?P<indent>\n[ \t]*(?=[^\s#]))|(?P<skip>%s)|(?P<const>(?P<q>\"""|\'\'\')[\s\S]*?(?P=q)|"(?:\\.|[^"\\\n])*"|%s%s|\b\d[\w.]*|\b(?:[Tt]rue|[Ff]alse|None|null)\b)|\w+|\S""" % (
+        r"(?<!\S)#[^\n]*" if ext == "py" else r"//[^\n\u2028\u2029]*", quote, long))
+    code, stack, last = [], [], ""
     for m in rx.finditer(text):
-        t = "0" if m["const"] else m[0]
-        args = stack[-1] if stack else None  # the argument list we are in, or None in plain code
-        if m["skip"] is not None or m["indent"] and (args is not None or ext not in COMMENT):
+        t, keyword, steered = m[0], KEYWORD.fullmatch(last), bool(stack and stack[-1][2])
+        if m["skip"] is not None or m["indent"] and (stack or ext != "py"):
             continue
-        if t in "([{" and len(t) == 1:
-            if t in block or args is None:
-                code.append(t)
-            if t in block or last in ("#", "#!"):  # a block, or a Rust attribute, is code
-                stack.append(None)
-            elif args is None:
-                sizes.append(0)
-                stack.append(len(sizes) - 1)
-            else:
-                stack.append(args)
-        elif t in ")]}" and len(t) == 1:
-            if args is not None and last == ",":
-                sizes[args] -= 1
-            if stack:
-                stack.pop()
-            if t in block or not stack or stack[-1] is None:
-                code.append(t)
-        elif args is None:
-            code.append(t)
-        else:
-            sizes[args] = max(sizes[args], 1) + (t == ",")
-        last = "#!" if (last, t) == ("#", "!") else t
-    return code, sizes
+        if m["const"]:
+            holds_code = t[0] in "\"'`" and re.search(r"[{$`\\]" if ext == "rs" else r"[{$`]", t[1:-1])
+            t = t if steered or holds_code or keyword and last != "is" else "0"
+        elif t in ("(", "[", "{"):
+            after = not keyword and bool(re.match(r"[\w$)\]]", last)) or t == "(" and (ext, last) == ("rs", "!")  # a call or an index
+            stack.append((len(code) + 1, after, steered or after and t == "[" or bool(STEERS.search(last))))
+        elif t in (")", "]", "}") and stack:
+            start, after, steered = stack.pop()
+            inside = code[start:]
+            if last == "," and (after or t != ")"):  # in (x,) the comma makes a tuple, which is always true
+                code.pop()
+            data = all(x in ("0", ",", "-", ":") for x in inside) and (t != ")" or "," in inside)
+            t += "+" * (not steered and (data or after and t == ")"))
+        code.append(t)
+        last = t
+    return code
 
 
 def edit_problem(mb, path):
-    """Why the change to an existing test is more than new expectations or arguments, else None."""
-    if not os.path.isfile(path):
+    """Why the change to an existing test is more than new literal values, else None."""
+    if os.path.islink(path) or not os.path.isfile(path):
         return "the test file is deleted"
     before = git("show", "%s:%s" % (mb, path)).stdout
     with open(path, encoding="utf-8", errors="replace") as f:
         after = f.read()
     if any(SKIP_WORD.search(l) for l in set(after.splitlines()) - set(before.splitlines())):
         return "it adds a skip"
-    (code, sizes), (new_code, new_sizes) = code_shape(path, before), code_shape(path, after)
-    if code != new_code:
-        return "it changes more than expectations or arguments"
-    return "it drops a case or an argument" if any(n < o for o, n in zip(sizes, new_sizes)) else None
+    same = "".join(GROW * (t[1:] == "+") + re.escape(" " + t) for t in code_shape(path, before))
+    return None if re.fullmatch(same, "".join(" " + t for t in code_shape(path, after))) else "it changes more than literal values"
 
 
 def companion_rx(files, spec):
@@ -1706,7 +1717,7 @@ def companion_rx(files, spec):
 def companion_tests(cfg, mb, spec, files, among=None):
     """Existing test files (of among, when given) that use one of files, outside the allowed and protected paths."""
     skip, rx = [glob_rx(g) for g in spec_allowed(spec)] + globs_rx(cget(cfg, "boundaries.protectedPaths", [])), companion_rx(files, spec)
-    tests = [t for t in git("ls-tree", "-r", "--name-only", mb).stdout.splitlines() if TEST_FILE.search(t) and not matches(skip, t) and (among is None or t in among)]
+    tests = [t for t in git("ls-tree", "-r", "--name-only", mb).stdout.splitlines() if TEST_FILE.search(t) and not NEVER_COMPANION.search(t) and not matches(skip, t) and (among is None or t in among)]
     return [t for t in tests if rx.search(git("show", "%s:%s" % (mb, t), check=False).stdout)]
 
 
@@ -1983,7 +1994,7 @@ def cmd_tokens(a):
         return 19
     bad, warns = [], []
     for path, sign, line in rows:
-        if sign != "+" or TEST_FILE.search(path):
+        if sign != "+" or ANY_TEST.search(path):
             continue
         for key, rx, hint, where in banned:
             if matches(where, path):
@@ -2130,7 +2141,7 @@ LANGS = (  # files, exported names, imports (an alias is a use, so it stays; a p
     (re.compile(r"\.py$"), re.compile(r"^(?:async\s+)?def\s+([A-Za-z]\w*)", re.M), r'^\s*(?:from\s+\S+\s+)?import\s+(?:\([^)]*\)|[^\n]*)|""".*?"""'),
     (re.compile(r"\.[cm]?[jt]sx?$"), re.compile(r"^export\s+(?:default\s+)?(?:async\s+)?(?:function\*?|const|let|class|enum)\s+(\w+)|^export\s*\{([^}]*)\}", re.M), r"^(?:import\b|export\s*(?:\*|type\b))[\w$*,\s]*(?:\{[^}]*\})?\s*from\b[^\n]*"),
 )
-NOT_LIVE = re.compile(TEST_FILE.pattern + r"|(^|/)(docs?|examples?|fixtures?|evals?|benches|e2e)/|(^|/)[^/]*(harness|proof|mock|fixture)[^/]*(/|$)|(^|/)tests?\.rs$|\.d\.ts$")
+NOT_LIVE = re.compile(ANY_TEST.pattern + r"|(^|/)(docs?|examples?|fixtures?|evals?|benches|e2e)/|(^|/)[^/]*(harness|proof|mock|fixture)[^/]*(/|$)|(^|/)tests?\.rs$|\.d\.ts$")
 
 
 def live_text(text, imports):

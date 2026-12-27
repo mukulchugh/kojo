@@ -42,8 +42,8 @@ Plain script fed by the queue queue queue. Event-triggered routine per release w
 ## Never (every station)
 - **Never merge, deploy, release, tag or promote.** `<OWNER>` alone does that, by hand.
 - **Never run a migration on <BASE> or prod.** Write and test migrations on the PR's isolated preview branch only. Hold no <BASE> or prod DB credentials.
-- **Every PR targets `<BASE>`.** Never open one to another branch.
-- **Never branch from anything but the latest `origin/<BASE>`.** Fetch first. Rebase before the merge packet.
+- **Every PR targets `<BASE>` or its parent `kojo/` stack branch.** Never open one to another branch.
+- **Never branch from anything but the latest `origin/<BASE>` or the parent's head.** Fetch first; merging `<BASE>` or the parent into the feature branch is allowed.
 - **Never call LIVE a PASS.** Proof is a per-criterion verdict on a named SHA.
 - **Never carry a verdict to a new SHA.**
 - **Never write to chat.** No send, schedule, draft, reaction, file share or edit. Email, calendar, docs, error tracking, hosting, analytics, and tracing tools stay read-only.

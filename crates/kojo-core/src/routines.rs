@@ -6,13 +6,14 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
-const SPECS: [&str; 6] = [
+const SPECS: [&str; 7] = [
     include_str!("../../../routines/watch-prod-signal-poll.json"),
     include_str!("../../../routines/recorder-daily-digest.json"),
     include_str!("../../../routines/recorder-weekly-audit.json"),
     include_str!("../../../routines/foreman-weekly-sweep.json"),
     include_str!("../../../routines/intake-poll.json"),
     include_str!("../../../routines/stale-card-nudge.json"),
+    include_str!("../../../routines/loop-watchdog.json"),
 ];
 
 /// Runtimes `kojo routines print` knows.
@@ -290,6 +291,7 @@ mod tests {
             "foreman-weekly-sweep",
             "intake-poll",
             "stale-card-nudge",
+            "loop-watchdog",
         ] {
             assert!(names.contains(&n), "{n}");
         }
@@ -374,7 +376,7 @@ mod tests {
             }
         }
         let gh = render("github-actions", Some(&cfg())).unwrap();
-        assert_eq!(gh.len(), 6);
+        assert_eq!(gh.len(), 7);
         assert!(
             gh[0].1.contains("schedule:")
                 && gh[0].1.contains("vars.KOJO_AGENT_CMD")
@@ -411,7 +413,7 @@ mod tests {
     #[test]
     fn install_writes_files_and_missing_tracks_them() {
         let d = tempfile::tempdir().unwrap();
-        assert_eq!(missing(d.path()).len(), 6);
+        assert_eq!(missing(d.path()).len(), 7);
         let written = install(d.path(), "cron", Some(&cfg()), false).unwrap();
         assert_eq!(written.len(), 1);
         assert!(missing(d.path()).is_empty());

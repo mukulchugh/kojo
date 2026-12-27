@@ -39,16 +39,27 @@ jobs:
         run: |
           set -euo pipefail
           R="$GITHUB_REPOSITORY"
+          # Same rules as kojo-check.py stack_root: kojo.json on the default branch, else staging, else the default
+          # branch. Only a 404 moves on. Any other failure keeps staging, so no error can widen what is allowed.
+          stack_root() {
+            local root
+            root=$(gh api "repos/$GITHUB_REPOSITORY/contents/kojo.json" --jq '.content | gsub("\n"; "") | @base64d | fromjson | .repo.defaultBaseBranch // ""' 2>&1) ||
+              case "$root" in *"HTTP 404"*) root="" ;; *) root=staging ;; esac
+            [ -n "$root" ] || root=$(gh api "repos/$GITHUB_REPOSITORY/branches/staging" --jq .name 2>&1) ||
+              case "$root" in *"HTTP 404"*) root=$(gh api "repos/$GITHUB_REPOSITORY" --jq .default_branch) || root=staging ;; *) root=staging ;; esac
+            echo "$root"
+          }
           # Same rules as kojo-check.py stack-check. Keep this function identical in both Kojo workflows.
           stack_ok() {
-            local base="$1" seen=" " depth=0 up
-            while [ "$base" != "staging" ]; do
-              case "$base" in kojo/*) ;; *) echo "$base is neither staging nor a kojo/* branch"; return 1 ;; esac
+            local base="$1" root seen=" " depth=0 up
+            root=$(stack_root)
+            while [ "$base" != "$root" ]; do
+              case "$base" in kojo/*) ;; *) echo "$base is neither $root nor a kojo/* branch"; return 1 ;; esac
               case "$seen" in *" $base "*) echo "$base is in a stack cycle"; return 1 ;; esac
               if [ "$depth" -ge 5 ]; then echo "$base makes the stack deeper than 5"; return 1; fi
               up=$(gh pr list -R "$GITHUB_REPOSITORY" --head "$base" --state open --json baseRefName,isCrossRepository \
                 --jq '.[] | select(.isCrossRepository | not) | .baseRefName') || { echo "$base has an unreadable parent PR"; return 1; }
-              if [ "$(printf '%s' "$up" | grep -c '')" -ne 1 ]; then echo "$base needs exactly 1 open PR to reach staging"; return 1; fi
+              if [ "$(printf '%s' "$up" | grep -c '')" -ne 1 ]; then echo "$base needs exactly 1 open PR to reach $root"; return 1; fi
               seen="$seen$base " depth=$((depth + 1)) base="$up"
             done
           }

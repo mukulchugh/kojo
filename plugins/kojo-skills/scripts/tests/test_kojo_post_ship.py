@@ -19,8 +19,7 @@ CASES = json.loads((FIX / "stack-cases.json").read_text())
 SHA, OLD = "a" * 40, "b" * 40
 PARENT, CHILD = "kojo/APP-1-parent", "kojo/APP-2-child"
 RUN_URL = "https://github.com/o/r/actions/runs/9/job/42"
-# Names split for kojo lint, which keeps owner and company names out of this repo.
-LOGIN, COMPANY, BOT = "muku" "lchu" "gh", "Qui" "vly", "github-actions[bot]"
+LOGIN, BOT = "muku" "lchu" "gh", "github-actions[bot]"  # split for kojo lint, which keeps owner names out of this repo
 STATIONS = ("critic", "sentinel", "witness")
 # sha256 of the live Gate (c) step, from its first comment line to the end of the file.
 LIVE_GATE_C = "244859083d0f2916589787d178982ae0de5f48d0bdb65412d7e8f53ee8789d76"
@@ -191,7 +190,7 @@ class PostShip(unittest.TestCase):
 
     def test_gates_template(self):  # C6
         text = template("kojo-gates.yml")
-        self.assertTrue(text.startswith('name: "\\x51%s \u00b7 Kojo gates"\n' % COMPANY[1:]), "YAML reads the live name")
+        self.assertTrue(text.startswith("name: Kojo gates\n"))
         self.assertIn("permissions:\n  contents: read\n  pull-requests: read\n", text)
         self.assertIn("head.ref == 'staging' &&\n        github.event.pull_request.base.ref == 'main')", text)
         self.assertIsNone(re.search("[\u2013\u2014]", text + template("kojo-ready.yml")))
@@ -283,13 +282,13 @@ class PostShip(unittest.TestCase):
         self.assertEqual((code, text), (1, "kojo-ready failure pr=invalid sha=%s\n" % SHA))
 
     def test_ready_workflow_template(self):
-        text = template("kojo-ready.yml").replace("\\x51", COMPANY[0])
-        self.assertEqual(re.findall(r"(?m)^  (\w+):$", text[text.index("\non:"):text.index("\nconcurrency:")]), ["pull_request_target", "workflow_run", "status", "workflow_dispatch"])
-        for part in ("    types: [opened, synchronize, reopened, ready_for_review]\n", '    workflows: ["%s \u00b7 Kojo gates", "%s \u00b7 CI"]\n    types: [completed]\n' % (COMPANY, COMPANY),
+        text = template("kojo-ready.yml")
+        self.assertEqual(re.findall(r"(?m)^  (\w+):$", text[text.index("\non:"):text.index("\nconcurrency:")]), ["workflow_run", "status", "workflow_dispatch"])
+        for part in ('    workflows: ["Kojo gates", "CI"]\n    types: [completed]\n',
                      "permissions:\n  actions: read\n  checks: read\n  contents: read\n  pull-requests: read\n  statuses: read\n\n", "  kojo-ready:\n    name: kojo-ready\n",
                      "    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)\n", "|| github.event.workflow_run.head_sha ||"):
             self.assertIn(part, text)
-        self.assertNotRegex(text, r"\buses:|actions/checkout|: write|kojo-check.py [a-z-]+ --(?!ready-run)")
+        self.assertNotRegex(text, r"pull_request|\\x|\buses:|actions/checkout|: write|kojo-check.py [a-z-]+ --(?!ready-run)")
 
     def packet(self, code, change=lambda w: None, prs=(), url=RUN_URL, has="", **pr):  # C9
         self.world(change, prs, **pr)
@@ -319,12 +318,14 @@ class PostShip(unittest.TestCase):
         log = lambda text: lambda w: w.update(log=text)
         for url in ("https://github.com/o/r/runs/42", "https://github.com/o/r/pull/7/checks?check_run_id=42", RUN_URL + "?pr=7#step:2:1"):
             self.packet(0, url=url)
-        for code, change in ((0, edit("run", event="pull_request_target")), (0, edit("run", event="workflow_run")), (0, edit("run", event="workflow_dispatch")), (0, log(self.judge(True))),
+        for code, change in ((0, edit("run", event="workflow_run")), (0, edit("run", event="workflow_dispatch")), (0, log(self.judge(True))),
                              (0, log("\x1b[36;1mset\x1b[0m\n" + line("failure") + line() + line("failure", 8) + line("failure", sha=OLD))), (30, edit("run", path=".github/workflows/ci.yml")), (30, edit("run", event="pull_request")), (30, edit("run", event="push")), (30, edit("job", run_id=8)),
-                             (30, edit("run", event="workflow_dispatch", head_branch=CHILD)), (30, lambda w: w.update(broken="/jobs/42$")), (1, edit("job", name="other")),
+                             (30, edit("run", event="pull_request_target")), (30, edit("run", event="pull_request_target", head_branch=PARENT)), (30, lambda w: w.update(broken="/jobs/42$")), (1, edit("job", name="other")),
                              (1, edit("job", status="in_progress")), (1, edit("job", conclusion="cancelled")), (1, lambda w: w.update(broken="/jobs/42/logs")), (1, log("")),
                              (1, log(line(pr=8))), (1, log(line(sha=OLD))), (1, log(line() + line("failure"))), (1, log("  - " + line())), (1, log(line() + line("failure", "invalid")))):
             self.packet(code, change, has="kojo-ready" if code else "READY")
+        for event in ("workflow_run", "status", "workflow_dispatch"):
+            self.packet(30, edit("run", event=event, head_branch=PARENT), has="%s on %s" % (event, PARENT))
         self.packet(1, url=None, has="missing (--ready-run)")
         for url in ("https://github.com/o/r/actions/runs/9", "https://github.com/x/r/actions/runs/9/job/42", RUN_URL.replace("/9/", "/8/"), "nope"):
             self.packet(30, url=url)

@@ -146,7 +146,7 @@ class FakeGh(unittest.TestCase):
                 import json, os, sys
                 d = json.load(open(os.environ["FAKE_GH"]))
                 a = " ".join(sys.argv[1:])
-                key = next((k for k in ("graphql", "compare", "contents", "statuses", "logs", "jobs", "runs") if k in a), "repo" if a.startswith("repo view") else "pr")
+                key = next((k for k in ("graphql", "compare", "contents", "statuses", "logs", "jobs", "runs") if k in a), "repo" if a.startswith(("repo view", "api repos/")) else "pr")
                 if key not in d:
                     sys.exit(1)
                 print(d[key] if isinstance(d[key], str) else json.dumps(d[key]))
@@ -162,11 +162,11 @@ class FakeGh(unittest.TestCase):
               "statusCheckRollup": [{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS", "completedAt": "2"},
                                     {"name": "ci", "status": "COMPLETED", "conclusion": "FAILURE", "completedAt": "1"}]}
         pr.update(over.pop("pr", {}))
-        d = {"pr": pr, "repo": {"nameWithOwner": "o/r"}, "compare": {"behind_by": 0},
+        d = {"pr": pr, "repo": {"default_branch": "main", "nameWithOwner": "o/r"}, "compare": {"behind_by": 0},
              "contents": {"content": "eyJ0cnVzdGVkVmVyZGljdExvZ2luIjogInQifQ=="},  # {"trustedVerdictLogin": "t"}
              "statuses": "\n".join(json.dumps({"id": 1, "context": "kojo/" + s, "state": "success", "login": "t"}) for s in ("critic", "sentinel", "witness")),
              "jobs": {"id": 1, "run_id": 2, "name": "kojo-ready", "status": "completed"}, "logs": "kojo-ready success pr=1 sha=" + SHA,
-             "runs": {"path": ".github/workflows/kojo-ready.yml", "event": "status"},
+             "runs": {"path": ".github/workflows/kojo-ready.yml", "event": "status", "head_branch": "main"},
              "graphql": {"data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": [{"isResolved": True}]}}}}}}
         d.update(over)
         with open(self.env["FAKE_GH"], "w") as f:

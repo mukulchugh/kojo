@@ -504,7 +504,7 @@ def cmd_verdict(a):
 # ---------- PR readiness and shepherd ----------
 
 READY_CHECK, READY_PATH = "kojo-ready", ".github/workflows/kojo-ready.yml"
-READY_EVENTS = ("pull_request_target", "workflow_run", "status", "workflow_dispatch")
+READY_EVENTS = ("workflow_run", "status", "workflow_dispatch")
 
 
 def dedupe_checks(rollup):
@@ -594,9 +594,8 @@ def ready_run_problem(url, repo, number, head):
         job = gh_json(["api", "repos/%s/actions/jobs/%s" % (repo, m[3] or m[4] or m[5])])
         run = gh_json(["api", "repos/%s/actions/runs/%s" % (repo, job["run_id"])])
         trusted = m[2] in (None, str(job["run_id"])) and run["path"] == READY_PATH and run["event"] in READY_EVENTS
-        if trusted and run["event"] == "workflow_dispatch":
-            trusted = run["head_branch"] == gh_json(["api", "repos/%s" % repo])["default_branch"]
-        if not trusted:
+        # A stacked PR's base is a branch its author controls, so a run on any branch but the default proves nothing.
+        if not trusted or run["head_branch"] != gh_json(["api", "repos/%s" % repo])["default_branch"]:
             return 30, "kojo-ready run is not from the trusted workflow: %s, %s on %s" % (run["path"], run["event"], run.get("head_branch"))
         if job["name"] != READY_CHECK or job["status"] != "completed" or job.get("conclusion") == "cancelled":
             return 1, "kojo-ready run is not a finished kojo-ready job: %s is %s" % (job["name"], job.get("conclusion") or job["status"])

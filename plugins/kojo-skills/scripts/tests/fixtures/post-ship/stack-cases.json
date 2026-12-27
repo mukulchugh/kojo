@@ -1,0 +1,11 @@
+[
+  {"name": "root", "ok": true, "base": "staging", "prs": []},
+  {"name": "one parent", "ok": true, "base": "kojo/APP-1-a", "prs": [["kojo/APP-1-a", "staging"]]},
+  {"name": "depth 5", "ok": true, "base": "kojo/APP-5-e", "prs": [["kojo/APP-5-e", "kojo/APP-4-d"], ["kojo/APP-4-d", "kojo/APP-3-c"], ["kojo/APP-3-c", "kojo/APP-2-b"], ["kojo/APP-2-b", "kojo/APP-1-a"], ["kojo/APP-1-a", "staging"]]},
+  {"name": "depth 6", "ok": false, "base": "kojo/APP-6-f", "prs": [["kojo/APP-6-f", "kojo/APP-5-e"], ["kojo/APP-5-e", "kojo/APP-4-d"], ["kojo/APP-4-d", "kojo/APP-3-c"], ["kojo/APP-3-c", "kojo/APP-2-b"], ["kojo/APP-2-b", "kojo/APP-1-a"], ["kojo/APP-1-a", "staging"]]},
+  {"name": "wrong base", "ok": false, "base": "main", "prs": []},
+  {"name": "cycle", "ok": false, "base": "kojo/APP-1-a", "prs": [["kojo/APP-1-a", "kojo/APP-2-b"], ["kojo/APP-2-b", "kojo/APP-1-a"]]},
+  {"name": "dangling", "ok": false, "base": "kojo/APP-1-a", "prs": []},
+  {"name": "ends at main", "ok": false, "base": "kojo/APP-1-a", "prs": [["kojo/APP-1-a", "main"]]},
+  {"name": "two parent PRs", "ok": false, "base": "kojo/APP-1-a", "prs": [["kojo/APP-1-a", "staging"], ["kojo/APP-1-a", "kojo/APP-2-b"]]}
+]

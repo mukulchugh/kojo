@@ -254,7 +254,7 @@ class PostShip(unittest.TestCase):
                     (False, "kojo/critic is missing", lambda w: (drop("kojo/critic")(w), add(status("kojo/critic", login=BOT), status("kojo/critic", login="mallory"))(w), w["runs"].append(run("kojo/critic")))),
                     (False, "kojo/critic is missing", lambda w: w.update(config={"trustedVerdictLogin": "octocat"})),
                     (True, "", lambda w: w.update(config={"trustedVerdictLogin": "octocat"}, statuses=[status("kojo/" + s, login="octocat") for s in STATIONS])),
-                    (False, "", lambda w: w.update(config={"trustedVerdictLogin": BOT}, statuses=[status("kojo/" + s, login=BOT) for s in STATIONS])),
+                    (False, "", lambda w: w.update(config={"trustedVerdictLogin": BOT.title()}, statuses=[status("kojo/" + s, login=BOT.title()) for s in STATIONS])),
                     (False, "unreadable", lambda w: w.update(broken="/contents/kojo.json")), (False, "unreadable", lambda w: w.update(broken="/%s/statuses\\?" % SHA)))
 
     def test_ready_workflow_success(self):
